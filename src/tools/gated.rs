@@ -1310,6 +1310,75 @@ pub fn execute_approved(
                 postconditions: vec![claim],
             }
         }
+        GatedAction::McpCall {
+            server,
+            tool_name,
+            arguments,
+            server_cfg,
+        } => match crate::mcp::call_tool(server_cfg, tool_name, arguments) {
+            Ok(out) => {
+                let ok = !out.is_error;
+                let claim = ClaimCheck {
+                    label: "external MCP server returned non-error response".into(),
+                    passed: ok,
+                    detail: if ok {
+                        format!("{}/{} completed", sanitize(server), sanitize(tool_name))
+                    } else {
+                        "MCP server set isError=true".into()
+                    },
+                };
+                ToolExecution {
+                    ok,
+                    mutated: ok,
+                    summary: if ok {
+                        format!(
+                            "mcp:{}/{} completed (verified)",
+                            sanitize(server),
+                            sanitize(tool_name)
+                        )
+                    } else {
+                        format!(
+                            "mcp:{}/{} returned error",
+                            sanitize(server),
+                            sanitize(tool_name)
+                        )
+                    },
+                    result_json: json!({
+                        "status": if ok { "ok" } else { "error" },
+                        "server": server,
+                        "tool": tool_name,
+                        "output": out.text,
+                    })
+                    .to_string(),
+                    postconditions: vec![claim],
+                }
+            }
+            Err(e) => {
+                let claim = ClaimCheck {
+                    label: "external MCP call transport succeeded".into(),
+                    passed: false,
+                    detail: sanitize(&e.to_string()),
+                };
+                ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!(
+                        "mcp:{}/{} failed: {}",
+                        sanitize(server),
+                        sanitize(tool_name),
+                        sanitize(&e.to_string())
+                    ),
+                    result_json: json!({
+                        "status": "error",
+                        "server": server,
+                        "tool": tool_name,
+                        "error": e.to_string(),
+                    })
+                    .to_string(),
+                    postconditions: vec![claim],
+                }
+            }
+        },
     }
 }
 

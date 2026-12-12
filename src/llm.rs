@@ -364,6 +364,8 @@ struct ResponseHead {
     reason: String,
     chunked: bool,
     content_length: Option<usize>,
+    content_type: Option<String>,
+    mcp_session_id: Option<String>,
 }
 
 fn read_response_head<R: BufRead>(
@@ -387,6 +389,8 @@ fn read_response_head<R: BufRead>(
 
     let mut chunked = false;
     let mut content_length = None;
+    let mut content_type = None;
+    let mut mcp_session_id = None;
     loop {
         let mut line = String::new();
         let n = read_line_cancellable(reader, &mut line, cancel, idle_limit)?;
@@ -400,6 +404,10 @@ fn read_response_head<R: BufRead>(
                 chunked = true;
             } else if key == "content-length" {
                 content_length = val.parse::<usize>().ok();
+            } else if key == "content-type" {
+                content_type = Some(val.to_string());
+            } else if key == "mcp-session-id" {
+                mcp_session_id = Some(val.to_string());
             }
         }
     }
@@ -408,6 +416,8 @@ fn read_response_head<R: BufRead>(
         reason,
         chunked,
         content_length,
+        content_type,
+        mcp_session_id,
     })
 }
 
@@ -553,6 +563,66 @@ fn read_body_bytes<R: BufRead>(
         }
     }
     Ok(out)
+}
+
+pub(crate) struct HttpJsonReply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub mcp_session_id: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Pure-Rust HTTP/HTTPS JSON POST helper shared by the native MCP Streamable HTTP client.
+pub(crate) fn http_post_json(
+    endpoint_url: &str,
+    payload: &[u8],
+    bearer_token: Option<&str>,
+    mcp_session_id: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpJsonReply> {
+    let url = HttpUrl::parse(endpoint_url)?;
+    let mut stream = url.connect(timeout)?;
+    stream.set_read_timeout(Some(READ_SLICE))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let path = if url.base_path.is_empty() {
+        "/".to_string()
+    } else {
+        url.base_path.clone()
+    };
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        url.host_header(),
+        payload.len()
+    );
+    if let Some(tok) = bearer_token
+        && !tok.trim().is_empty()
+    {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+    }
+    if let Some(sid) = mcp_session_id
+        && !sid.trim().is_empty()
+    {
+        req.push_str(&format!("Mcp-Session-Id: {}\r\n", sid.trim()));
+    }
+    req.push_str("\r\n");
+
+    let mut wire = Vec::with_capacity(req.len() + payload.len());
+    wire.extend_from_slice(req.as_bytes());
+    wire.extend_from_slice(payload);
+    stream.write_all(&wire)?;
+    stream.flush()?;
+
+    let cancel = AtomicBool::new(false);
+    let mut reader = BufReader::new(stream);
+    let head = read_response_head(&mut reader, &cancel, timeout)?;
+    let body = read_body_bytes(&mut reader, &head, &cancel, timeout, 2 * 1024 * 1024)?;
+    Ok(HttpJsonReply {
+        status: head.status,
+        content_type: head.content_type,
+        mcp_session_id: head.mcp_session_id,
+        body,
+    })
 }
 
 /// Query `GET <base_url>/models` and return the list of exposed model IDs.

@@ -1097,6 +1097,55 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                 },
             }
         }
+        ReadOnlyPlan::McpCall {
+            server,
+            tool_name,
+            arguments,
+            server_cfg,
+        } => match crate::mcp::call_tool(&server_cfg, &tool_name, &arguments) {
+            Ok(out) => {
+                let ok = !out.is_error;
+                ToolExecution {
+                    ok,
+                    mutated: false,
+                    summary: if ok {
+                        format!("mcp:{}/{} ok", sanitize(&server), sanitize(&tool_name))
+                    } else {
+                        format!(
+                            "mcp:{}/{} returned error",
+                            sanitize(&server),
+                            sanitize(&tool_name)
+                        )
+                    },
+                    result_json: json!({
+                        "status": if ok { "ok" } else { "error" },
+                        "server": server,
+                        "tool": tool_name,
+                        "output": out.text,
+                    })
+                    .to_string(),
+                    postconditions: vec![],
+                }
+            }
+            Err(e) => ToolExecution {
+                ok: false,
+                mutated: false,
+                summary: format!(
+                    "mcp:{}/{} failed: {}",
+                    sanitize(&server),
+                    sanitize(&tool_name),
+                    sanitize(&e.to_string())
+                ),
+                result_json: json!({
+                    "status": "error",
+                    "server": server,
+                    "tool": tool_name,
+                    "error": e.to_string(),
+                })
+                .to_string(),
+                postconditions: vec![],
+            },
+        },
     }
 }
 

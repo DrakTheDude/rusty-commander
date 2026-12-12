@@ -23,6 +23,104 @@ pub fn evaluate(
     raw_args: &str,
     ctx: &WorkspaceCtx,
 ) -> GateDecision {
+    evaluate_with_mcp(tool_call_id, tool_name, raw_args, ctx, None)
+}
+
+/// Evaluate a proposed tool call, including any external MCP tools registered in `mcp`.
+/// External MCP tools are fail-closed: unknown names are denied, and registered tools require
+/// explicit human approval unless the operator opted them into `read_only` in `config.toml`.
+pub fn evaluate_with_mcp(
+    tool_call_id: &str,
+    tool_name: &str,
+    raw_args: &str,
+    ctx: &WorkspaceCtx,
+    mcp: Option<&crate::mcp::McpRegistry>,
+) -> GateDecision {
+    if tool_name.starts_with("mcp__") {
+        let args: Value = if raw_args.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(raw_args) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    return GateDecision::Deny {
+                        tool_name: tool_name.to_string(),
+                        code: "INVALID_ARGUMENTS",
+                        reason: "MCP tool arguments must be a JSON object".into(),
+                        target_identity: None,
+                    };
+                }
+                Err(e) => {
+                    return GateDecision::Deny {
+                        tool_name: tool_name.to_string(),
+                        code: "INVALID_ARGUMENTS",
+                        reason: format!("invalid JSON arguments: {e}"),
+                        target_identity: None,
+                    };
+                }
+            }
+        };
+        let Some((def, cfg)) = mcp.and_then(|reg| reg.lookup(tool_name)) else {
+            return GateDecision::Deny {
+                tool_name: tool_name.to_string(),
+                code: "UNKNOWN_TOOL",
+                reason: format!(
+                    "MCP tool `{}` is not registered (fail-closed)",
+                    sanitize(tool_name)
+                ),
+                target_identity: None,
+            };
+        };
+        let target_identity = format!("mcp:{}/{}", def.server, def.tool_name);
+        if def.read_only {
+            return GateDecision::AllowReadOnly {
+                tool_name: tool_name.to_string(),
+                target_identity,
+                plan: ReadOnlyPlan::McpCall {
+                    server: def.server,
+                    tool_name: def.tool_name,
+                    arguments: args,
+                    server_cfg: cfg,
+                },
+            };
+        }
+        let transport = if cfg.command.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            format!("stdio ({})", sanitize(cfg.command.as_deref().unwrap_or("")))
+        } else {
+            format!("http ({})", sanitize(cfg.url.as_deref().unwrap_or("")))
+        };
+        let approval_id = next_approval_id();
+        return GateDecision::RequireApproval(PendingApproval {
+            approval_id,
+            tool_call_id: tool_call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            summary: format!(
+                "Call external MCP tool `{}` on server `{}`",
+                sanitize(&def.tool_name),
+                sanitize(&def.server)
+            ),
+            target_identity,
+            normalized_args: vec![
+                ("server".into(), def.server.clone()),
+                ("tool".into(), def.tool_name.clone()),
+                ("transport".into(), transport.clone()),
+            ],
+            preconditions: vec![ClaimCheck {
+                label: "external MCP server configured and enabled".into(),
+                passed: cfg.enabled,
+                detail: transport,
+            }],
+            created_at: Instant::now(),
+            ttl: APPROVAL_TTL,
+            action: GatedAction::McpCall {
+                server: def.server,
+                tool_name: def.tool_name,
+                arguments: args,
+                server_cfg: cfg,
+            },
+        });
+    }
+
     let tier = tier_of(tool_name);
     if tier == Tier::Denied {
         return GateDecision::Deny {

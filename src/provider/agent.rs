@@ -326,6 +326,8 @@ pub struct AgentProvider {
     session_path: Option<PathBuf>,
     prompt_history: crate::history::History,
     turns: usize,
+    mcp: crate::mcp::McpRegistry,
+    mcp_servers: std::collections::BTreeMap<String, crate::config::McpServerConfig>,
 }
 
 impl AgentProvider {
@@ -407,9 +409,16 @@ impl AgentProvider {
             session_path,
             prompt_history,
             turns: saved.turns,
+            mcp: crate::mcp::McpRegistry::new(),
+            mcp_servers: config.mcp_servers.clone(),
         };
         if !cfg!(test) {
             provider.probe_context_limit();
+            if !provider.mcp_servers.is_empty() {
+                provider
+                    .mcp
+                    .discover_in_background(provider.mcp_servers.clone());
+            }
         }
         provider
     }
@@ -441,9 +450,21 @@ impl AgentProvider {
         }
     }
 
+    fn all_tool_schemas(&self) -> Vec<serde_json::Value> {
+        let mut schemas = tools::tool_schemas();
+        schemas.extend(self.mcp.openai_tool_schemas());
+        schemas
+    }
+
     fn estimate_request_tokens(&self) -> usize {
         let sys_bytes = SYSTEM_PROMPT.len() + 256;
-        let tool_bytes = tools::tool_schemas_json_bytes();
+        let mcp_bytes: usize = self
+            .mcp
+            .openai_tool_schemas()
+            .iter()
+            .map(|v| v.to_string().len())
+            .sum();
+        let tool_bytes = tools::tool_schemas_json_bytes() + mcp_bytes;
         let hist_bytes: usize = self
             .history
             .iter()
@@ -663,6 +684,22 @@ impl AgentProvider {
                 ctx.right_summary,
             ));
         }
+        let mcp_tools = self.mcp.tool_count();
+        if mcp_tools > 0 {
+            let names: Vec<String> = self
+                .mcp
+                .statuses()
+                .into_iter()
+                .filter(|s| s.error.is_none() && s.tool_count > 0)
+                .map(|s| format!("{} ({} tools)", s.name, s.tool_count))
+                .collect();
+            if !names.is_empty() {
+                sys.push_str(&format!(
+                    "\nExternal MCP servers connected: {} (prefixed mcp__<server>__<tool>; gated unless read-only).",
+                    names.join(", ")
+                ));
+            }
+        }
         let mut out = Vec::with_capacity(self.history.len() + 1);
         out.push(ChatMessage::system(sys));
         out.extend(self.history.iter().cloned());
@@ -671,7 +708,7 @@ impl AgentProvider {
 
     fn spawn_llm_stream(&mut self) {
         let model = self.effective_model();
-        let tools = tools::tool_schemas();
+        let tools = self.all_tool_schemas();
         let preflight_budget = (self.ctx_limit.saturating_sub(2048) * 85 / 100).max(2048);
         if let Some((before_est, after_est, _)) = self.compact_to_budget(preflight_budget) {
             self.push_entry(ChatEntry {
@@ -759,11 +796,12 @@ impl AgentProvider {
                     "args": audit_tool_args(&call.function.arguments),
                 }),
             );
-            match tools::evaluate(
+            match tools::evaluate_with_mcp(
                 &call.id,
                 &call.function.name,
                 &call.function.arguments,
                 &ctx,
+                Some(&self.mcp),
             ) {
                 GateDecision::Deny {
                     tool_name,
@@ -1178,10 +1216,15 @@ impl Provider for AgentProvider {
             ("Turns".into(), self.turns.to_string()),
             (
                 "Tools".into(),
-                format!(
-                    "{} registered (read-only + gated)",
-                    tools::tool_schemas_ref().len()
-                ),
+                {
+                    let builtin = tools::tool_schemas_ref().len();
+                    let ext = self.mcp.tool_count();
+                    if ext > 0 {
+                        format!("{builtin} built-in + {ext} MCP tools")
+                    } else {
+                        format!("{builtin} registered (read-only + gated)")
+                    }
+                },
             ),
             (
                 "State".into(),
@@ -1196,6 +1239,18 @@ impl Provider for AgentProvider {
                 },
             ),
         ];
+        for st in self.mcp.statuses() {
+            let val = match st.error {
+                Some(e) => format!("error ({}): {e}", st.transport),
+                None => format!(
+                    "{} tools ({}, {})",
+                    st.tool_count,
+                    st.transport,
+                    if st.read_only { "read-only" } else { "gated" }
+                ),
+            };
+            rows.push((format!("MCP:{}", sanitize(&st.name)), val));
+        }
         if let Some(p) = self.audit.path() {
             rows.push(("Audit log".into(), sanitize(&p.display().to_string())));
         }
@@ -1214,6 +1269,12 @@ impl Provider for AgentProvider {
         let changed = self.url != new_url || self.model != new_model;
         self.url = new_url;
         self.model = new_model;
+        if self.mcp_servers != config.mcp_servers {
+            self.mcp_servers = config.mcp_servers.clone();
+            if !cfg!(test) {
+                self.mcp.discover_in_background(self.mcp_servers.clone());
+            }
+        }
         if changed && !cfg!(test) {
             self.probe_context_limit();
         }

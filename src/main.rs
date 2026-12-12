@@ -8,6 +8,7 @@ mod history;
 mod jobs;
 mod llm;
 mod markdown;
+mod mcp;
 mod net;
 mod provider;
 mod rmtree;
@@ -41,6 +42,7 @@ use config::DisplayMode;
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
     dump_tool_schemas: bool,
+    mcp_server: bool,
     run_job: Option<std::path::PathBuf>,
     show_version: bool,
     show_help: bool,
@@ -67,6 +69,8 @@ fn parse_cli(args: &[String]) -> Result<CliOpts> {
         let a = args[i].as_str();
         if a == "--dump-tool-schemas" {
             opts.dump_tool_schemas = true;
+        } else if a == "--mcp-server" {
+            opts.mcp_server = true;
         } else if a == "--run-job" {
             i += 1;
             let Some(path) = args.get(i) else {
@@ -108,7 +112,8 @@ fn print_help() {
          \t--ascii             Force 16-color pure 7-bit ASCII mode (serial / IPMI / minimal TTY)\n\
          \t-V, --version       Print version and exit\n\
          \t-h, --help          Print this help and exit\n\
-         \t--dump-tool-schemas Print Agent tool JSON schemas and exit\n",
+         \t--dump-tool-schemas Print Agent tool JSON schemas and exit\n\
+         \t--mcp-server        Run as a read-only stdio MCP server (JSON-RPC 2.0) and exit\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -127,6 +132,9 @@ fn main() -> Result<()> {
     if cli.dump_tool_schemas {
         println!("{}", serde_json::to_string_pretty(&tools::tool_schemas())?);
         return Ok(());
+    }
+    if cli.mcp_server {
+        return mcp::run_mcp_server();
     }
     if let Some(path) = cli.run_job {
         return durable_jobs::run_worker(&path);

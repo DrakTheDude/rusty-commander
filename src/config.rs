@@ -7,6 +7,7 @@
 //! - Keys we do not know (a newer version, a typo) are kept on save, not silently dropped.
 //! - Saves are atomic: write a temp file, then rename over the old one.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -141,6 +142,64 @@ impl FileSort {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration for one external MCP server under `[mcp_servers.<name>]` in `config.toml`.
+///
+/// Transport is chosen by setting either `command` (stdio child process) or `url`
+/// (Streamable HTTP / HTTPS JSON-RPC 2.0 endpoint).
+///
+/// Safety is fail-closed by default:
+/// - `read_only = false` (default): every tool from this server opens Rusty's ephemeral
+///   60 s human approval gate (`A` approves, `Enter` ignored).
+/// - `read_only = true`: all tools from this server run automatically without gating.
+/// - `read_only_tools = [...]`: allowlist specific tool names to run without gating while
+///   keeping all other tools on the server gated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Stdio transport: executable path or name on `$PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Stdio transport: arguments passed to `command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Stdio transport: extra env vars (`$VAR` values expand from the parent environment).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Streamable HTTP/HTTPS transport: full endpoint URL (e.g. `https://host/mcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Streamable HTTP/HTTPS transport: env var name holding the Bearer token (never store raw secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Allow all tools from this server to run without Rusty's approval gate (default: false).
+    #[serde(default)]
+    pub read_only: bool,
+    /// Specific tool names on this server allowed to run without Rusty's approval gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_tools: Vec<String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            api_key_env: None,
+            read_only: false,
+            read_only_tools: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -171,6 +230,9 @@ pub struct Config {
     pub llm_api_key_env: String,
     /// Saved folder bookmarks (`Ctrl+B`).
     pub bookmarks: Vec<String>,
+    /// External MCP servers (`[mcp_servers.<name>]`) exposed to the Agent under Rusty's safety gates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// Keys this version does not know, kept so a save does not delete them.
     #[serde(flatten)]
     pub other: toml::Table,
@@ -194,6 +256,7 @@ impl Default for Config {
             llm_model: crate::llm::DEFAULT_LLM_MODEL.into(),
             llm_api_key_env: crate::llm::DEFAULT_API_KEY_ENV.into(),
             bookmarks: Vec::new(),
+            mcp_servers: BTreeMap::new(),
             other: toml::Table::new(),
         }
     }

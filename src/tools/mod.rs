@@ -23,11 +23,13 @@ use std::time::{Duration, Instant};
 use crate::caps::Caps;
 use crate::provider::sanitize;
 
-pub use evaluate::evaluate;
+pub use evaluate::{evaluate, evaluate_with_mcp};
 pub use gated::execute_approved;
 pub use policy::{normalize_lexical_pub, resolve_path};
 pub use readonly::execute_read_only;
-pub use schema::{tool_schemas, tool_schemas_json_bytes, tool_schemas_ref};
+pub use schema::{
+    tier_of as tier_of_tool, tool_schemas, tool_schemas_json_bytes, tool_schemas_ref,
+};
 #[cfg(test)]
 pub(crate) use schema::tier_of;
 
@@ -142,6 +144,12 @@ pub enum ReadOnlyPlan {
         lines: usize,
         previous: bool,
     },
+    McpCall {
+        server: String,
+        tool_name: String,
+        arguments: serde_json::Value,
+        server_cfg: crate::config::McpServerConfig,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +222,12 @@ pub enum GatedAction {
         name: String,
         before_generation: Option<u64>,
     },
+    McpCall {
+        server: String,
+        tool_name: String,
+        arguments: serde_json::Value,
+        server_cfg: crate::config::McpServerConfig,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +267,11 @@ impl PendingApproval {
             GatedAction::EditTextFile { diff_preview, .. } => {
                 Some(format_content_preview(diff_preview, max_lines))
             }
+            GatedAction::McpCall { arguments, .. } => {
+                let pretty = serde_json::to_string_pretty(arguments)
+                    .unwrap_or_else(|_| arguments.to_string());
+                Some(format_content_preview(&pretty, max_lines))
+            }
             _ => None,
         }
     }
@@ -262,6 +281,7 @@ impl PendingApproval {
         match &self.action {
             GatedAction::WriteTextFile { .. } => Some(self.target_identity.as_str()),
             GatedAction::EditTextFile { .. } => Some("diff"),
+            GatedAction::McpCall { .. } => Some("mcp_args.json"),
             _ => None,
         }
     }
