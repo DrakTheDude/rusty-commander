@@ -3,6 +3,18 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.8.1] - 2026-12-12
+
+### Fixed
+- **Eliminated TUI & Headline Micro-Freezes Across Kubernetes, Docker & systemd Panels:**
+  - **Kubernetes (`F2 → Kubernetes`):** Moved initial context lookup, navigation (`Enter`/`Backspace`/`F4 AllPods`), and 5-second auto-refreshes off the TUI thread onto background workers with generation tracking (discarding stale results), `--request-timeout=4s`, and parallel primary/secondary workload fetches — eliminating 5–10 s freezes on slow, cold, or unreachable WSL/remote clusters.
+  - **Containers (`F2 → Containers`):** Moved `docker ps`, `docker images`, and `docker volume ls` off the TUI thread to run in parallel on a background worker, eliminating periodic 3-second headline micro-stutters.
+  - **Services (`F2 → Services`):** Moved `systemctl list-units` and `systemctl list-unit-files` to run in parallel on a background worker with a 5 s timeout guard.
+  - Added `Provider::loading()` fast wakeups (50 ms render on arrival) and key-anchored cursor preservation in `Panel::poll()`.
+
+### Changed
+- **Cleaner `F1 Help` Layout:** Grouped shortcuts into 5 visually divided sections (**Navigation & Panels**, **Files & Actions**, **Command Line & Shell**, **AI Agent (Rusty)**, **App & Mouse**) with highlighted keycap labels, dimmed hints, ASCII fallback dividers, and full `1.8.x` shortcut coverage.
+
 ## [1.8.0] - 2026-12-12
 
 ### Added
