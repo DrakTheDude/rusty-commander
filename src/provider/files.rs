@@ -917,11 +917,30 @@ impl Provider for FilesProvider {
             let Some(ch) = arch.children.get(idx - 1).cloned() else {
                 bail!("nothing selected");
             };
-            let dest_dir = ctx
-                .dest
-                .map(Path::to_path_buf)
-                .or_else(|| ctx.target_dir.map(Path::to_path_buf))
-                .ok_or_else(|| anyhow::anyhow!("open a Files folder in the other panel to extract into"))?;
+            let dest_dir = if let Some(typed) = ctx.input.map(str::trim).filter(|s| !s.is_empty()) {
+                let expanded = if let Some(rest) = typed.strip_prefix('~')
+                    && (rest.is_empty() || rest.starts_with('/'))
+                {
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    home.join(rest.trim_start_matches('/'))
+                } else {
+                    PathBuf::from(typed)
+                };
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.cwd.join(expanded)
+                }
+            } else {
+                ctx.dest
+                    .map(Path::to_path_buf)
+                    .or_else(|| ctx.target_dir.map(Path::to_path_buf))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("open a Files folder in the other panel to extract into")
+                    })?
+            };
             let archive_path = arch.archive_path.clone();
             let kind = arch.kind;
             let label = format!("Extract {} → {}/", sanitize(&ch.name), short_dir(&dest_dir));

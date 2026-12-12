@@ -3558,6 +3558,10 @@ fn archive_f5_extracts_member_into_opposite_panel_via_app_fkey() {
         .unwrap();
     app.panels[0].cursor = doc_idx;
     app.handle_key(key(KeyCode::F(5)));
+    // With confirm_transfer=true (default), F5 opens the pre-filled "Extract to folder:" prompt.
+    assert!(app.prompt.is_some());
+    assert_eq!(app.cmdline, out_dir.display().to_string());
+    app.handle_key(key(KeyCode::Enter));
 
     // Wait for background extract job to land.
     for _ in 0..80 {
@@ -3571,7 +3575,7 @@ fn archive_f5_extracts_member_into_opposite_panel_via_app_fkey() {
     assert!(!verdict.error, "extract failed: {}", verdict.text);
     assert!(verdict.text.contains("Extracted"), "{}", verdict.text);
     assert_eq!(
-        fs::read_to_string(out_dir.join("usr/share/doc/README.md")).unwrap(),
+        fs::read_to_string(out_dir.join("doc/README.md")).unwrap(),
         "# Extracted OK\n"
     );
 }

@@ -863,11 +863,25 @@ impl App {
         }
 
         // Copy and move between real Files folders: open the NC transfer/conflict dialog.
-        // Virtual sources (e.g. F5 Extract from inside a read-only archive) run directly
-        // through `perform()` targeting the opposite panel's `current_dir`.
+        // Virtual sources (e.g. F5 Extract from inside a read-only archive): ask for the
+        // destination folder pre-filled with the opposite panel's folder (when confirm_transfer
+        // is on), or extract directly when confirm_transfer is off.
         if def.needs_target_dir {
             if self.panels[side].provider.current_dir().is_some() {
                 self.start_transfer(side, &[idx], key, def.label);
+            } else if self.config.confirm_transfer {
+                let default_dst = self.panels[1 - side]
+                    .provider
+                    .current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.set_cmdline(default_dst);
+                self.prompt = Some(PendingPrompt {
+                    side,
+                    item,
+                    key,
+                    label: "Extract to folder: ",
+                });
             } else {
                 self.perform(side, idx, key, None);
             }
