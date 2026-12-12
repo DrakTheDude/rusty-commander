@@ -1,0 +1,44 @@
+# Manually rebuild & deploy the GPG-signed GitHub Pages APT repository from the latest Release.
+# Useful after rotating APT_GPG_PRIVATE_KEY or refreshing the APT landing page without cutting a tag.
+name: Publish APT Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  apt-pages:
+    runs-on: ubuntu-22.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download latest release .deb assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          tag="$(gh release view --json tagName -q .tagName)"
+          echo "RELEASE_VER=${tag#v}" >> "$GITHUB_ENV"
+          gh release download "$tag" -p "*.deb" -p "SHA256SUMS" -D dist
+          ls -la dist
+      - name: Install dpkg-dev & apt-utils
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils
+      - name: Build GPG-signed APT repository site
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          chmod +x packaging/build-apt-repo.sh
+          packaging/build-apt-repo.sh dist apt-site "$RELEASE_VER"
+          ls -la apt-site apt-site/dists/stable
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apt-site
+      - id: deployment
+        uses: actions/deploy-pages@v4

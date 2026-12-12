@@ -122,10 +122,12 @@ ssh my-server rusty-commander --mcp-server
 
 ### Ubuntu 22.04+ / Debian 12+ (APT Repository or `.deb`)
 
-Install and receive automatic updates via the GitHub Pages APT repository (`amd64` & `arm64`):
+Install and receive automatic GPG-verified updates via the GitHub Pages APT repository (`amd64` & `arm64`):
 
 ```bash
-echo "deb [trusted=yes] https://drakthedude.github.io/rusty-commander stable main" \
+curl -fsSL https://drakthedude.github.io/rusty-commander/rusty-commander.gpg \
+  | sudo tee /usr/share/keyrings/rusty-commander.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/rusty-commander.gpg] https://drakthedude.github.io/rusty-commander stable main" \
   | sudo tee /etc/apt/sources.list.d/rusty-commander.list
 sudo apt update && sudo apt install rusty-commander
 ```
