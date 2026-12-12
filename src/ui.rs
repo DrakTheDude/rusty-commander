@@ -2546,50 +2546,75 @@ fn draw_popup(
         }
         Popup::Help { scroll } => {
             help_scroll = Some(*scroll);
-            (
-                "Help".into(),
-                [
-                    "Tab           switch panel",
-                    "Enter         open / run / execute command line (Services: logs)",
-                    "Backspace     up one level",
-                    "F2            choose what this panel shows",
-                    "F3            view file (syntax/Markdown/hex) or item info",
-                    "F4            edit: a file, a service override, a launcher copy",
-                    "F5..F8        actions; they change per panel and per item",
-                    "Insert        mark a row (Shift+arrows mark as they move);",
-                    "              + / - mark or unmark by pattern, * inverts, Esc clears.",
-                    "              F5 F6 F8 in Files act on everything marked",
-                    "F8 F8         destructive: first press arms (red),",
-                    "              the same key again acts, anything else cancels",
-                    "F9            layout: Split / Detail (live details) / Full",
-                    "cd <path>     go to a folder (Files)",
-                    "<cmd> Enter   run in your shell, in this folder",
-                    "bg <cmd>      run as a durable background job (survives Ctrl+Q; F2 → Jobs)",
-                    "Ctrl+R        re-read both panels",
-                    "F10           search: type to filter this panel; Enter keeps,",
-                    "              Esc clears (Esc again later clears a kept filter)",
-                    "Ctrl+T        switch skin",
-                    "Ctrl+F        find by name below this folder (*.rs works);",
-                    "              results stream in; Enter shows one in Files",
-                    "Ctrl+B        folder bookmarks (a adds current folder, d removes)",
-                    "Alt+S         cycle Files sort order (name / size / modified / extension)",
-                    "Ctrl+O        hide the panels: your shell; exit or Ctrl+D returns",
-                    "← → / Del     move cursor & edit text in input line (Ctrl+←/→ word, Home/End)",
-                    "Ctrl+V / Y    paste clipboard (or terminal Ctrl+Shift+V); copy input / Agent reply",
-                    "Ctrl+U / W    clear input line / delete previous word",
-                    "Ctrl+A        Ask Rusty about the selected item (opens Agent opposite)",
-                    "Ctrl+K        Agent: compact older tool payloads to free context window",
-                    "Ctrl+E Ctrl+X command or Agent prompt history back / forward; Alt+F8 list",
-                    "              (start a command with a space to keep it out)",
-                    "Ctrl+S        settings",
-                    "Ctrl+Q        quit",
-                    "Mouse         click selects, double click opens (as Enter),",
-                    "              right click is Esc; F-keys and ≡ Settings click too",
-                ]
-                .into_iter()
-                .map(Line::from)
-                .collect(),
-            )
+            let rule = if t.ascii { "-" } else { "─" };
+            let section = |title: &str| {
+                let tail = rule.repeat(56usize.saturating_sub(title.chars().count() + 4));
+                Line::from(vec![
+                    Span::styled(format!(" {rule}{rule} {title} "), t.popup_border),
+                    Span::styled(tail, t.popup_dim),
+                ])
+            };
+            let row = |key: &str, desc: &str| {
+                if key.is_empty() {
+                    Line::from(vec![
+                        Span::raw("                 "),
+                        Span::styled(desc.to_string(), t.popup_dim),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!(" {key:<15} "), t.popup_label),
+                        Span::raw(desc.to_string()),
+                    ])
+                }
+            };
+            let lines = vec![
+                section("Navigation & Panels"),
+                row("Tab", "switch active panel"),
+                row("Enter", "open / drill in / run command line (Services & Pods: logs)"),
+                row("Backspace", "go up one level"),
+                row("F2", "choose what this panel shows (Files, Jobs, K8s, Agent, …)"),
+                row("F9", "cycle layout: Split / Detail (live graphs) / Full"),
+                row("F10", "filter this panel as you type (Enter keeps, Esc clears)"),
+                row("Ctrl+F", "find files by name below this folder (*.rs works)"),
+                row("Ctrl+R", "refresh both panels"),
+                Line::raw(""),
+                section("Files & Actions"),
+                row("F3", "view file (syntax/Markdown/hex + / search, n/N) or item info"),
+                row("F4", "edit file, systemd override, Compose file, or launcher copy"),
+                row("F5..F8", "context actions; labels adapt per panel and selected row"),
+                row("F8 F8", "destructive guard: first press arms red, second press acts"),
+                row("Insert", "mark row (Shift+↑↓ marks while moving); + / - pattern,"),
+                row("", "* inverts, Esc clears; F5/F6/F8 in Files act on all marks"),
+                row("Alt+S", "cycle Files sort (Name / Size / Modified / Extension)"),
+                row("Ctrl+B", "folder bookmarks (a adds current folder, d removes)"),
+                row("Vim mode", "optional j/k/h/l, g/G, and / filter (enable in Ctrl+S)"),
+                Line::raw(""),
+                section("Command Line & Shell"),
+                row("cd <path>", "change folder in active Files panel"),
+                row("<cmd> Enter", "run command in your shell in the active folder"),
+                row("bg <cmd>", "run as durable background job (survives Ctrl+Q; F2 → Jobs)"),
+                row("Ctrl+O", "drop into interactive shell (exit or Ctrl+D returns)"),
+                row("← → / Del", "edit input line (Ctrl+←/→ word, Home/End)"),
+                row("Ctrl+U / W", "clear input line / delete previous word"),
+                row("Ctrl+V / Y", "paste clipboard; copy input line or last Agent reply"),
+                row("Ctrl+E / X", "command or prompt history back / forward (Alt+F8 list;"),
+                row("", "prefix a command with a space to keep it out of history)"),
+                Line::raw(""),
+                section("AI Agent (Rusty)"),
+                row("Ctrl+A", "Ask Rusty about the selected item (opens Agent opposite)"),
+                row("F4 / F5 / F7", "new chat / pick model / run model benchmark suite"),
+                row("F6 / Enter", "open paused approval gate (only A approves, Esc denies)"),
+                row("Ctrl+K", "compact older tool outputs to free context window"),
+                row("F8 / Ctrl+C", "stop active stream or benchmark (never quits Rusty)"),
+                Line::raw(""),
+                section("App & Mouse"),
+                row("Ctrl+T", "toggle skin (Ubuntu / Classic Norton Commander)"),
+                row("Ctrl+S", "settings (display mode, sort, Vim mode, LLM URL & auth)"),
+                row("Ctrl+Q", "quit (durable background jobs keep running)"),
+                row("Mouse", "click selects, double click opens (as Enter),"),
+                row("", "right click is Esc; F-keys and ≡ Settings click too"),
+            ];
+            ("Help".into(), lines)
         }
         Popup::Info { title, rows } => {
             let kw = rows

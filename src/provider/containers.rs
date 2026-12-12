@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -326,12 +326,19 @@ enum ContainerView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Up,
+    Loading,
     Project(String),
     Container(usize),
     ImagesFolder,
     VolumesFolder,
     Image(usize),
     Volume(usize),
+}
+
+struct DockerSnapshot {
+    all: Result<Vec<Container>, String>,
+    images: Option<Vec<DockerImage>>,
+    volumes: Option<Vec<DockerVolume>>,
 }
 
 pub struct ContainersProvider {
@@ -344,6 +351,9 @@ pub struct ContainersProvider {
     usage: Arc<Mutex<HashMap<String, Usage>>>,
     stats_busy: Arc<AtomicBool>,
     stats_at: Option<Instant>,
+    pending: Option<mpsc::Receiver<DockerSnapshot>>,
+    loaded: bool,
+    last_error: Option<String>,
     editor: String,
 }
 
@@ -354,15 +364,77 @@ impl ContainersProvider {
             images: Vec::new(),
             volumes: Vec::new(),
             view: ContainerView::Top,
-            rows: Vec::new(),
-            items: Vec::new(),
+            rows: vec![Row::Loading],
+            items: vec![Item {
+                key: "loading".into(),
+                name: "Loading Docker containers…".into(),
+                cols: vec!["fetching…".into(), String::new(), String::new(), String::new()],
+                kind: ItemKind::Dim,
+            }],
             usage: Arc::default(),
             stats_busy: Arc::default(),
             stats_at: None,
+            pending: None,
+            loaded: false,
+            last_error: None,
             editor: super::default_editor(),
         };
-        p.refresh()?;
+        p.spawn_refresh();
+        p.stats_in_background();
         Ok(p)
+    }
+
+    /// Run `docker ps`, `docker images`, and `docker volume ls` in parallel on a background
+    /// thread so a slow/restarting Docker daemon never freezes the TUI thread.
+    fn spawn_refresh(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let (ps_res, img_res, vol_res) = std::thread::scope(|s| {
+                let h1 = s.spawn(|| docker(&["ps", "-a", "--no-trunc", "--format", LIST_FORMAT]));
+                let h2 = s.spawn(|| {
+                    docker(&[
+                        "images",
+                        "--format",
+                        "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}\t{{.CreatedSince}}",
+                    ])
+                });
+                let h3 = s.spawn(|| {
+                    docker(&[
+                        "volume",
+                        "ls",
+                        "--format",
+                        "{{.Name}}\t{{.Driver}}\t{{.Mountpoint}}",
+                    ])
+                });
+                (
+                    h1.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("docker ps worker panicked"))),
+                    h2.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("docker images worker panicked"))),
+                    h3.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("docker volume worker panicked"))),
+                )
+            });
+            let all = match ps_res {
+                Ok(text) => {
+                    let mut list = parse_ps(&text);
+                    list.sort_by(|a, b| a.name.cmp(&b.name));
+                    Ok(list)
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let images = img_res.ok().map(|t| parse_images(&t));
+            let volumes = vol_res.ok().map(|t| parse_volumes(&t));
+            let _ = tx.send(DockerSnapshot {
+                all,
+                images,
+                volumes,
+            });
+        });
     }
 
     /// Kick off `docker stats` on a thread, at most every 3 s; results land in `usage`.
@@ -640,6 +712,7 @@ impl ContainersProvider {
                 format!("p:{p}"),
             )),
             Row::Up
+            | Row::Loading
             | Row::ImagesFolder
             | Row::VolumesFolder
             | Row::Image(_)
@@ -707,36 +780,64 @@ impl Provider for ContainersProvider {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let text = docker(&["ps", "-a", "--no-trunc", "--format", LIST_FORMAT])?;
-        self.all = parse_ps(&text);
-        self.all.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Ok(img_txt) = docker(&[
-            "images",
-            "--format",
-            "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}\t{{.CreatedSince}}",
-        ]) {
-            self.images = parse_images(&img_txt);
-        }
-        if let Ok(vol_txt) = docker(&[
-            "volume",
-            "ls",
-            "--format",
-            "{{.Name}}\t{{.Driver}}\t{{.Mountpoint}}",
-        ]) {
-            self.volumes = parse_volumes(&vol_txt);
-        }
-        if let ContainerView::Project(p) = &self.view
-            && !self.all.iter().any(|c| &c.project == p)
-        {
-            self.view = ContainerView::Top; // the project went away (compose down elsewhere)
-        }
+        self.spawn_refresh();
         self.stats_in_background();
-        self.build();
+        if self.loaded {
+            self.build();
+        }
         Ok(())
     }
 
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snap) => {
+                self.pending = None;
+                match snap.all {
+                    Ok(all) => {
+                        self.all = all;
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                if let Some(images) = snap.images {
+                    self.images = images;
+                }
+                if let Some(volumes) = snap.volumes {
+                    self.volumes = volumes;
+                }
+                if let ContainerView::Project(p) = &self.view
+                    && !self.all.iter().any(|c| &c.project == p)
+                {
+                    self.view = ContainerView::Top; // the project went away (compose down elsewhere)
+                }
+                self.loaded = true;
+                self.stats_in_background();
+                self.build();
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn status(&self, idx: usize) -> String {
+        if let Some(err) = &self.last_error {
+            return format!("docker error: {}", sanitize(err));
+        }
         match self.rows.get(idx) {
+            Some(Row::Loading) => "Loading Docker containers, images & volumes in background…".into(),
             Some(Row::Container(i)) => {
                 let c = &self.all[*i];
                 format!("{}  {}", sanitize(&c.image), sanitize(&c.status))
@@ -805,7 +906,7 @@ impl Provider for ContainersProvider {
                     .full_screen(),
                 )))
             }
-            Some(Row::Image(_)) | Some(Row::Volume(_)) | None => Ok(Nav::Stay),
+            Some(Row::Loading) | Some(Row::Image(_)) | Some(Row::Volume(_)) | None => Ok(Nav::Stay),
         }
     }
 
@@ -1168,6 +1269,9 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
             usage: Arc::default(),
             stats_busy: Arc::default(),
             stats_at: None,
+            pending: None,
+            loaded: true,
+            last_error: None,
             editor: "vi".into(),
         };
         p.all.sort_by(|a, b| a.name.cmp(&b.name));

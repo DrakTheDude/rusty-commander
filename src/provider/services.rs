@@ -9,11 +9,13 @@
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ratatui::layout::Constraint;
 
+use crate::caps::output_within;
 use crate::jobs::JobEnd;
 
 use super::{
@@ -105,12 +107,9 @@ pub fn parse_unit_files(stdout: &str) -> HashMap<String, String> {
 }
 
 fn systemctl_out(args: &[&str]) -> Result<String> {
-    let out = Command::new("systemctl")
-        .args(args)
-        .args(["--no-pager"])
-        .stdin(Stdio::null())
-        .output()
-        .context("run systemctl")?;
+    let mut cmd = Command::new("systemctl");
+    cmd.args(args).args(["--no-pager"]).stdin(Stdio::null());
+    let out = output_within(&mut cmd, Duration::from_secs(5)).context("run systemctl")?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -234,10 +233,19 @@ fn try_quiet(verb: Verb, unit: &str) -> Result<bool> {
     Ok(false)
 }
 
+struct ServicesSnapshot {
+    units: Vec<Unit>,
+    items: Vec<Item>,
+    truncated: bool,
+    error: Option<String>,
+}
+
 pub struct ServicesProvider {
     units: Vec<Unit>,
     items: Vec<Item>,
     truncated: bool,
+    pending: Option<mpsc::Receiver<ServicesSnapshot>>,
+    last_error: Option<String>,
     editor: String,
 }
 
@@ -265,12 +273,114 @@ impl ServicesProvider {
     pub fn new() -> Result<Self> {
         let mut p = Self {
             units: vec![],
-            items: vec![],
+            items: vec![Item {
+                key: "loading".into(),
+                name: "Loading systemd services…".into(),
+                cols: vec!["fetching…".into(), String::new(), String::new()],
+                kind: ItemKind::Dim,
+            }],
             truncated: false,
+            pending: None,
+            last_error: None,
             editor: super::default_editor(),
         };
-        p.refresh()?;
+        p.spawn_refresh();
         Ok(p)
+    }
+
+    /// Run `systemctl list-units` and `systemctl list-unit-files` in parallel on a background
+    /// thread so a slow systemd daemon never freezes the TUI thread.
+    fn spawn_refresh(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let (listed_res, files_res) = std::thread::scope(|s| {
+                let h1 = s.spawn(|| {
+                    systemctl_out(&[
+                        "list-units",
+                        "--type=service",
+                        "--all",
+                        "--plain",
+                        "--no-legend",
+                    ])
+                });
+                let h2 = s.spawn(|| {
+                    systemctl_out(&[
+                        "list-unit-files",
+                        "--type=service",
+                        "--no-legend",
+                        "--plain",
+                    ])
+                });
+                (
+                    h1.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("systemctl list-units panicked"))),
+                    h2.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("systemctl list-unit-files panicked"))
+                    }),
+                )
+            });
+            let snap = match (listed_res, files_res) {
+                (Ok(listed), Ok(files_raw)) => {
+                    let files = parse_unit_files(&files_raw);
+                    let mut units = parse_list_units(&listed);
+                    let loaded: std::collections::HashSet<String> =
+                        units.iter().map(|u| u.name.clone()).collect();
+                    for (name, state) in &files {
+                        if !loaded.contains(name) && !name.contains("@.") {
+                            units.push(Unit {
+                                name: name.clone(),
+                                load: "unloaded".into(),
+                                active: "inactive".into(),
+                                sub: "dead".into(),
+                                description: String::new(),
+                                boot: state.clone(),
+                            });
+                        }
+                    }
+                    for u in &mut units {
+                        let template = u
+                            .name
+                            .split_once('@')
+                            .map(|(prefix, _)| format!("{prefix}@.service"));
+                        if let Some(state) = files
+                            .get(&u.name)
+                            .or_else(|| template.and_then(|t| files.get(&t)))
+                        {
+                            u.boot = state.clone();
+                        }
+                    }
+                    units.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.name.cmp(&b.name)));
+                    let truncated = units.len() > LISTING_CAP;
+                    units.truncate(LISTING_CAP);
+                    let items = units
+                        .iter()
+                        .map(|u| Item {
+                            key: u.name.clone(),
+                            name: sanitize(u.short()),
+                            cols: vec![sanitize(&u.active), sanitize(&u.sub), sanitize(&u.boot)],
+                            kind: u.kind(),
+                        })
+                        .collect();
+                    ServicesSnapshot {
+                        units,
+                        items,
+                        truncated,
+                        error: None,
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => ServicesSnapshot {
+                    units: vec![],
+                    items: vec![],
+                    truncated: false,
+                    error: Some(e.to_string()),
+                },
+            };
+            let _ = tx.send(snap);
+        });
     }
 
     fn unit(&self, idx: usize) -> Result<&Unit> {
@@ -368,66 +478,49 @@ impl Provider for ServicesProvider {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        let listed = systemctl_out(&[
-            "list-units",
-            "--type=service",
-            "--all",
-            "--plain",
-            "--no-legend",
-        ])?;
-        let files = parse_unit_files(&systemctl_out(&[
-            "list-unit-files",
-            "--type=service",
-            "--no-legend",
-            "--plain",
-        ])?);
-        let mut units = parse_list_units(&listed);
-        // A disabled unit that was never started is not loaded, so list-units omits it.
-        // Add installed unit files too (but not templates like foo@.service).
-        let loaded: std::collections::HashSet<String> =
-            units.iter().map(|u| u.name.clone()).collect();
-        for (name, state) in &files {
-            if !loaded.contains(name) && !name.contains("@.") {
-                units.push(Unit {
-                    name: name.clone(),
-                    load: "unloaded".into(),
-                    active: "inactive".into(),
-                    sub: "dead".into(),
-                    description: String::new(),
-                    boot: state.clone(),
-                });
-            }
-        }
-        for u in &mut units {
-            // An instance (getty@tty1.service) takes its state from the template file.
-            let template = u
-                .name
-                .split_once('@')
-                .map(|(prefix, _)| format!("{prefix}@.service"));
-            if let Some(state) = files
-                .get(&u.name)
-                .or_else(|| template.and_then(|t| files.get(&t)))
-            {
-                u.boot = state.clone();
-            }
-        }
-        units.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.name.cmp(&b.name)));
-        self.truncated = units.len() > LISTING_CAP;
-        units.truncate(LISTING_CAP);
-        self.items = units
-            .iter()
-            .map(|u| Item {
-                key: u.name.clone(),
-                name: sanitize(u.short()),
-                cols: vec![sanitize(&u.active), sanitize(&u.sub), sanitize(&u.boot)],
-                kind: u.kind(),
-            })
-            .collect();
-        self.units = units;
+        self.spawn_refresh();
         Ok(())
     }
 
+    fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snap) => {
+                self.pending = None;
+                if let Some(err) = snap.error {
+                    self.last_error = Some(err);
+                    if self.units.is_empty() {
+                        self.items.clear();
+                    }
+                } else {
+                    self.last_error = None;
+                    self.units = snap.units;
+                    self.items = snap.items;
+                    self.truncated = snap.truncated;
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn status(&self, idx: usize) -> String {
+        if let Some(err) = &self.last_error {
+            return format!("systemctl error: {}", sanitize(err));
+        }
+        if self.units.is_empty() && self.pending.is_some() {
+            return "Loading systemd services in background…".into();
+        }
         let mut s = match self.units.get(idx) {
             Some(u) if !u.description.is_empty() => sanitize(&u.description),
             Some(u) => sanitize(&u.name),
@@ -653,6 +746,8 @@ not-a-service.socket                        loaded    active     listening    So
             units: parse_list_units(LIST),
             items: vec![],
             truncated: false,
+            pending: None,
+            last_error: None,
             editor: "vi".into(),
         };
         p.units[2].boot = "enabled".into(); // cron, running
