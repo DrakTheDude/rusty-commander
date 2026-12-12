@@ -3,6 +3,14 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.9.1] - 2026-12-12
+
+### Fixed
+- **Archive `F5 Extract` prompt, flattened output, and `.deb`/`.zip` extraction:**
+  - Fixed `F5 Extract` inside read-only archives (`.tar*`, `.zip`, `.deb`) previously returning silently through the Files transfer dialog; `F5` now opens an editable **`Extract to folder:`** prompt pre-filled with the opposite panel's path (supporting `~` and relative paths, and respecting `Confirm copy/move`).
+  - Single-file extracts now write cleanly to `<dest>/<filename>` without recreating nested ancestor directories, and folder extracts strip ancestor prefixes cleanly via `--strip-components` (and `<dir>/*` for `.zip`).
+  - Stopped masking real OS errors (such as `Permission denied`) behind `tar` prefix retry fallbacks, and formatted archive dates as `DD.MM.YY` so they no longer clip in the 8-character Date column.
+
 ## [1.9.0] - 2026-12-12
 
 ### Added
