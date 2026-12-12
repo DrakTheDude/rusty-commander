@@ -70,6 +70,7 @@ pub const FIND_PROMPT: u8 = 0;
 /// `PendingPrompt::key` for `+` and `-`: mark or unmark by pattern.
 pub const MARK_PROMPT: u8 = 250;
 pub const UNMARK_PROMPT: u8 = 251;
+pub const CHMOD_PROMPT: u8 = 252;
 /// `Armed::item` when a destructive key is armed on the marked rows rather than one row.
 pub const MARKED: &str = "\0marked";
 
@@ -309,10 +310,10 @@ impl App {
             return None;
         }
         match p.provider.source() {
-            Source::Files => {
+            Source::Files => p.provider.viewable_path(p.cursor).or_else(|| {
                 let path = p.provider.current_dir()?.join(&item.name);
                 path.is_file().then_some(path)
-            }
+            }),
             Source::Find => {
                 let path = PathBuf::from(&item.key);
                 path.is_file().then_some(path)
@@ -531,6 +532,97 @@ impl App {
             key: FIND_PROMPT,
             label: "Find (part of a name, or *.rs): ",
         });
+    }
+
+    pub(super) fn ask_chmod(&mut self) {
+        let p = &self.panels[self.active];
+        let Some(dir) = p.provider.current_dir() else {
+            self.error(anyhow::anyhow!(
+                "chmod requires a writable Files folder (exit archive first)"
+            ));
+            return;
+        };
+        if !p.has_selection() {
+            self.error(anyhow::anyhow!("nothing selected"));
+            return;
+        }
+        let item = &p.provider.items()[p.cursor];
+        if item.kind == crate::provider::ItemKind::Up && p.marked().is_empty() {
+            self.error(anyhow::anyhow!("cannot chmod `..`"));
+            return;
+        }
+        let current_octal = if p.marked().is_empty() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::symlink_metadata(dir.join(&item.name))
+                .ok()
+                .map(|m| format!("{:04o}", m.permissions().mode() & 0o7777))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let key = p.key_at(p.cursor);
+        self.set_cmdline(current_octal);
+        self.prompt = Some(PendingPrompt {
+            side: self.active,
+            item: key,
+            key: CHMOD_PROMPT,
+            label: "chmod (octal e.g. 0755, or +x/-x/go-rwx): ",
+        });
+    }
+
+    pub(super) fn apply_chmod_prompt(&mut self, side: usize, spec: &str) {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return;
+        }
+        let p = &self.panels[side];
+        let Some(dir) = p.provider.current_dir().map(Path::to_path_buf) else {
+            self.error(anyhow::anyhow!("chmod requires a writable Files folder"));
+            return;
+        };
+        let marked = p.marked();
+        let targets: Vec<PathBuf> = if !marked.is_empty() {
+            marked
+                .into_iter()
+                .filter_map(|i| p.provider.items().get(i))
+                .map(|it| dir.join(&it.name))
+                .collect()
+        } else if let Some(it) = p.provider.items().get(p.cursor)
+            && it.kind != crate::provider::ItemKind::Up
+        {
+            vec![dir.join(&it.name)]
+        } else {
+            self.error(anyhow::anyhow!("nothing selected"));
+            return;
+        };
+        if targets.len() == 1 {
+            match crate::provider::files::apply_chmod(&targets[0], spec) {
+                Ok(msg) => {
+                    self.verdict(msg, false);
+                    self.refresh_quiet();
+                }
+                Err(e) => self.error(e),
+            }
+        } else {
+            let mut ok = 0usize;
+            let mut errs = Vec::new();
+            for path in &targets {
+                match crate::provider::files::apply_chmod(path, spec) {
+                    Ok(_) => ok += 1,
+                    Err(e) => errs.push(format!("{e:#}")),
+                }
+            }
+            self.refresh_quiet();
+            if errs.is_empty() {
+                self.verdict(format!("chmod `{spec}` applied to {ok} items"), false);
+            } else {
+                self.error(anyhow::anyhow!(
+                    "chmod {ok}/{} succeeded; errors: {}",
+                    targets.len(),
+                    errs.join("; ")
+                ));
+            }
+        }
     }
 
     /// One-key sibling handoff (`Ctrl+A`): open/focus Rusty in the opposite panel and

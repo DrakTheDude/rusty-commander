@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 mod audit;
 mod caps;
 mod config;

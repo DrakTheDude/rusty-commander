@@ -31,7 +31,7 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 | **Agent** | Local LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
 | **Applications** | Installed `.desktop` launchers across system & user dirs | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
 | **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |
-| **Files** | Classic dual-pane file manager with configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), optional Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `F3` View, `F4` Edit, `F5` Copy, `F6` Move, `F7` Mkdir, `F8` Delete, `Alt+S` Sort, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
+| **Files** | Classic dual-pane file manager with archive browsing (`.tar*`/`.zip`/`.deb`), configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), `chmod` (`Alt+P`), optional XDG Trash & Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `Enter` open/browse archive, `F3` View, `F4` Edit, `F5` Copy/Extract, `F6` Move, `F7` Mkdir, `F8` Delete/Trash, `Alt+S` Sort, `Alt+P` chmod, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
 | **Jobs** | Detached durable background jobs with live progress, MB/s, and ETA | `Enter` jump to destination / inspect, `F3` view shell log, `F7` Clear done, `F8` Cancel / Remove |
 | **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads** (Deployments, StatefulSets, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps) **→ Pods** via `kubectl` | `Enter` drill / pod logs, `F3` Info & live YAML, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
 | **Network** | Live **Interfaces** (2-min RX/TX graphs), SMB/NFS **Shares**, `~/.ssh/config` **SSH Hosts**, and listening **Ports** | `Enter` open share / launch `ssh`, `F4` Active/All, `F5` Mount, `F6` Probe, `F7` Ping, `F8` Unmount / Forget |
@@ -92,6 +92,30 @@ All **30 MCP-shaped tools** are parsed, validated, and enforced in Rust outside 
 - **Fail-closed protections:** Unknown tools and critical targets (PID 1/2, kernel threads, this app & ancestors, `sshd`/`dbus`, `/`, `$HOME`, mount points, scaling `kube-system` to 0) are hard-denied before any gate opens. All actions log redacted JSONL to `~/.local/state/rusty-commander/agent.jsonl`.
 - **Companion docs & stack:** See [docs/local-llm.md](docs/local-llm.md) for measured 8 GB–24 GB GPU model benchmarks and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose stack + optional Windows WSL2 tray monitor.
 
+### Native MCP Client & Read-Only `--mcp-server`
+
+Connect external **Model Context Protocol (MCP)** servers over `stdio` or Streamable `http://` / `https://` in `~/.config/rusty-commander/config.toml`. External tools are namespaced as `mcp__<server>__<tool>` and **open Rusty's ephemeral 60 s approval gate by default** unless explicitly opted into `read_only` or `read_only_tools`:
+
+```toml
+[mcp_servers.prometheus]
+url = "https://mcp.homelab.internal/mcp"
+api_key_env = "PROM_MCP_TOKEN"
+read_only = true
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "$GITHUB_TOKEN" }
+read_only = false
+read_only_tools = ["get_issue", "list_repos"]
+```
+
+You can also expose Rusty's **17 read-only Linux diagnostic tools** to external MCP clients (local or over SSH) with zero extra daemons — mutating tools are never advertised or runnable in headless mode:
+
+```bash
+ssh my-server rusty-commander --mcp-server
+```
+
 ---
 
 ## Install
@@ -143,6 +167,7 @@ rusty-commander [OPTIONS]
   -V, --version       Print version and exit
   -h, --help          Print help and exit
   --dump-tool-schemas Print Agent tool JSON schemas and exit
+  --mcp-server        Run as a read-only stdio MCP server (JSON-RPC 2.0) and exit
 ```
 
 | Key / Command | Action |
@@ -156,14 +181,14 @@ rusty-commander [OPTIONS]
 | `F4`–`F8` | Context-sensitive actions for the active panel and item |
 | `F9` | Cycle layout: **Split** → **Detail** (live telemetry/graphs) → **Full** |
 | `F10` | Live filter current panel (`Enter` keeps, `Esc` clears) |
-| `Alt+S` / `Ctrl+B` | Files: cycle sort order (Name/Size/Modified/Ext) / open folder **Bookmarks** |
-| `Ctrl+F` | Recursive file search below current folder (`*.rs`, etc.) |
+| `Alt+S` / `Alt+P` | Files: cycle sort order (Name/Size/Modified/Ext) / change permissions (`chmod` octal or `+x`/`go-rwx`) |
+| `Ctrl+B` / `Ctrl+F` | Open folder **Bookmarks** / recursive file search below current folder (`*.rs`, etc.) |
 | `Ctrl+A` | **Ask Rusty** — open Agent opposite with selected item's context pre-filled |
 | `Ctrl+K` / `Ctrl+Y` | Agent: compact older tool outputs / copy last code block or reply |
 | `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
 | `Ctrl+T` | Toggle skin (**Ubuntu** / **Classic**) |
-| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, layout, refresh, editor, LLM URL/model/API key env) |
+| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 
 ---

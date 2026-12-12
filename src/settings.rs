@@ -20,13 +20,14 @@ pub enum Setting {
     Mouse,
     Headline,
     Confirm,
+    UseTrash,
     LlmUrl,
     LlmModel,
     LlmApiKeyEnv,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 14] = [
+    pub const ALL: [Setting; 15] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
@@ -38,6 +39,7 @@ impl Setting {
         Setting::Mouse,
         Setting::Headline,
         Setting::Confirm,
+        Setting::UseTrash,
         Setting::LlmUrl,
         Setting::LlmModel,
         Setting::LlmApiKeyEnv,
@@ -63,6 +65,7 @@ impl Setting {
             Setting::Mouse => "Mouse",
             Setting::Headline => "Headline",
             Setting::Confirm => "Confirm copy/move",
+            Setting::UseTrash => "Delete to Trash",
             Setting::LlmUrl => "LLM endpoint",
             Setting::LlmModel => "LLM model",
             Setting::LlmApiKeyEnv => "LLM API key env",
@@ -86,6 +89,7 @@ impl Setting {
             Setting::Mouse => "on: click ≡, rows, keys; select text with Shift+drag",
             Setting::Headline => "the bar under the menu when nothing runs: scroll or still",
             Setting::Confirm => "off: F5/F6 act at once; a name already taken still asks",
+            Setting::UseTrash => "on: F8 moves Files items to XDG Trash (~/.local/share/Trash)",
             Setting::LlmUrl => "Enter to type; ←→ cycles llama-swap (:9292) / Ollama (:11434)",
             Setting::LlmModel => {
                 "←→/Enter rotates live models from the LLM endpoint (also F5 in Agent)"
@@ -154,6 +158,7 @@ impl App {
             Setting::Hidden => if c.show_hidden { "shown" } else { "hidden" }.to_string(),
             Setting::Mouse => on_off(c.mouse),
             Setting::Confirm => on_off(c.confirm_transfer),
+            Setting::UseTrash => on_off(c.use_trash),
             Setting::Headline => match c.headline {
                 Headline::Scroll => "scroll".into(),
                 Headline::Still => "still".into(),
@@ -235,6 +240,7 @@ impl App {
             Setting::Hidden => c.show_hidden = !c.show_hidden,
             Setting::Mouse => c.mouse = !c.mouse,
             Setting::Confirm => c.confirm_transfer = !c.confirm_transfer,
+            Setting::UseTrash => c.use_trash = !c.use_trash,
             Setting::Headline => {
                 c.headline = match c.headline {
                     Headline::Scroll => Headline::Still,

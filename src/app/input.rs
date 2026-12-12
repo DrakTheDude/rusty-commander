@@ -9,7 +9,8 @@ use crate::durable_jobs::DurableSpec;
 use crate::provider::{Source, TerminalRun};
 
 use super::{
-    App, BACKSPACE_HOLD, FIND_PROMPT, MARK_PROMPT, PendingPrompt, Popup, UNMARK_PROMPT, home,
+    App, BACKSPACE_HOLD, CHMOD_PROMPT, FIND_PROMPT, MARK_PROMPT, PendingPrompt, Popup,
+    UNMARK_PROMPT, home,
 };
 
 impl App {
@@ -144,6 +145,12 @@ impl App {
             {
                 self.change_setting(crate::settings::Setting::FileSort, 1);
                 self.info(format!("File sort: {}", self.config.file_sort.label()));
+            }
+            KeyCode::Char('p' | 'P')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && self.panels[self.active].provider.source() == Source::Files =>
+            {
+                self.ask_chmod();
             }
             KeyCode::Char('b' | 'B') if ctrl => {
                 self.popup = Some(Popup::Bookmarks { selected: 0 });
@@ -450,6 +457,10 @@ impl App {
                     "{} {n}; {total} marked",
                     if on { "Marked" } else { "Unmarked" }
                 ));
+                return;
+            }
+            if p.key == CHMOD_PROMPT {
+                self.apply_chmod_prompt(p.side, &input);
                 return;
             }
             let panel = &self.panels[p.side];

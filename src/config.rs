@@ -222,6 +222,8 @@ pub struct Config {
     pub headline: Headline,
     /// F5/F6 open the "Copy X to:" dialog. Off: act at once; a name clash still asks.
     pub confirm_transfer: bool,
+    /// Move F8 deletes in Files panels to XDG Trash (~/.local/share/Trash) instead of permanent unlink.
+    pub use_trash: bool,
     /// OpenAI-compatible local LLM endpoint (e.g. llama-swap on :9292/v1 or Ollama on :11434/v1).
     pub llm_url: String,
     /// Model ID sent to the LLM endpoint (e.g. "qwen3.6-35b-a3b-nothink").
@@ -252,6 +254,7 @@ impl Default for Config {
             mouse: true,
             headline: Headline::Scroll,
             confirm_transfer: true,
+            use_trash: false,
             llm_url: crate::llm::DEFAULT_LLM_URL.into(),
             llm_model: crate::llm::DEFAULT_LLM_MODEL.into(),
             llm_api_key_env: crate::llm::DEFAULT_API_KEY_ENV.into(),

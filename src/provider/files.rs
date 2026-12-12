@@ -59,6 +59,17 @@ impl Drop for Loader {
     }
 }
 
+struct ArchiveState {
+    archive_path: PathBuf,
+    kind: crate::archive::ArchiveKind,
+    /// Virtual subfolder inside the archive (`""` = archive root).
+    inner_dir: String,
+    /// Full member list cached when the archive was opened.
+    all: Vec<crate::archive::ArchiveEntry>,
+    /// Current visible virtual children in `inner_dir` (index aligned with `entries` after `..`).
+    children: Vec<crate::archive::VirtualChild>,
+}
+
 pub struct FilesProvider {
     cwd: PathBuf,
     entries: Vec<Entry>,
@@ -66,7 +77,10 @@ pub struct FilesProvider {
     truncated: bool,
     show_hidden: bool,
     sort: crate::config::FileSort,
+    use_trash: bool,
     editor: String,
+    /// Active read-only virtual archive view (entered via `Enter` on `.tar*`/`.zip`/`.deb`).
+    archive: Option<ArchiveState>,
     /// The folder is on a network or WSL drive mount: every stat is a round trip, so details
     /// load in the background and there is no timed auto-refresh.
     slow: bool,
@@ -106,7 +120,9 @@ impl FilesProvider {
             truncated: false,
             show_hidden: true,
             sort: crate::config::FileSort::Name,
+            use_trash: false,
             editor: super::default_editor(),
+            archive: None,
             slow: false,
             slow_override: None,
             loader: None,
@@ -212,6 +228,51 @@ impl FilesProvider {
         Ok(Nav::Moved(
             select.map(|n| self.position_of(&n)).unwrap_or(0),
         ))
+    }
+
+    fn build_archive_view(&mut self) {
+        let Some(arch) = &mut self.archive else {
+            return;
+        };
+        let children = crate::archive::children_of(&arch.all, &arch.inner_dir);
+        let mut items = Vec::with_capacity(children.len() + 1);
+        items.push(Item {
+            key: "..".into(),
+            name: "..".into(),
+            cols: vec!["►UP--DIR◄".into(), String::new(), String::new()],
+            kind: ItemKind::Up,
+        });
+        for ch in &children {
+            let (size, kind) = if ch.is_dir {
+                ("►SUB-DIR◄".into(), ItemKind::Dir)
+            } else {
+                (human_size(ch.size), ItemKind::File)
+            };
+            items.push(Item {
+                key: format!("arch:{}", ch.full_path),
+                name: sanitize(&ch.name),
+                cols: vec![size, ch.date.clone(), ch.time.clone()],
+                kind,
+            });
+        }
+        arch.children = children;
+        self.entries.clear();
+        self.items = items;
+        self.truncated = false;
+    }
+
+    fn enter_archive(&mut self, archive_path: PathBuf, kind: crate::archive::ArchiveKind) -> Result<Nav> {
+        let all = crate::archive::list_entries(&archive_path, kind)?;
+        self.loader = None;
+        self.archive = Some(ArchiveState {
+            archive_path,
+            kind,
+            inner_dir: String::new(),
+            all,
+            children: Vec::new(),
+        });
+        self.build_archive_view();
+        Ok(Nav::Moved(0))
     }
 
     fn selected(&self, idx: usize) -> Result<&Entry> {
@@ -489,6 +550,15 @@ impl Provider for FilesProvider {
     }
 
     fn title(&self) -> String {
+        if let Some(arch) = &self.archive {
+            let file = sanitize(&arch.archive_path.display().to_string());
+            let sub = if arch.inner_dir.is_empty() {
+                String::new()
+            } else {
+                sanitize(&arch.inner_dir)
+            };
+            return format!("{file}#/{sub}  [{}]", arch.kind.label());
+        }
         let here = sanitize(&self.cwd.display().to_string());
         let sort_tag = if self.sort == crate::config::FileSort::Name {
             String::new()
@@ -516,6 +586,10 @@ impl Provider for FilesProvider {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        if self.archive.is_some() {
+            self.build_archive_view();
+            return Ok(());
+        }
         // A new read: any background reader of the old listing stops.
         self.loader = None;
         self.slow = self.slow_override.unwrap_or_else(|| is_slow_fs(&self.cwd));
@@ -603,6 +677,27 @@ impl Provider for FilesProvider {
     }
 
     fn status(&self, idx: usize) -> String {
+        if let Some(arch) = &self.archive {
+            if idx == 0 {
+                return format!(
+                    "archive {} · Enter/Backspace leaves folder · F5 extracts · F3 views",
+                    sanitize(&arch.archive_path.display().to_string())
+                );
+            }
+            if let Some(ch) = arch.children.get(idx - 1) {
+                return format!(
+                    "{}  {}  {}  (read-only archive · F3 view · F5 extract)",
+                    sanitize(&ch.full_path),
+                    ch.mode_str,
+                    if ch.is_dir {
+                        "folder".to_string()
+                    } else {
+                        format!("{} bytes", ch.size)
+                    }
+                );
+            }
+            return "Read-only archive".into();
+        }
         let Some(e) = self.entries.get(idx) else {
             return String::new();
         };
@@ -622,6 +717,19 @@ impl Provider for FilesProvider {
     }
 
     fn activate(&mut self, idx: usize) -> Result<Nav> {
+        if let Some(arch) = &mut self.archive {
+            if idx == 0 {
+                return self.back();
+            }
+            if let Some(ch) = arch.children.get(idx - 1).cloned()
+                && ch.is_dir
+            {
+                arch.inner_dir = ch.full_path;
+                self.build_archive_view();
+                return Ok(Nav::Moved(0));
+            }
+            return Ok(Nav::Stay);
+        }
         let Some(e) = self.entries.get(idx) else {
             return Ok(Nav::Stay);
         };
@@ -631,10 +739,48 @@ impl Provider for FilesProvider {
         if e.is_dir {
             return self.enter_dir(e.path.clone(), None);
         }
+        if let Some(kind) = crate::archive::detect_archive(&e.path) {
+            return self.enter_archive(e.path.clone(), kind);
+        }
         Ok(Nav::Stay)
     }
 
     fn back(&mut self) -> Result<Nav> {
+        if let Some(mut arch) = self.archive.take() {
+            if arch.inner_dir.is_empty() {
+                let arch_name = arch
+                    .archive_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                self.refresh()?;
+                let pos = arch_name
+                    .and_then(|n| self.entries.iter().position(|e| e.name == n))
+                    .unwrap_or(0);
+                return Ok(Nav::Moved(pos));
+            }
+            let came_from = arch
+                .inner_dir
+                .rsplit('/')
+                .next()
+                .map(str::to_string);
+            arch.inner_dir = match arch.inner_dir.rsplit_once('/') {
+                Some((parent, _)) => parent.to_string(),
+                None => String::new(),
+            };
+            self.archive = Some(arch);
+            self.build_archive_view();
+            let pos = came_from
+                .and_then(|n| {
+                    self.archive
+                        .as_ref()?
+                        .children
+                        .iter()
+                        .position(|c| c.name == n)
+                        .map(|i| i + 1)
+                })
+                .unwrap_or(0);
+            return Ok(Nav::Moved(pos));
+        }
         let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else {
             return Ok(Nav::Stay);
         };
@@ -646,6 +792,7 @@ impl Provider for FilesProvider {
     }
 
     fn goto(&mut self, path: &Path) -> Result<Nav> {
+        self.archive = None;
         let target = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -661,6 +808,20 @@ impl Provider for FilesProvider {
     }
 
     fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
+        if let Some(arch) = &self.archive {
+            let on_up = idx == 0 || arch.children.get(idx - 1).is_none();
+            const RO: &str = "read-only archive; F5 extracts to other panel";
+            return Some(match key {
+                4 => ActionDef::new("Edit").withheld_if(true, RO),
+                5 => ActionDef::new("Extract")
+                    .into_other_panel()
+                    .withheld_if(on_up, "nothing selected"),
+                6 => ActionDef::new("Move").withheld_if(true, RO),
+                7 => ActionDef::new("Mkdir").withheld_if(true, RO),
+                8 => ActionDef::new("Delete").withheld_if(true, RO),
+                _ => return None,
+            });
+        }
         let on_up = self.entries.get(idx).is_none_or(|e| e.is_up);
         const NOTHING: &str = "nothing selected";
         let is_dir = self.entries.get(idx).is_some_and(|e| e.is_dir);
@@ -675,6 +836,9 @@ impl Provider for FilesProvider {
                 .into_other_panel()
                 .withheld_if(on_up, NOTHING),
             7 => ActionDef::new("Mkdir").prompt("New folder: "),
+            8 if self.use_trash => ActionDef::new("Trash")
+                .destructive()
+                .withheld_if(on_up, NOTHING),
             // A folder is measured and its cost shown before it is deleted (the dialog is the
             // confirmation); a file or link arms and goes on the second press.
             8 if is_dir && !self.entries.get(idx).is_some_and(|e| e.is_link) => {
@@ -688,6 +852,32 @@ impl Provider for FilesProvider {
     }
 
     fn details(&self, idx: usize) -> Vec<(String, String)> {
+        if let Some(arch) = &self.archive {
+            if idx == 0 {
+                return vec![
+                    ("Archive".into(), sanitize(&arch.archive_path.display().to_string())),
+                    ("Format".into(), arch.kind.label().into()),
+                    ("Members".into(), arch.all.len().to_string()),
+                ];
+            }
+            let Some(ch) = arch.children.get(idx - 1) else {
+                return vec![];
+            };
+            return vec![
+                ("Archive".into(), sanitize(&arch.archive_path.display().to_string())),
+                ("Member".into(), sanitize(&ch.full_path)),
+                ("Mode".into(), ch.mode_str.clone()),
+                (
+                    "Size".into(),
+                    if ch.is_dir {
+                        "folder".into()
+                    } else {
+                        format!("{} bytes", ch.size)
+                    },
+                ),
+                ("Modified".into(), format!("{} {}", ch.date, ch.time)),
+            ];
+        }
         let Some(e) = self.entries.get(idx) else {
             return vec![];
         };
@@ -717,6 +907,35 @@ impl Provider for FilesProvider {
     }
 
     fn perform(&mut self, key: u8, idx: usize, ctx: &ActionCtx) -> Result<Outcome> {
+        if let Some(arch) = &self.archive {
+            if key != 5 {
+                bail!("read-only archive: F5 extracts to the opposite Files panel");
+            }
+            if idx == 0 {
+                bail!("select a member inside the archive to extract");
+            }
+            let Some(ch) = arch.children.get(idx - 1).cloned() else {
+                bail!("nothing selected");
+            };
+            let dest_dir = ctx
+                .dest
+                .map(Path::to_path_buf)
+                .or_else(|| ctx.target_dir.map(Path::to_path_buf))
+                .ok_or_else(|| anyhow::anyhow!("open a Files folder in the other panel to extract into"))?;
+            let archive_path = arch.archive_path.clone();
+            let kind = arch.kind;
+            let label = format!("Extract {} → {}/", sanitize(&ch.name), short_dir(&dest_dir));
+            let busy = Some(format!("arch:{}", ch.full_path));
+            return Ok(Outcome::Job(JobSpec::new(label, busy, move |_jctx| {
+                let msg = crate::archive::extract_member_to_dir(
+                    &archive_path,
+                    kind,
+                    &ch.raw_path,
+                    &dest_dir,
+                )?;
+                Ok(JobEnd::Done(msg))
+            })));
+        }
         match key {
             4 => {
                 let e = self.selected(idx)?;
@@ -805,6 +1024,14 @@ impl Provider for FilesProvider {
             }
             8 => {
                 let e = self.selected(idx)?;
+                if self.use_trash {
+                    let trashed = move_to_trash(&e.path)?;
+                    return Ok(Outcome::Done(format!(
+                        "Trashed {} → {}",
+                        sanitize(&e.name),
+                        sanitize(&trashed.display().to_string())
+                    )));
+                }
                 if e.is_dir && !e.is_link {
                     return Ok(Outcome::Job(crate::rmtree::measure_spec(
                         vec![e.path.clone()],
@@ -819,12 +1046,29 @@ impl Provider for FilesProvider {
     }
 
     fn current_dir(&self) -> Option<&Path> {
-        Some(&self.cwd)
+        if self.archive.is_some() {
+            None
+        } else {
+            Some(&self.cwd)
+        }
     }
 
-    /// Copy, move and delete take marked items.
+    fn viewable_path(&self, idx: usize) -> Option<PathBuf> {
+        let arch = self.archive.as_ref()?;
+        if idx == 0 {
+            return None;
+        }
+        let ch = arch.children.get(idx - 1)?;
+        if ch.is_dir {
+            return None;
+        }
+        crate::archive::extract_member_to_temp(&arch.archive_path, arch.kind, &ch.raw_path, &ch.name)
+            .ok()
+    }
+
+    /// Copy, move and delete take marked items (disabled inside read-only archives).
     fn multi(&self, key: u8) -> bool {
-        matches!(key, 5 | 6 | 8)
+        self.archive.is_none() && matches!(key, 5 | 6 | 8)
     }
 
     fn perform_many(&mut self, key: u8, idxs: &[usize], ctx: &ActionCtx) -> Result<Outcome> {
@@ -836,6 +1080,20 @@ impl Provider for FilesProvider {
             bail!(".. cannot be marked");
         }
         let n = entries.len();
+        if key == 8 && self.use_trash {
+            let failed: Vec<String> = entries
+                .iter()
+                .filter_map(|e| move_to_trash(&e.path).err().map(|err| format!("{err:#}")))
+                .collect();
+            if failed.is_empty() {
+                return Ok(Outcome::Done(format!("Trashed {n} items")));
+            }
+            bail!(
+                "trashed {} of {n}; left: {}",
+                n - failed.len(),
+                failed.join("; ")
+            );
+        }
         if key == 8 && entries.iter().any(|e| e.is_dir && !e.is_link) {
             // Folders among them: measure the lot and show the cost first.
             return Ok(Outcome::Job(crate::rmtree::measure_spec(
@@ -941,19 +1199,220 @@ impl Provider for FilesProvider {
         let changed = self.show_hidden != config.show_hidden || self.sort != config.file_sort;
         self.show_hidden = config.show_hidden;
         self.sort = config.file_sort;
+        self.use_trash = config.use_trash;
         self.editor = config.resolved_editor().0;
         changed
     }
 
-    /// Pick up changes made elsewhere (another shell, a finished job). Not on a slow mount:
-    /// re-reading a network folder every 2 s would keep the link busy for nothing.
+    /// Pick up changes made elsewhere (another shell, a finished job). Not on a slow mount
+    /// or inside a read-only archive.
     fn refresh_every(&self) -> Option<std::time::Duration> {
-        (!self.slow).then(|| std::time::Duration::from_secs(2))
+        (!self.slow && self.archive.is_none()).then(|| std::time::Duration::from_secs(2))
     }
 
     fn loading(&self) -> bool {
         self.loader.is_some()
     }
+}
+
+/// Percent-encode a path per the Freedesktop Trash `.trashinfo` spec (RFC 3986 path segment).
+fn trash_encode_path(path: &Path) -> String {
+    let mut out = String::new();
+    for &b in path.as_os_str().as_encoded_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn xdg_trash_dir() -> PathBuf {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".local/share")
+        });
+    data_home.join("Trash")
+}
+
+/// Move `src` to the Freedesktop XDG Trash (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`),
+/// writing a valid `.trashinfo` metadata file and falling back to copy+remove on `EXDEV`.
+pub fn move_to_trash(src: &Path) -> Result<PathBuf> {
+    move_to_trash_in(src, &xdg_trash_dir())
+}
+
+pub(crate) fn move_to_trash_in(src: &Path, trash_root: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(src)
+        .with_context(|| format!("trash: cannot stat {}", src.display()))?;
+    let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+    let abs_src = if src.is_absolute() {
+        src.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(src)
+    };
+    let base_name = abs_src
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("cannot trash `{}`", src.display()))?;
+
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&info_dir)?;
+
+    // Pick a collision-free trash name atomically by creating the `.trashinfo` file with `create_new`.
+    let deletion_date = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let info_body = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={deletion_date}\n",
+        trash_encode_path(&abs_src)
+    );
+    let mut chosen = base_name.clone();
+    let mut info_path = info_dir.join(format!("{chosen}.trashinfo"));
+    let mut n = 2u32;
+    loop {
+        let dest = files_dir.join(&chosen);
+        if !dest.exists() && fs::symlink_metadata(&dest).is_err() {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&info_path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    f.write_all(info_body.as_bytes())?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        chosen = format!("{base_name}.{n}");
+        info_path = info_dir.join(format!("{chosen}.trashinfo"));
+        n += 1;
+        if n > 10_000 {
+            bail!("too many colliding entries in Trash for `{base_name}`");
+        }
+    }
+    let dest = files_dir.join(&chosen);
+    match fs::rename(&abs_src, &dest) {
+        Ok(()) => Ok(dest),
+        Err(err) if err.raw_os_error() == Some(18) => {
+            // Cross-filesystem move to Trash: copy, then remove original; roll back `.trashinfo` on failure.
+            let ctx = JobCtx::detached(None);
+            if let Err(e) = copy_into_place(&abs_src, &dest, &ctx) {
+                let _ = fs::remove_file(&info_path);
+                return Err(e);
+            }
+            if is_dir {
+                fs::remove_dir_all(&abs_src)?;
+            } else {
+                fs::remove_file(&abs_src)?;
+            }
+            Ok(dest)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&info_path);
+            Err(e).with_context(|| format!("move {} to Trash", src.display()))
+        }
+    }
+}
+
+/// Parse an octal (`755`, `0644`) or symbolic (`+x`, `-x`, `u+w`, `go-rwx`, `a+r`) chmod spec.
+pub fn parse_chmod_spec(spec: &str, current_mode: u32) -> Result<u32> {
+    let s = spec.trim();
+    if s.is_empty() {
+        bail!("chmod mode cannot be empty");
+    }
+    // Octal (3 or 4 octal digits, e.g. `755` or `0644`).
+    if (3..=4).contains(&s.len()) && s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        let mode = u32::from_str_radix(s, 8).context("invalid octal mode")?;
+        return Ok(mode & 0o7777);
+    }
+    // Comma-separated symbolic clauses (`u+x,go-w`, `+x`, `-w`, `go-rwx`, `a=r`).
+    let mut mode = current_mode & 0o7777;
+    for clause in s.split(',') {
+        let clause = clause.trim();
+        let Some(op_idx) = clause.find(['+', '-', '=']) else {
+            bail!("invalid chmod spec `{}` (use octal like 0755 or symbolic like +x / go-rwx)", sanitize(s));
+        };
+        let who_part = &clause[..op_idx];
+        let op = clause.as_bytes()[op_idx] as char;
+        let perms_part = &clause[op_idx + 1..];
+        if perms_part.is_empty() {
+            bail!("missing permission bits in `{}`", sanitize(clause));
+        }
+        let mut who_mask = 0u32;
+        if who_part.is_empty() {
+            who_mask = 0o777;
+        } else {
+            for c in who_part.chars() {
+                match c {
+                    'u' => who_mask |= 0o700,
+                    'g' => who_mask |= 0o070,
+                    'o' => who_mask |= 0o007,
+                    'a' => who_mask |= 0o777,
+                    _ => bail!("invalid chmod target `{c}` in `{}`", sanitize(clause)),
+                }
+            }
+        }
+        let mut perm_bits = 0u32;
+        for c in perms_part.chars() {
+            match c {
+                'r' => perm_bits |= 0o444,
+                'w' => perm_bits |= 0o222,
+                'x' => perm_bits |= 0o111,
+                _ => bail!("invalid chmod bit `{c}` in `{}`", sanitize(clause)),
+            }
+        }
+        let masked = perm_bits & who_mask;
+        match op {
+            '+' => mode |= masked,
+            '-' => mode &= !masked,
+            '=' => mode = (mode & !who_mask) | masked,
+            _ => unreachable!(),
+        }
+    }
+    Ok(mode)
+}
+
+/// Apply `chmod` (`spec`) to `path` and verify the resulting mode via `symlink_metadata`.
+pub fn apply_chmod(path: &Path, spec: &str) -> Result<String> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("chmod: cannot stat {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("chmod does not change symlinks directly");
+    }
+    let cur = meta.permissions().mode();
+    let next = parse_chmod_spec(spec, cur)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(next))
+        .with_context(|| format!("chmod {:04o} {}", next, path.display()))?;
+    // Post-verify actual filesystem mode.
+    let actual = fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
+    if actual != next {
+        bail!(
+            "chmod verification mismatch: expected {:04o}, got {:04o}",
+            next,
+            actual
+        );
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(format!(
+        "chmod {} → {} ({:04o})",
+        sanitize(&name),
+        fmt_mode(actual, meta.is_dir(), false),
+        actual
+    ))
 }
 
 #[cfg(test)]
@@ -1056,5 +1515,83 @@ mod tests {
         let bytes = copy_job(&src, &dst, &JobCtx::detached(None)).unwrap();
         assert_eq!(bytes, 3 << 20);
         assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
+    }
+
+    #[test]
+    fn xdg_trash_moves_files_and_folders_with_trashinfo_and_collision_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        let f1 = dir.path().join("note.txt");
+        let f2_dir = dir.path().join("sub");
+        fs::create_dir_all(&f2_dir).unwrap();
+        let f2 = f2_dir.join("note.txt");
+        fs::write(&f1, "first").unwrap();
+        fs::write(&f2, "second").unwrap();
+
+        let t1 = move_to_trash_in(&f1, &trash).unwrap();
+        assert!(!f1.exists());
+        assert_eq!(fs::read_to_string(&t1).unwrap(), "first");
+        let info1 = fs::read_to_string(trash.join("info/note.txt.trashinfo")).unwrap();
+        assert!(info1.contains("[Trash Info]") && info1.contains("DeletionDate="));
+
+        // Second file with the same basename gets `.2` suffix and its own `.trashinfo`.
+        let t2 = move_to_trash_in(&f2, &trash).unwrap();
+        assert!(t2.file_name().unwrap().to_string_lossy().ends_with(".2"));
+        assert!(trash.join("info/note.txt.2.trashinfo").exists());
+    }
+
+    #[test]
+    fn chmod_parses_octal_and_symbolic_and_verifies_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(parse_chmod_spec("0755", 0o644).unwrap(), 0o755);
+        assert_eq!(parse_chmod_spec("+x", 0o644).unwrap(), 0o755);
+        assert_eq!(parse_chmod_spec("go-rwx", 0o755).unwrap(), 0o700);
+        assert!(parse_chmod_spec("999", 0o644).is_err());
+
+        let msg = apply_chmod(&script, "+x").unwrap();
+        assert!(msg.contains("0755"), "{msg}");
+        let mode = fs::symlink_metadata(&script).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn files_provider_browses_tar_gz_archive_and_exits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        fs::create_dir_all(pkg.join("docs")).unwrap();
+        fs::write(pkg.join("docs/readme.md"), "# Hello Archive\n").unwrap();
+        let archive = dir.path().join("bundle.tar.gz");
+        let st = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&pkg)
+            .arg("docs")
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let mut p = FilesProvider::new(dir.path()).unwrap();
+        let idx = p.items().iter().position(|i| i.name == "bundle.tar.gz").unwrap();
+        p.activate(idx).unwrap();
+        assert!(p.title().contains("bundle.tar.gz#/"));
+        assert!(p.current_dir().is_none(), "archive view is read-only");
+        // Enter virtual folder `docs`
+        let docs_idx = p.items().iter().position(|i| i.name == "docs").unwrap();
+        p.activate(docs_idx).unwrap();
+        let md_idx = p.items().iter().position(|i| i.name == "readme.md").unwrap();
+        // F3 View extracts temp preview file preserving `.md` extension
+        let preview = p.viewable_path(md_idx).expect("preview path");
+        assert!(preview.extension().unwrap() == "md");
+        assert!(fs::read_to_string(&preview).unwrap().contains("Hello Archive"));
+        // Backspace -> archive root -> Backspace -> exits back to real folder
+        p.back().unwrap();
+        assert!(p.title().contains("bundle.tar.gz#/"));
+        p.back().unwrap();
+        assert_eq!(p.current_dir(), Some(dir.path()));
     }
 }
