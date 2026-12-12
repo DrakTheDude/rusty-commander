@@ -14,11 +14,11 @@ Manage **files, durable background jobs, systemd services, Docker containers, Ku
 
 ## Highlights
 
-- **Pure Rust, single binary:** No Tokio/async runtime or external TLS/C libraries. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
+- **Pure Rust, single binary:** No Tokio/async runtime or OpenSSL/C libraries — even HTTPS/TLS uses pure-Rust `rustls-rustcrypto`. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
 - **Works on every terminal:** Automatically adapts between 24-bit Truecolor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling).
 - **Safety-first & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive folder deletes measure file/byte cost first and require `D`; every mutating action verifies real system state afterwards instead of trusting exit codes.
 - **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects.
-- **Local-first AI Agent (`Rusty`):** Talks directly to any local OpenAI-compatible `/v1` server (`llama-swap` / `llama.cpp`, Ollama, vLLM) with **30 Rust-enforced tools**, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
+- **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`), **30 Rust-enforced tools**, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
 
 ---
 
@@ -30,10 +30,10 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 |---|---|---|
 | **Agent** | Local LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
 | **Applications** | Installed `.desktop` launchers across system & user dirs | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
-| **Containers** | Docker containers grouped by Compose project with live `docker stats` | `Enter` open project / logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop, `F8` Remove |
-| **Files** | Classic dual-pane file manager with built-in **`F3 View`** (syntax/Markdown/image/hex viewer) | `F3` View, `F4` Edit, `F5` Copy, `F6` Move, `F7` Mkdir, `F8` Delete, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
+| **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |
+| **Files** | Classic dual-pane file manager with configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), optional Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `F3` View, `F4` Edit, `F5` Copy, `F6` Move, `F7` Mkdir, `F8` Delete, `Alt+S` Sort, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
 | **Jobs** | Detached durable background jobs with live progress, MB/s, and ETA | `Enter` jump to destination / inspect, `F3` view shell log, `F7` Clear done, `F8` Cancel / Remove |
-| **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads → Pods** via `kubectl` | `Enter` drill / pod logs, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
+| **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads** (Deployments, StatefulSets, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps) **→ Pods** via `kubectl` | `Enter` drill / pod logs, `F3` Info & live YAML, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
 | **Network** | Live **Interfaces** (2-min RX/TX graphs), SMB/NFS **Shares**, `~/.ssh/config` **SSH Hosts**, and listening **Ports** | `Enter` open share / launch `ssh`, `F4` Active/All, `F5` Mount, `F6` Probe, `F7` Ping, `F8` Unmount / Forget |
 | **Performance** | Per-core CPU, memory, swap, **NVIDIA** (`nvidia-smi`) & native **AMD** (`amdgpu` sysfs/hwmon — APU GTT + VRAM carve-out & discrete VRAM), disk space/I/O, NICs, and WSL2 Windows host stats | `F4` Storage space vs I/O, `F9` live 2-minute Detail graphs |
 | **Processes** | Direct `/proc` viewer (identity-bound by PID + start time; protects init, `sshd`, `dbus`, and self) | `F4` Mine/All, `F6` Sort (CPU/Mem/PID/Name), `F7` Force Kill (`SIGKILL`), `F8` Term (`SIGTERM`) |
@@ -152,23 +152,25 @@ rusty-commander [OPTIONS]
 | `Backspace` | Go up one level |
 | `F1` | Built-in scrollable help |
 | `F2` | Switch panel source (alphabetical) |
-| `F3` | **View** regular files (syntax, Markdown, image, hex) or show item **Info** |
+| `F3` | **View** regular files (syntax, Markdown, image, hex, `/` search + `n`/`N` jumps) or show item **Info** / live K8s YAML |
 | `F4`–`F8` | Context-sensitive actions for the active panel and item |
 | `F9` | Cycle layout: **Split** → **Detail** (live telemetry/graphs) → **Full** |
 | `F10` | Live filter current panel (`Enter` keeps, `Esc` clears) |
+| `Alt+S` / `Ctrl+B` | Files: cycle sort order (Name/Size/Modified/Ext) / open folder **Bookmarks** |
 | `Ctrl+F` | Recursive file search below current folder (`*.rs`, etc.) |
 | `Ctrl+A` | **Ask Rusty** — open Agent opposite with selected item's context pre-filled |
 | `Ctrl+K` / `Ctrl+Y` | Agent: compact older tool outputs / copy last code block or reply |
 | `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
 | `Ctrl+T` | Toggle skin (**Ubuntu** / **Classic**) |
-| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, layout, refresh, editor, LLM URL/model) |
+| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, layout, refresh, editor, LLM URL/model/API key env) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 
 ---
 
-## Changelog, Contributing & License
+## Documentation, Contributing & License
 
 - **Release history:** See [CHANGELOG.md](CHANGELOG.md).
-- **Feedback & PRs:** Built by **Petr Draxler**. Issues and pull requests are welcome via [GitHub Issues](https://github.com/DrakTheDude/rusty-commander/issues).
+- **Architecture & Security:** See [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+- **Feedback & PRs:** See [CONTRIBUTING.md](CONTRIBUTING.md). Built by **Petr Draxler** — issues and pull requests are welcome via [GitHub Issues](https://github.com/DrakTheDude/rusty-commander/issues).
 - **License:** [MIT License](LICENSE) — copyright (c) 2026 Petr Draxler. Third-party crate notices are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).

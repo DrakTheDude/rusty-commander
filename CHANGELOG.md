@@ -3,6 +3,26 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.8.0] - 2026-12-12
+
+### Added
+- **Pure-Rust HTTPS/TLS & Environment-Based LLM API Key Auth:** Added an optional `tls` Cargo feature (enabled by default) backed by `rustls` + pure-Rust `rustls-rustcrypto` + `webpki-roots` — zero OpenSSL or C dependencies, keeping static `x86_64`/`aarch64` `musl` binaries intact. Connects to `https://` LLM gateways (LiteLLM, vLLM behind reverse proxies, OpenAI-compatible endpoints) and authenticates via `RUSTY_LLM_API_KEY` or a custom env var name in `Ctrl+S` Settings (`llm_api_key_env`; raw keys are never saved to `config.toml`).
+- **Files Panel Upgrades — Sorting, `F3 View` Search, Bookmarks & Vim Navigation:**
+  - Configurable `Files` sort modes (**Name A→Z**, **Name Z→A**, **Size**, **Modified**, **Extension**) via **`Alt+S`** quick-cycle or `Ctrl+S → File sort` (directories always stay grouped first).
+  - Built-in **`F3 View`** live search: press `/` to filter/find text inside the viewer, `Enter` to lock the query, `n`/`N` to jump matches, and `Esc` to clear, with match highlights in the line gutter.
+  - Persistent folder **Bookmarks** (`Ctrl+B` popup: `a`/`+` adds the active folder, `Enter` jumps, `d`/`Del` removes; persisted in `config.toml`).
+  - Optional **Vim navigation mode** (`Ctrl+S → Vim navigation`): enables `j`/`k`/`h`/`l`, `g`/`G`, and `/` quick-filter when the command line is empty.
+- **Deeper Kubernetes & Docker Panels:**
+  - **Kubernetes:** Added `CronJobs`, `Services`, `Ingresses`, and `ConfigMaps` sections to the namespace `Workloads` view (RBAC-tolerant best-effort fetch) plus **`F3`** live YAML manifest inspection.
+  - **Containers:** Added virtual `images/` and `volumes/` folders inside the Containers panel (`Enter` opens, `Backspace` returns) with armed `F7 Prune` and `F8 Remove` actions.
+- **Contributor, Architecture & Security Docs:** Added `ARCHITECTURE.md` (documenting the `Provider` trait, thread/event loop, and safety model), `CONTRIBUTING.md`, and `SECURITY.md` (agent threat model and disclosure policy).
+
+### Changed
+- **Modularized Core Codebase & Expanded Security Tests:** Split the monolithic `src/tools.rs` (~6.4k lines) into `src/tools/{mod,schema,policy,evaluate,readonly,gated,tests}.rs` and `src/app.rs` (~6k lines) into `src/app/{mod,panel,input,popup,mouse,clipboard,tests}.rs`. Expanded unit test coverage across tool policy/security boundaries (symlink escapes, traversal, name injection, write caps, PID protection), `network.rs`, `kube.rs`, and `containers.rs`.
+
+### Fixed
+- **Durable Job Cancel Race:** Check the `.cancel` marker file before spawning the background watcher thread in `durable_jobs.rs` so fast transfers honour immediate cancellations reliably.
+
 ## [1.7.2] - 2026-12-10
 
 ### Added
