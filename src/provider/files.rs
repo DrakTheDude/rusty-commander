@@ -931,6 +931,7 @@ impl Provider for FilesProvider {
                     &archive_path,
                     kind,
                     &ch.raw_path,
+                    ch.is_dir,
                     &dest_dir,
                 )?;
                 Ok(JobEnd::Done(msg))

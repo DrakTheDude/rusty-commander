@@ -3505,3 +3505,73 @@ fn file_sort_f3_search_bookmarks_and_vim_navigation_work() {
     app.handle_key(key(KeyCode::Char('/')));
     assert!(app.panels[0].searching);
 }
+
+#[test]
+fn archive_f5_extracts_member_into_opposite_panel_via_app_fkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_root = dir.path().join("pkgroot");
+    let out_dir = dir.path().join("extracted");
+    fs::create_dir_all(src_root.join("usr/share/doc")).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(src_root.join("usr/share/doc/README.md"), "# Extracted OK\n").unwrap();
+    let archive = dir.path().join("sample.tar.gz");
+    // Use `./usr/...` prefix just like `.deb` fsys tarballs.
+    let st = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&src_root)
+        .arg("./usr")
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let mut app = App::new(dir.path().to_path_buf(), dir.path().join("cfg.toml")).unwrap();
+    app.open_files(1, out_dir.clone(), None).unwrap();
+
+    // Open archive via Enter, drill into usr -> share -> select `doc`, press F5 Extract.
+    let arch_idx = app.panels[0]
+        .provider
+        .items()
+        .iter()
+        .position(|i| i.name == "sample.tar.gz")
+        .unwrap();
+    app.panels[0].cursor = arch_idx;
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.panels[0].provider.title().contains("sample.tar.gz#/"));
+
+    for folder in ["usr", "share"] {
+        let idx = app.panels[0]
+            .provider
+            .items()
+            .iter()
+            .position(|i| i.name == folder)
+            .unwrap();
+        app.panels[0].cursor = idx;
+        app.handle_key(key(KeyCode::Enter));
+    }
+    let doc_idx = app.panels[0]
+        .provider
+        .items()
+        .iter()
+        .position(|i| i.name == "doc")
+        .unwrap();
+    app.panels[0].cursor = doc_idx;
+    app.handle_key(key(KeyCode::F(5)));
+
+    // Wait for background extract job to land.
+    for _ in 0..80 {
+        app.tick();
+        if app.jobs.running.is_empty() && app.jobs.verdict.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let verdict = app.jobs.verdict.as_ref().expect("expected extract verdict");
+    assert!(!verdict.error, "extract failed: {}", verdict.text);
+    assert!(verdict.text.contains("Extracted"), "{}", verdict.text);
+    assert_eq!(
+        fs::read_to_string(out_dir.join("usr/share/doc/README.md")).unwrap(),
+        "# Extracted OK\n"
+    );
+}

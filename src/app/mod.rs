@@ -862,9 +862,15 @@ impl App {
             return;
         }
 
-        // Copy and move: the dialog shows where, and asks before replacing anything.
+        // Copy and move between real Files folders: open the NC transfer/conflict dialog.
+        // Virtual sources (e.g. F5 Extract from inside a read-only archive) run directly
+        // through `perform()` targeting the opposite panel's `current_dir`.
         if def.needs_target_dir {
-            self.start_transfer(side, &[idx], key, def.label);
+            if self.panels[side].provider.current_dir().is_some() {
+                self.start_transfer(side, &[idx], key, def.label);
+            } else {
+                self.perform(side, idx, key, None);
+            }
             return;
         }
 

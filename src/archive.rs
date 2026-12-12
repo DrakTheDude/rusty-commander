@@ -277,10 +277,15 @@ pub fn children_of(all: &[ArchiveEntry], inner_dir: &str) -> Vec<VirtualChild> {
             } else {
                 format!("{prefix}{first}")
             };
+            let raw_dir = if e.raw_path.starts_with("./") {
+                format!("./{full}")
+            } else {
+                full.clone()
+            };
             map.entry(first.to_string()).or_insert_with(|| VirtualChild {
                 name: first.to_string(),
-                full_path: full.clone(),
-                raw_path: full,
+                full_path: full,
+                raw_path: raw_dir,
                 is_dir: true,
                 size: 0,
                 mode_str: "drwxr-xr-x".into(),
@@ -397,11 +402,46 @@ pub fn extract_member_to_temp(
     Ok(out_path)
 }
 
+fn tar_extract_member(tar_path: &Path, raw_member: &str, clean: &str, dest_dir: &Path) -> Result<()> {
+    let mut candidates = vec![raw_member.to_string()];
+    let dot_clean = format!("./{clean}");
+    if !candidates.contains(&dot_clean) {
+        candidates.push(dot_clean);
+    }
+    if !candidates.iter().any(|c| c == clean) {
+        candidates.push(clean.to_string());
+    }
+    let mut last_err = String::new();
+    for cand in &candidates {
+        let mut cmd = Command::new("tar");
+        cmd.args(["-xf"])
+            .arg(tar_path)
+            .arg("-C")
+            .arg(dest_dir)
+            .arg("--no-same-owner")
+            .arg("--")
+            .arg(cand)
+            .stdin(Stdio::null());
+        let out = output_within(&mut cmd, ARCHIVE_TIMEOUT)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last_err = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("tar extract failed")
+            .trim()
+            .to_string();
+    }
+    bail!("extract failed: {}", sanitize(&last_err));
+}
+
 /// Safely extract `raw_member` from `archive` into `dest_dir` (used by `F5 Extract`).
 pub fn extract_member_to_dir(
     archive: &Path,
     kind: ArchiveKind,
     raw_member: &str,
+    is_dir: bool,
     dest_dir: &Path,
 ) -> Result<String> {
     let Some((clean, _)) = clean_member_path(raw_member) else {
@@ -412,31 +452,17 @@ pub fn extract_member_to_dir(
     }
     match kind {
         ArchiveKind::Tar => {
-            let mut cmd = Command::new("tar");
-            cmd.args(["-xf"])
-                .arg(archive)
-                .arg("-C")
-                .arg(dest_dir)
-                .arg("--no-same-owner")
-                .arg("--")
-                .arg(raw_member)
-                .stdin(Stdio::null());
-            let out = output_within(&mut cmd, ARCHIVE_TIMEOUT)?;
-            if !out.status.success() {
-                bail!(
-                    "extract failed: {}",
-                    sanitize(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or(""))
-                );
-            }
+            tar_extract_member(archive, raw_member, &clean, dest_dir)?;
         }
         ArchiveKind::Zip => {
             let mut cmd = Command::new("unzip");
-            cmd.args(["-o", "-q"])
-                .arg(archive)
-                .arg(raw_member)
-                .arg("-d")
-                .arg(dest_dir)
-                .stdin(Stdio::null());
+            cmd.args(["-o", "-q"]).arg(archive);
+            if is_dir {
+                cmd.arg(format!("{clean}/*"));
+            } else {
+                cmd.arg(raw_member);
+            }
+            cmd.arg("-d").arg(dest_dir).stdin(Stdio::null());
             let out = output_within(&mut cmd, ARCHIVE_TIMEOUT)?;
             if !out.status.success() {
                 bail!(
@@ -457,21 +483,9 @@ pub fn extract_member_to_dir(
                 std::process::id()
             ));
             fs::write(&tmp_tar, &deb_out.stdout)?;
-            let mut tar = Command::new("tar");
-            tar.args(["-xf"])
-                .arg(&tmp_tar)
-                .arg("-C")
-                .arg(dest_dir)
-                .arg("--no-same-owner")
-                .arg("--")
-                .arg(raw_member)
-                .stdin(Stdio::null());
-            let out = output_within(&mut tar, ARCHIVE_TIMEOUT);
+            let res = tar_extract_member(&tmp_tar, raw_member, &clean, dest_dir);
             let _ = fs::remove_file(&tmp_tar);
-            let out = out?;
-            if !out.status.success() {
-                bail!("deb extract failed");
-            }
+            res?;
         }
     }
     Ok(format!("Extracted {clean} → {}", dest_dir.display()))
@@ -559,6 +573,7 @@ mod tests {
             &archive,
             ArchiveKind::Tar,
             &sub_children[0].raw_path,
+            sub_children[0].is_dir,
             &out_dir,
         )
         .unwrap();
