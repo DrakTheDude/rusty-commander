@@ -3,6 +3,23 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.9.0] - 2026-12-12
+
+### Added
+- **Native MCP Client (`stdio` + Streamable `http://` / `https://`) & Read-Only `--mcp-server` Mode:**
+  - Configure external Model Context Protocol servers under `[mcp_servers.<name>]` in `config.toml` (`command`/`args`/`env` for stdio with `$VAR` expansion and 15 s timeouts, or `url`/`api_key_env` for Streamable HTTP/HTTPS reusing pure-Rust `rustls`, `Mcp-Session-Id`, JSON, and SSE).
+  - External tools are discovered in parallel on a background thread, namespaced as `mcp__<server>__<tool>`, and **require Rusty's ephemeral 60 s approval gate (`A` to approve, JSON args preview) by default** unless explicitly opted into `read_only` or `read_only_tools`.
+  - Added `rusty-commander --mcp-server` to expose Rusty's **17 read-only Linux diagnostic tools** over stdio JSON-RPC 2.0 (ideal over SSH: `ssh host rusty-commander --mcp-server`); mutating tools are never advertised or runnable headless.
+- **Read-Only Archive Browsing in `Files` (`.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.zip`, `.deb`):**
+  - Press `Enter` on supported archives to browse inside like a folder (`Backspace` / `..` navigates up and returns to the archive).
+  - `F3 View` previews files inside archives with syntax highlighting, Markdown, image headers, hex dump, and `/` search; `F5 Extract` extracts members into the opposite `Files` panel with Zip-Slip path-traversal protection.
+- **XDG Trash Toggle (`Ctrl+S → Delete to Trash`) & Quick `chmod` (`Alt+P`):**
+  - Optional Freedesktop XDG Trash mode (`use_trash` in `config.toml`) moves `F8` deletes to `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash`) with `.trashinfo` metadata, collision suffixes, and cross-filesystem fallback.
+  - `Alt+P` in `Files` opens a `chmod` prompt pre-filled with the current octal mode, accepting octal (`0755`) or symbolic (`+x`, `-x`, `go-rwx`) specs across single or marked items with post-verified filesystem mode checks.
+- **Broadened Package Distribution:**
+  - Automated **GitHub Pages APT repository** (`https://drakthedude.github.io/rusty-commander`) published on every release for `amd64` and `arm64` (with optional `APT_GPG_PRIVATE_KEY` signing).
+  - Prepared `Cargo.toml` metadata and lean file exclusions for `crates.io` (`cargo publish` / `cargo install`) and added an Arch Linux AUR `PKGBUILD` + hash-stamping helper under `packaging/aur/`.
+
 ## [1.8.1] - 2026-12-12
 
 ### Fixed

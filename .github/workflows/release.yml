@@ -196,3 +196,37 @@ jobs:
             dist/SHA256SUMS
           body_path: /tmp/release-notes.md
           generate_release_notes: true
+
+  apt-pages:
+    if: startsWith(github.ref, 'refs/tags/') && github.event.repository.private == false
+    needs: [release]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install dpkg-dev & apt-utils
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev apt-utils
+      - name: Build APT repository site
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          chmod +x packaging/build-apt-repo.sh
+          ver="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS)
+          packaging/build-apt-repo.sh dist apt-site "$ver"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apt-site
+      - id: deployment
+        uses: actions/deploy-pages@v4

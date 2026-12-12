@@ -1,11 +1,21 @@
 [package]
 name = "rusty-commander"
-version = "1.8.1"
+version = "1.9.0"
 edition = "2024"
-description = "Two-panel terminal workspace: files, durable jobs, apps, services, containers, kubernetes, network, processes, performance, local LLM agent"
+authors = ["Petr Draxler <DrakTheDude@users.noreply.github.com>"]
+description = "Two-panel Linux terminal workspace: files, archives, durable jobs, systemd, Docker, Kubernetes, network, AMD/NVIDIA telemetry, and MCP-enabled LLM agent"
 repository = "https://github.com/DrakTheDude/rusty-commander"
+readme = "README.md"
 license = "MIT"
-publish = false
+keywords = ["tui", "file-manager", "terminal", "linux", "mcp"]
+categories = ["command-line-utilities", "filesystem"]
+exclude = [
+    "screenshots/",
+    "examples/",
+    "packaging/",
+    ".github/",
+    "about.toml",
+]
 
 [features]
 default = ["tls"]

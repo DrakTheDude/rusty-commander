@@ -1,0 +1,31 @@
+# Maintainer: Petr Draxler <DrakTheDude@users.noreply.github.com>
+pkgname=rusty-commander-bin
+pkgver=1.9.0
+pkgrel=1
+pkgdesc="Two-panel Linux terminal workspace: files, archives, durable jobs, systemd, Docker, Kubernetes, network, AMD/NVIDIA telemetry, and MCP-enabled LLM agent"
+arch=('x86_64' 'aarch64')
+url="https://github.com/DrakTheDude/rusty-commander"
+license=('MIT')
+provides=('rusty-commander')
+conflicts=('rusty-commander' 'drax-commander')
+optdepends=(
+  'docker: Containers panel support'
+  'kubectl: Kubernetes panel support'
+  'tar: Browse and extract .tar* archives in Files'
+  'unzip: Browse and extract .zip archives in Files'
+  'less: Pager for systemd and container logs'
+)
+source_x86_64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-x86_64-linux-musl.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-aarch64-linux-musl.tar.gz")
+# Run packaging/aur/update-pkgbuild.sh <version> <SHA256SUMS> after release to stamp exact hashes.
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local _arch="${CARCH}"
+  local _dir="${srcdir}/rusty-commander-${pkgver}-${_arch}-linux-musl"
+  install -Dm755 "${_dir}/rusty-commander" "${pkgdir}/usr/bin/rusty-commander"
+  install -Dm644 "${_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${_dir}/THIRD-PARTY-LICENSES" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-LICENSES"
+  install -Dm644 "${_dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

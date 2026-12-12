@@ -120,9 +120,17 @@ ssh my-server rusty-commander --mcp-server
 
 ## Install
 
-### Ubuntu 22.04+ / Debian 12+ (`.deb`)
+### Ubuntu 22.04+ / Debian 12+ (APT Repository or `.deb`)
 
-Download the `.deb` (`amd64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/DrakTheDude/rusty-commander/releases/latest):
+Install and receive automatic updates via the GitHub Pages APT repository (`amd64` & `arm64`):
+
+```bash
+echo "deb [trusted=yes] https://drakthedude.github.io/rusty-commander stable main" \
+  | sudo tee /etc/apt/sources.list.d/rusty-commander.list
+sudo apt update && sudo apt install rusty-commander
+```
+
+Or download the `.deb` (`amd64` or `arm64`) and `SHA256SUMS` directly from [Releases](https://github.com/DrakTheDude/rusty-commander/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
@@ -138,9 +146,16 @@ tar -xzf rusty-commander-<version>-x86_64-linux-musl.tar.gz
 sudo install -m 755 rusty-commander-<version>-x86_64-linux-musl/rusty-commander /usr/local/bin/
 ```
 
-### Build from Source
+### Arch Linux (AUR `PKGBUILD`) & Cargo
 
-Requires Rust stable (`edition = "2024"`):
+- **Arch Linux:** Ready-to-use `PKGBUILD` in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (pulls the static `musl` binary for `x86_64` / `aarch64`).
+- **Build / Install via Cargo** (Rust stable, `edition = "2024"`):
+
+```bash
+cargo install --git https://github.com/DrakTheDude/rusty-commander.git
+```
+
+Or clone and build locally:
 
 ```bash
 git clone https://github.com/DrakTheDude/rusty-commander.git
