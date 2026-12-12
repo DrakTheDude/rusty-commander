@@ -413,7 +413,9 @@ pub fn run_worker(json_path: &Path) -> Result<()> {
     job.updated_epoch = now_epoch();
     save_atomic(json_path, &job)?;
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(
+        cancel_file.exists() || WORKER_SIGTERM.load(Ordering::Relaxed),
+    ));
     let (ptx, prx) = mpsc::channel::<(u64, Option<u64>)>();
 
     // Background watcher thread: syncs SIGTERM / `.cancel` file into `cancel` and persists

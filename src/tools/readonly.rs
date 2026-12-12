@@ -1,0 +1,1102 @@
+//! Execution of read-only inspection tools (`ReadOnlyPlan`).
+
+use std::fs;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::caps::output_within;
+use crate::provider::sanitize;
+
+use super::policy::*;
+use super::{MAX_READ_BYTES, ReadOnlyPlan, ToolExecution};
+
+/// Execute an approved read-only plan (safe to run on a background thread).
+pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
+    match plan {
+        ReadOnlyPlan::WorkspaceContext(ctx) => {
+            let v = json!({
+                "status": "ok",
+                "host": ctx.host,
+                "default_dir": ctx.default_dir.display().to_string(),
+                "left_panel": ctx.left_summary,
+                "right_panel": ctx.right_summary,
+                "active_side": if ctx.active_side == 0 { "left" } else { "right" },
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "workspace @ {}",
+                    sanitize(&ctx.default_dir.display().to_string())
+                ),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::ListFiles {
+            dir,
+            show_hidden,
+            limit,
+        } => {
+            let rd = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("list_files failed: {e}"),
+                        result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                        postconditions: vec![],
+                    };
+                }
+            };
+            let mut rows = Vec::new();
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(entry.path()).ok();
+                let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+                let is_dir = !is_link && meta.as_ref().is_some_and(|m| m.is_dir());
+                let size = if is_dir || is_link {
+                    0
+                } else {
+                    meta.as_ref().map_or(0, |m| m.len())
+                };
+                let kind = if is_link {
+                    "link"
+                } else if is_dir {
+                    "dir"
+                } else {
+                    "file"
+                };
+                rows.push((is_dir, name, kind, size));
+            }
+            rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let total = rows.len();
+            let truncated = total > limit;
+            let entries: Vec<Value> = rows
+                .into_iter()
+                .take(limit)
+                .map(|(_, name, kind, size)| {
+                    json!({
+                        "name": name,
+                        "kind": kind,
+                        "bytes": size,
+                    })
+                })
+                .collect();
+            let v = json!({
+                "status": "ok",
+                "dir": dir.display().to_string(),
+                "total": total,
+                "truncated": truncated,
+                "entries": entries,
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!("{} ({} items)", sanitize(&dir.display().to_string()), total),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::FindFiles {
+            root,
+            pattern,
+            max_results,
+        } => {
+            use std::os::unix::fs::MetadataExt;
+            const MAX_SCAN_ENTRIES: usize = 25_000;
+            const MAX_SCAN_TIME: Duration = Duration::from_secs(3);
+
+            let root_meta = match fs::metadata(&root) {
+                Ok(m) if m.is_dir() => m,
+                Ok(_) => {
+                    return ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!(
+                            "`{}` is not a directory",
+                            sanitize(&root.display().to_string())
+                        ),
+                        result_json: json!({
+                            "status": "error",
+                            "path": root.display().to_string(),
+                            "error": "root path is not a directory"
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    };
+                }
+                Err(e) => {
+                    return ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("find_files failed: {e}"),
+                        result_json: json!({
+                            "status": "error",
+                            "path": root.display().to_string(),
+                            "error": e.to_string()
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    };
+                }
+            };
+            let dev = root_meta.dev();
+            let started = Instant::now();
+            let mut stack = vec![root.clone()];
+            let mut matches: Vec<Value> = Vec::new();
+            let mut scanned = 0usize;
+            let mut truncated = false;
+
+            'walk: while let Some(dir) = stack.pop() {
+                if started.elapsed() >= MAX_SCAN_TIME || scanned >= MAX_SCAN_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let remaining_budget = MAX_SCAN_ENTRIES.saturating_sub(scanned);
+                let mut entries = Vec::new();
+                for ent in rd.flatten() {
+                    if entries.len() > remaining_budget || started.elapsed() >= MAX_SCAN_TIME {
+                        truncated = true;
+                        break;
+                    }
+                    entries.push(ent);
+                }
+                entries.sort_by_key(|e| e.file_name());
+                let mut subdirs = Vec::new();
+                for entry in entries {
+                    scanned += 1;
+                    if scanned > MAX_SCAN_ENTRIES || started.elapsed() >= MAX_SCAN_TIME {
+                        truncated = true;
+                        break 'walk;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    let is_link = meta.file_type().is_symlink();
+                    let is_dir = !is_link && meta.is_dir();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if crate::provider::find::name_matches(&pattern, &name) {
+                        if matches.len() >= max_results {
+                            truncated = true;
+                            break 'walk;
+                        }
+                        let rel = path
+                            .strip_prefix(&root)
+                            .unwrap_or(&path)
+                            .display()
+                            .to_string();
+                        matches.push(json!({
+                            "path": path.display().to_string(),
+                            "rel": rel,
+                            "kind": if is_link { "link" } else if is_dir { "dir" } else { "file" },
+                            "bytes": if is_dir || is_link { 0 } else { meta.len() },
+                        }));
+                    }
+                    if is_dir && meta.dev() == dev {
+                        subdirs.push(path);
+                    }
+                }
+                for sub in subdirs.into_iter().rev() {
+                    stack.push(sub);
+                }
+            }
+            let count = matches.len();
+            let v = json!({
+                "status": "ok",
+                "root": root.display().to_string(),
+                "pattern": pattern,
+                "count": count,
+                "scanned": scanned,
+                "truncated": truncated,
+                "matches": matches,
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "find `{}` in {} ({count} match{}{})",
+                    sanitize(&pattern),
+                    sanitize(&root.display().to_string()),
+                    if count == 1 { "" } else { "es" },
+                    if truncated { ", truncated" } else { "" }
+                ),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::ReadFile {
+            path,
+            start_line,
+            max_lines,
+        } => {
+            // Bounded read (2 MiB max) so huge files, FIFOs, or /proc/kcore can never OOM or hang.
+            const MAX_READ_FILE_SCAN: usize = 2 * 1024 * 1024;
+            let (bytes, file_truncated) = match read_bounded_file(&path, MAX_READ_FILE_SCAN) {
+                Ok(b) => b,
+                Err(why) => {
+                    return ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("read_file failed: {}", sanitize(&why)),
+                        result_json: json!({"status": "error", "path": path.display().to_string(), "error": why}).to_string(),
+                        postconditions: vec![],
+                    };
+                }
+            };
+            let probe_len = bytes.len().min(4096);
+            if bytes[..probe_len].contains(&0) {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: "binary file refused".into(),
+                    result_json: json!({"status": "error", "path": path.display().to_string(), "error": "file appears to be binary"}).to_string(),
+                    postconditions: vec![],
+                };
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let all_lines: Vec<&str> = text.lines().collect();
+            let total_lines = all_lines.len();
+            let start_idx = start_line.saturating_sub(1).min(total_lines);
+            let mut out = String::new();
+            let mut shown = 0usize;
+            let mut line_clipped = false;
+            for line in all_lines.iter().skip(start_idx).take(max_lines) {
+                if out.len() + line.len() + 1 > MAX_READ_BYTES {
+                    if shown == 0 {
+                        // Single line longer than MAX_READ_BYTES (e.g. minified JSON): return prefix.
+                        let mut end = MAX_READ_BYTES.min(line.len());
+                        while end > 0 && !line.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        out.push_str(&line[..end]);
+                        shown = 1;
+                        line_clipped = true;
+                    }
+                    break;
+                }
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(line);
+                shown += 1;
+            }
+            let truncated = file_truncated || line_clipped || start_idx + shown < total_lines;
+            let v = json!({
+                "status": "ok",
+                "path": path.display().to_string(),
+                "start_line": start_line,
+                "lines_returned": shown,
+                "total_lines": total_lines,
+                "truncated": truncated,
+                "content": out,
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "{} ({shown}/{total_lines} lines)",
+                    sanitize(&path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    ))
+                ),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::SystemSummary(ctx) => {
+            let loadavg = fs::read_to_string("/proc/loadavg")
+                .unwrap_or_default()
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let kb = |key: &str| -> u64 {
+                meminfo
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix(key)
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(|n| n.parse::<u64>().ok())
+                    })
+                    .unwrap_or(0)
+            };
+            let mem_total_mb = kb("MemTotal:") / 1024;
+            let mem_avail_mb = kb("MemAvailable:") / 1024;
+            let swap_total_mb = kb("SwapTotal:") / 1024;
+            let swap_free_mb = kb("SwapFree:") / 1024;
+            let uptime_s = crate::ticker::uptime().map(|d| d.as_secs());
+            let v = json!({
+                "status": "ok",
+                "host": ctx.host,
+                "uptime_s": uptime_s,
+                "loadavg": loadavg,
+                "mem_used_mb": mem_total_mb.saturating_sub(mem_avail_mb),
+                "mem_total_mb": mem_total_mb,
+                "swap_used_mb": swap_total_mb.saturating_sub(swap_free_mb),
+                "swap_total_mb": swap_total_mb,
+                "capabilities": {
+                    "sudo": ctx.caps.sudo.why(),
+                    "systemd": ctx.caps.systemd.why(),
+                    "docker": ctx.caps.docker.why(),
+                }
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "load {loadavg} · RAM {}/{mem_total_mb} MiB",
+                    mem_total_mb.saturating_sub(mem_avail_mb)
+                ),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::ListProcesses { sort_by, limit } => {
+            let mut procs = list_proc_entries();
+            match sort_by.as_str() {
+                "pid" => procs.sort_by_key(|p| p.pid),
+                "name" => procs.sort_by(|a, b| a.name.cmp(&b.name)),
+                _ => procs.sort_by(|a, b| b.rss_mb.cmp(&a.rss_mb).then_with(|| a.pid.cmp(&b.pid))),
+            }
+            let total = procs.len();
+            let rows: Vec<Value> = procs
+                .into_iter()
+                .take(limit)
+                .map(|p| {
+                    json!({
+                        "pid": p.pid,
+                        "start_time": p.start_time,
+                        "name": p.name,
+                        "rss_mb": p.rss_mb,
+                        "protected": protected_pid_reason(p.pid).is_some(),
+                    })
+                })
+                .collect();
+            let v = json!({
+                "status": "ok",
+                "total": total,
+                "sort_by": sort_by,
+                "processes": rows,
+            });
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!("{} processes (top {})", total, limit.min(total)),
+                result_json: v.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::ServiceStatus { unit } => {
+            let out = output_within(
+                Command::new("systemctl").args([
+                    "show",
+                    &unit,
+                    "--property=Id,LoadState,ActiveState,SubState,MainPID,Description",
+                    "--no-pager",
+                ]),
+                Duration::from_secs(5),
+            );
+            match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                    let mut map = serde_json::Map::new();
+                    for line in stdout.lines() {
+                        if let Some((k, val)) = line.split_once('=') {
+                            map.insert(k.to_string(), Value::String(val.to_string()));
+                        }
+                    }
+                    let active = map
+                        .get("ActiveState")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let v = json!({
+                        "status": if o.status.success() { "ok" } else { "error" },
+                        "unit": unit,
+                        "protected": is_protected_unit(&unit),
+                        "properties": map,
+                        "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                    });
+                    ToolExecution {
+                        ok: o.status.success(),
+                        mutated: false,
+                        summary: format!("{} ({active})", sanitize(&unit)),
+                        result_json: v.to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("systemctl failed: {e}"),
+                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+        ReadOnlyPlan::TailServiceLogs { unit, lines } => {
+            let n = lines.to_string();
+            let out = output_within(
+                Command::new("journalctl").args(["-u", &unit, "-n", &n, "--no-pager"]),
+                Duration::from_secs(5),
+            );
+            match out {
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let clipped: String = text.chars().take(MAX_READ_BYTES).collect();
+                    let count = clipped.lines().count();
+                    let v = json!({
+                        "status": if o.status.success() { "ok" } else { "error" },
+                        "unit": unit,
+                        "lines": count,
+                        "logs": clipped,
+                        "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                    });
+                    ToolExecution {
+                        ok: o.status.success(),
+                        mutated: false,
+                        summary: format!("{} ({count} log lines)", sanitize(&unit)),
+                        result_json: v.to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("journalctl failed: {e}"),
+                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+        ReadOnlyPlan::ListContainers { all } => {
+            let mut cmd = Command::new("docker");
+            cmd.arg("ps");
+            if all {
+                cmd.arg("-a");
+            }
+            cmd.args(["--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"]);
+            match output_within(&mut cmd, Duration::from_secs(5)) {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let rows: Vec<Value> = stdout
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(50)
+                        .map(|l| {
+                            let parts: Vec<&str> = l.split('\t').collect();
+                            json!({
+                                "id": parts.first().copied().unwrap_or(""),
+                                "name": parts.get(1).copied().unwrap_or(""),
+                                "image": parts.get(2).copied().unwrap_or(""),
+                                "status": parts.get(3).copied().unwrap_or(""),
+                            })
+                        })
+                        .collect();
+                    let n = rows.len();
+                    ToolExecution {
+                        ok: true,
+                        mutated: false,
+                        summary: format!("{n} container{}", if n == 1 { "" } else { "s" }),
+                        result_json: json!({"status": "ok", "containers": rows}).to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("docker ps failed: {}", sanitize(&err)),
+                        result_json: json!({"status": "error", "error": err}).to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("docker ps failed: {e}"),
+                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+        ReadOnlyPlan::TailContainerLogs {
+            container_id,
+            lines,
+        } => {
+            let n = lines.to_string();
+            match output_within(
+                Command::new("docker").args(["logs", "--tail", &n, &container_id]),
+                Duration::from_secs(5),
+            ) {
+                Ok(o) if o.status.success() => {
+                    let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    if !err.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&err);
+                    }
+                    let clipped: String = combined.chars().take(MAX_READ_BYTES).collect();
+                    let count = clipped.lines().count();
+                    ToolExecution {
+                        ok: true,
+                        mutated: false,
+                        summary: format!("{} ({count} log lines)", sanitize(&container_id)),
+                        result_json: json!({
+                            "status": "ok",
+                            "container_id": container_id,
+                            "lines": count,
+                            "logs": clipped,
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("docker logs failed: {}", sanitize(&err)),
+                        result_json: json!({"status": "error", "error": err}).to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("docker logs failed: {e}"),
+                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+        ReadOnlyPlan::DiskUsage { path } => {
+            let p_str = path.display().to_string();
+            match output_within(
+                Command::new("df").args(["-P", "-B1", &p_str]),
+                Duration::from_secs(3),
+            ) {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let data_line = stdout.lines().nth(1).unwrap_or("");
+                    let cols: Vec<&str> = data_line.split_whitespace().collect();
+                    if cols.len() >= 6 {
+                        let total: u64 = cols[1].parse().unwrap_or(0);
+                        let used: u64 = cols[2].parse().unwrap_or(0);
+                        let avail: u64 = cols[3].parse().unwrap_or(0);
+                        let pct = cols[4];
+                        let mount = cols[5];
+                        let gb = |b: u64| (b as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+                        ToolExecution {
+                            ok: true,
+                            mutated: false,
+                            summary: format!(
+                                "{mount}: {} / {} GiB ({pct}, {} GiB free)",
+                                gb(used),
+                                gb(total),
+                                gb(avail)
+                            ),
+                            result_json: json!({
+                                "status": "ok",
+                                "filesystem": cols[0],
+                                "mount": mount,
+                                "total_gib": gb(total),
+                                "used_gib": gb(used),
+                                "avail_gib": gb(avail),
+                                "used_pct": pct,
+                            })
+                            .to_string(),
+                            postconditions: vec![],
+                        }
+                    } else {
+                        ToolExecution {
+                            ok: false,
+                            mutated: false,
+                            summary: "unexpected df output".into(),
+                            result_json: json!({"status": "error", "error": stdout.trim()})
+                                .to_string(),
+                            postconditions: vec![],
+                        }
+                    }
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("df failed: {}", sanitize(&err)),
+                        result_json: json!({"status": "error", "error": err}).to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("df failed: {e}"),
+                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+        ReadOnlyPlan::GpuStatus => {
+            let readings = crate::provider::perf::query_gpus_now();
+            if readings.is_empty() {
+                ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: "no NVIDIA or AMD GPU telemetry available".into(),
+                    result_json: json!({"status": "error", "error": "no GPU telemetry available"})
+                        .to_string(),
+                    postconditions: vec![],
+                }
+            } else {
+                let gpus: Vec<Value> = readings
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "name": g.name,
+                            "source": g.source,
+                            "memory_pool": g.mem_label,
+                            "util_pct": g.util_pct,
+                            "vram_used_mib": g.vram_used / (1024 * 1024),
+                            "vram_total_mib": g.vram_total / (1024 * 1024),
+                            "temp_c": g.temp_c,
+                            "power_w": g.power_w.map(|w| (w * 10.0).round() / 10.0),
+                            "clock_mhz": g.clock_mhz,
+                        })
+                    })
+                    .collect();
+                let summary = readings
+                    .first()
+                    .map(|g| {
+                        let used_m = g.vram_used / (1024 * 1024);
+                        let tot_m = g.vram_total / (1024 * 1024);
+                        let mut s = format!(
+                            "{} · {:.0}% · {} {}/{} MiB",
+                            g.name, g.util_pct, g.mem_label, used_m, tot_m
+                        );
+                        if let Some(t) = g.temp_c {
+                            s.push_str(&format!(" · {t}°C"));
+                        }
+                        if let Some(w) = g.power_w {
+                            s.push_str(&format!(" · {w:.1}W"));
+                        }
+                        s
+                    })
+                    .unwrap_or_else(|| "no GPUs reported".into());
+                ToolExecution {
+                    ok: true,
+                    mutated: false,
+                    summary,
+                    result_json: json!({"status": "ok", "gpus": gpus}).to_string(),
+                    postconditions: vec![],
+                }
+            }
+        }
+        ReadOnlyPlan::LlmStatus(ctx) => {
+            let l = &ctx.llm;
+            let available_models = if l.url.trim().is_empty() {
+                Vec::new()
+            } else {
+                crate::llm::list_models(&l.url, Duration::from_secs(2)).unwrap_or_default()
+            };
+            let loaded_models = if l.url.trim().is_empty() {
+                Vec::new()
+            } else {
+                crate::llm::loaded_models(&l.url, Duration::from_secs(1))
+            };
+            let benches: Vec<Value> = l
+                .bench_results
+                .iter()
+                .map(|b| {
+                    json!({
+                        "model": b.model,
+                        "decode_tps": b.decode_tps,
+                        "prompt_tps": b.prompt_tps,
+                        "ttft_ms": b.ttft_ms,
+                        "tool_score": format!("{}/{}", b.tool_passed, b.tool_total),
+                        "reasoning_passed": b.reasoning_passed,
+                        "vram_used_mib": b.vram_used_mib,
+                        "measured_at": b.measured_at,
+                        "error": b.error,
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "status": "ok",
+                "endpoint": l.url,
+                "active_model": l.model,
+                "loaded_in_vram": loaded_models,
+                "available_models": available_models,
+                "session": {
+                    "turns": l.turns,
+                    "last_tps": l.last_tps,
+                    "avg_tps": l.avg_tps,
+                    "peak_tps": l.peak_tps,
+                    "last_prompt_tps": l.last_prompt_tps,
+                    "last_ttft_ms": l.last_ttft_ms,
+                    "prompt_tokens": l.session_prompt_tokens,
+                    "completion_tokens": l.session_completion_tokens,
+                    "context_tokens": l.last_ctx_tokens,
+                    "context_limit": l.ctx_limit,
+                    "tools": {
+                        "read_only": l.tool_readonly,
+                        "approved": l.tool_approved,
+                        "denied": l.tool_denied,
+                    }
+                },
+                "benchmarks": benches,
+            });
+            let tps_tag = l
+                .last_tps
+                .map_or_else(String::new, |t| format!(", {t:.0} tok/s"));
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "{} @ {} ({} available{})",
+                    sanitize(&l.model),
+                    sanitize(&l.url),
+                    available_models.len(),
+                    tps_tag
+                ),
+                result_json: payload.to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::NetworkInterfaces { all } => {
+            let mut ifaces = crate::net::read_interfaces();
+            if !all {
+                let filtered: Vec<_> = ifaces
+                    .iter()
+                    .filter(|i| !i.is_virtual_noise())
+                    .cloned()
+                    .collect();
+                if !filtered.is_empty() {
+                    ifaces = filtered;
+                }
+            }
+            let dns = crate::net::read_dns_servers();
+            let rows: Vec<Value> = ifaces
+                .iter()
+                .map(|i| {
+                    json!({
+                        "name": i.name,
+                        "state": i.state,
+                        "ipv4": i.ipv4,
+                        "ipv6": i.ipv6,
+                        "mac": i.mac,
+                        "mtu": i.mtu,
+                        "speed_mbps": i.speed_mbps,
+                        "gateway": i.gateway,
+                        "rx_bytes": i.counters.rx_bytes,
+                        "tx_bytes": i.counters.tx_bytes,
+                        "rx_errs": i.counters.rx_errs,
+                        "tx_errs": i.counters.tx_errs,
+                    })
+                })
+                .collect();
+            let n = rows.len();
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "{n} interface{} · {} DNS",
+                    if n == 1 { "" } else { "s" },
+                    dns.len()
+                ),
+                result_json: json!({
+                    "status": "ok",
+                    "interfaces": rows,
+                    "dns_servers": dns,
+                })
+                .to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::ListeningPorts => {
+            let ports = crate::net::read_listening_ports();
+            let total = ports.len();
+            let rows: Vec<Value> = ports
+                .into_iter()
+                .take(80)
+                .map(|p| {
+                    json!({
+                        "proto": p.proto,
+                        "bind": p.bind,
+                        "port": p.port,
+                        "pid": p.pid,
+                        "process": p.process,
+                        "established": p.established,
+                    })
+                })
+                .collect();
+            ToolExecution {
+                ok: true,
+                mutated: false,
+                summary: format!(
+                    "{total} listening port{}",
+                    if total == 1 { "" } else { "s" }
+                ),
+                result_json: json!({
+                    "status": "ok",
+                    "total": total,
+                    "ports": rows,
+                })
+                .to_string(),
+                postconditions: vec![],
+            }
+        }
+        ReadOnlyPlan::K8sWorkloads {
+            context,
+            namespace,
+            kind,
+        } => {
+            use crate::provider::kube::{
+                WorkloadKind, parse_namespaces_json, parse_pods_json, parse_workloads_json,
+            };
+            let ctx_ref = context.as_deref();
+            if kind == "namespaces" {
+                match kubectl_run(
+                    ctx_ref,
+                    &["get", "namespaces", "-o", "json"],
+                    Duration::from_secs(5),
+                ) {
+                    Ok(raw) => match parse_namespaces_json(&raw) {
+                        Ok(nss) => {
+                            let rows: Vec<Value> = nss
+                                .iter()
+                                .map(|ns| {
+                                    json!({
+                                        "name": ns.name,
+                                        "status": ns.status,
+                                        "age": ns.age,
+                                    })
+                                })
+                                .collect();
+                            let n = rows.len();
+                            ToolExecution {
+                                ok: true,
+                                mutated: false,
+                                summary: format!("{n} namespace{}", if n == 1 { "" } else { "s" }),
+                                result_json: json!({"status": "ok", "namespaces": rows})
+                                    .to_string(),
+                                postconditions: vec![],
+                            }
+                        }
+                        Err(e) => ToolExecution {
+                            ok: false,
+                            mutated: false,
+                            summary: format!("parse namespaces failed: {e}"),
+                            result_json: json!({"status": "error", "error": e.to_string()})
+                                .to_string(),
+                            postconditions: vec![],
+                        },
+                    },
+                    Err(e) => ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("kubectl failed: {}", sanitize(&e)),
+                        result_json: json!({"status": "error", "error": e}).to_string(),
+                        postconditions: vec![],
+                    },
+                }
+            } else if kind == "pods" {
+                match kubectl_run(
+                    ctx_ref,
+                    &["-n", &namespace, "get", "pods", "-o", "json"],
+                    Duration::from_secs(5),
+                ) {
+                    Ok(raw) => match parse_pods_json(&raw) {
+                        Ok(pods) => {
+                            let rows: Vec<Value> = pods
+                                .iter()
+                                .map(|p| {
+                                    json!({
+                                        "name": p.name,
+                                        "ready": format!("{}/{}", p.ready, p.total),
+                                        "status": p.status,
+                                        "restarts": p.restarts,
+                                        "node": p.node,
+                                        "pod_ip": p.pod_ip,
+                                        "age": p.age,
+                                    })
+                                })
+                                .collect();
+                            let n = rows.len();
+                            ToolExecution {
+                                ok: true,
+                                mutated: false,
+                                summary: format!(
+                                    "{}: {n} pod{}",
+                                    sanitize(&namespace),
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                                result_json: json!({
+                                    "status": "ok",
+                                    "namespace": namespace,
+                                    "pods": rows,
+                                })
+                                .to_string(),
+                                postconditions: vec![],
+                            }
+                        }
+                        Err(e) => ToolExecution {
+                            ok: false,
+                            mutated: false,
+                            summary: format!("parse pods failed: {e}"),
+                            result_json: json!({"status": "error", "error": e.to_string()})
+                                .to_string(),
+                            postconditions: vec![],
+                        },
+                    },
+                    Err(e) => ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("kubectl failed: {}", sanitize(&e)),
+                        result_json: json!({"status": "error", "error": e}).to_string(),
+                        postconditions: vec![],
+                    },
+                }
+            } else {
+                let targets: &[(&str, WorkloadKind)] = match kind.as_str() {
+                    "deployments" => &[("deployments", WorkloadKind::Deployment)],
+                    "statefulsets" => &[("statefulsets", WorkloadKind::StatefulSet)],
+                    "daemonsets" => &[("daemonsets", WorkloadKind::DaemonSet)],
+                    _ => &[
+                        ("deployments", WorkloadKind::Deployment),
+                        ("statefulsets", WorkloadKind::StatefulSet),
+                        ("daemonsets", WorkloadKind::DaemonSet),
+                    ],
+                };
+                let mut rows = Vec::new();
+                let mut first_err: Option<String> = None;
+                for (res, wk) in targets {
+                    match kubectl_run(
+                        ctx_ref,
+                        &["-n", &namespace, "get", res, "-o", "json"],
+                        Duration::from_secs(5),
+                    ) {
+                        Ok(raw) => {
+                            if let Ok(list) = parse_workloads_json(&raw, *wk) {
+                                for w in list {
+                                    rows.push(json!({
+                                        "kind": w.kind.kubectl_resource(),
+                                        "name": w.name,
+                                        "namespace": w.namespace,
+                                        "ready": w.ready,
+                                        "desired": w.desired,
+                                        "updated": w.updated,
+                                        "available": w.available,
+                                        "generation": w.generation,
+                                        "images": w.images,
+                                        "age": w.age,
+                                    }));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if rows.is_empty()
+                    && let Some(err) = first_err
+                {
+                    ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("kubectl failed: {}", sanitize(&err)),
+                        result_json: json!({"status": "error", "error": err}).to_string(),
+                        postconditions: vec![],
+                    }
+                } else {
+                    let n = rows.len();
+                    ToolExecution {
+                        ok: true,
+                        mutated: false,
+                        summary: format!(
+                            "{}: {n} workload{}",
+                            sanitize(&namespace),
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        result_json: json!({
+                            "status": "ok",
+                            "namespace": namespace,
+                            "workloads": rows,
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    }
+                }
+            }
+        }
+        ReadOnlyPlan::TailK8sPodLogs {
+            context,
+            namespace,
+            pod,
+            lines,
+            previous,
+        } => {
+            let tail = format!("--tail={lines}");
+            let mut args = vec!["-n", namespace.as_str(), "logs", tail.as_str()];
+            if previous {
+                args.push("--previous");
+            }
+            args.push(pod.as_str());
+            match kubectl_run(context.as_deref(), &args, Duration::from_secs(5)) {
+                Ok(text) => {
+                    let clipped: String = text.chars().take(MAX_READ_BYTES).collect();
+                    let count = clipped.lines().count();
+                    ToolExecution {
+                        ok: true,
+                        mutated: false,
+                        summary: format!(
+                            "{}/{} ({count} log lines{})",
+                            sanitize(&namespace),
+                            sanitize(&pod),
+                            if previous { ", previous" } else { "" }
+                        ),
+                        result_json: json!({
+                            "status": "ok",
+                            "namespace": namespace,
+                            "pod": pod,
+                            "previous": previous,
+                            "lines": count,
+                            "logs": clipped,
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("kubectl logs failed: {}", sanitize(&e)),
+                    result_json: json!({"status": "error", "error": e}).to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+    }
+}
+

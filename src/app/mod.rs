@@ -1,0 +1,1247 @@
+//! App state and key handling. No terminal in here: keys go in, state and `pending_terminal`
+//! come out, so every path a finger can take is testable with a `TestBackend`.
+
+mod clipboard;
+mod input;
+mod mouse;
+mod panel;
+mod popup;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use ratatui::layout::Rect;
+use ratatui::widgets::TableState;
+
+use crate::caps::{Cap, Caps, Probe};
+use crate::config::{Config, Store};
+use crate::durable_jobs::{self, DurableMonitor, DurableSpec};
+use crate::history::History;
+use crate::jobs::{Jobs, Landed};
+use crate::provider::agent::AgentProvider;
+use crate::provider::apps::AppsProvider;
+use crate::provider::containers::ContainersProvider;
+use crate::provider::files::FilesProvider;
+use crate::provider::find::FindProvider;
+use crate::provider::jobs_panel::JobsProvider;
+use crate::provider::kube::KubeProvider;
+use crate::provider::network::NetworkProvider;
+use crate::provider::perf::PerfProvider;
+use crate::provider::processes::ProcessesProvider;
+use crate::provider::services::ServicesProvider;
+use crate::provider::{ActionCtx, Nav, Outcome, Provider, Source, TerminalRun, Verb, Verify};
+use crate::settings::layout_from;
+use crate::theme::Theme;
+
+pub use clipboard::{osc52_sequence, write_system_clipboard};
+#[cfg(test)]
+pub use clipboard::encode_base64;
+pub use panel::Panel;
+pub use popup::Popup;
+
+
+/// A destructive verb pressed once. Any other key, or a cursor move, disarms it.
+/// Holds the item's *key*: an auto-refresh between the two presses can shift row numbers,
+/// and the second press must confirm the thing the first one showed in red.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Armed {
+    pub side: usize,
+    pub item: String,
+    pub key: u8,
+}
+
+/// A Backspace within this long of one that deleted text counts as the same held key, and is
+/// swallowed instead of going up a folder. Longer than a key-repeat gap, shorter than a pause.
+pub const BACKSPACE_HOLD: Duration = Duration::from_millis(500);
+
+/// `last_click`'s side for clicks on Settings rows, so they never pair with a panel click.
+pub(super) const SETTINGS_SIDE: usize = usize::MAX;
+/// The same for list popups (F2, Alt+F8).
+pub(super) const POPUP_SIDE: usize = usize::MAX - 1;
+
+/// Two clicks on one row within this are a double click (desktops default to 400–500 ms).
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// `PendingPrompt::key` for Ctrl+F: the answer starts a search, not a provider action.
+pub const FIND_PROMPT: u8 = 0;
+/// `PendingPrompt::key` for `+` and `-`: mark or unmark by pattern.
+pub const MARK_PROMPT: u8 = 250;
+pub const UNMARK_PROMPT: u8 = 251;
+/// `Armed::item` when a destructive key is armed on the marked rows rather than one row.
+pub const MARKED: &str = "\0marked";
+
+#[derive(Clone, Debug)]
+pub struct PendingPrompt {
+    pub side: usize,
+    pub item: Option<String>,
+    pub key: u8,
+    pub label: &'static str,
+}
+
+
+
+/// Where clickable things were drawn last frame. Written by `ui::draw`, read by mouse handling.
+#[derive(Default)]
+pub struct Hit {
+    pub settings_button: Rect,
+    /// sudo / systemd / docker badges; a click explains them.
+    pub badges: Rect,
+    /// The setting rows of the open Settings popup, one per line.
+    pub settings_rows: Option<Rect>,
+    /// A list popup's rows (F2 sources, Alt+F8 history) and the entry its first row shows.
+    pub popup_list: Option<(Rect, usize)>,
+    /// The × close button at the top right.
+    pub close: Rect,
+    /// How far F1 Help can scroll on this screen (0: it fits).
+    pub help_max: u16,
+    /// How far the Agent transcript can scroll up on this screen (prevents Home dead-zone).
+    pub chat_max_scroll: usize,
+    /// The table area of each panel (header row included), when on screen.
+    pub lists: [Option<Rect>; 2],
+    pub keybar: Rect,
+    pub key_cell: u16,
+}
+
+/// F9 cycles these. Split is the classic two-panel view; Detail gives the active panel the
+/// width and turns the other side into a live details pane; Full is the panel alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Split,
+    Detail,
+    Full,
+}
+
+impl Layout {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Layout::Split => Layout::Detail,
+            Layout::Detail => Layout::Full,
+            Layout::Full => Layout::Split,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Split => "Split",
+            Layout::Detail => "Detail",
+            Layout::Full => "Full",
+        }
+    }
+}
+
+/// Non-armed command-line notices auto-expire so `agent>` / shell prompts never stay hidden.
+const MESSAGE_TTL: Duration = Duration::from_secs(5);
+
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+pub struct App {
+    pub panels: [Panel; 2],
+    pub active: usize,
+    pub cmdline: String,
+    /// Character index of the editing cursor inside `cmdline` (`0..=cmdline.chars().count()`).
+    pub cmdline_cursor: usize,
+    pub prompt: Option<PendingPrompt>,
+    pub armed: Option<Armed>,
+    pub popup: Option<Popup>,
+    pub message: Option<Message>,
+    pub term_caps: crate::theme::TermCaps,
+    /// Optional session-only display mode override from CLI (`--color` / `--ascii`).
+    pub display_override: Option<crate::config::DisplayMode>,
+    pub theme: Theme,
+    pub layout: Layout,
+    pub config: Config,
+    pub store: Store,
+    pub hit: Hit,
+    pub quit: bool,
+    /// Set when something must run in the real terminal; the main loop takes it.
+    pub pending_terminal: Option<TerminalRun>,
+    /// Set when text should be copied to the terminal clipboard via OSC 52; main loop takes it.
+    pub pending_clipboard: Option<String>,
+    /// In-app fallback clipboard (last copied input/reply) used when no host clipboard utility exists.
+    last_yanked: Option<String>,
+    pub jobs: Jobs,
+    /// Detached durable background jobs that survive Ctrl+Q and SSH disconnects.
+    pub durable: DurableMonitor,
+    /// sudo, systemd, Docker: probed in the background, shown as top-bar badges.
+    pub probe: Probe,
+    pub history: History,
+    /// Shares opened before (the Network view lists them); None in tests.
+    pub shares_file: Option<PathBuf>,
+    /// The ticker's clock: scroll position and still-mode item both derive from it.
+    pub started: Instant,
+    /// When the last Backspace deleted text (or was swallowed). See `BACKSPACE_HOLD`.
+    pub backspace_guard: Option<Instant>,
+    /// Quit was asked while jobs run; the same again quits. Any other key or click disarms.
+    pub quit_armed: bool,
+    /// A folder to open once the terminal round-trip in flight is checked and fine (a network
+    /// share that is being mounted).
+    pub after_open: Option<PathBuf>,
+    /// The last left click on a row (when, side, row), to spot a double click.
+    pub last_click: Option<(Instant, usize, usize)>,
+    pub host: String,
+    /// Stashed Agent provider so switching a panel away via F2 and back preserves the chat.
+    saved_agent: Option<Box<dyn Provider>>,
+}
+
+pub(super) fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/".into())
+}
+
+
+impl App {
+    pub fn new(start: PathBuf, config_path: PathBuf) -> Result<Self> {
+        let (config, store) = Store::load(config_path);
+        let llm_url = config.llm_url.clone();
+        let left = FilesProvider::new(start.clone())?;
+        let right = FilesProvider::new(start.clone())?;
+        let broken = store.broken.clone();
+        let term_caps = crate::theme::TermCaps::detect();
+        let mut app = Self {
+            panels: [
+                Panel::new(Box::new(left), start.clone()),
+                Panel::new(Box::new(right), start),
+            ],
+            active: 0,
+            cmdline: String::new(),
+            cmdline_cursor: 0,
+            prompt: None,
+            armed: None,
+            popup: None,
+            message: None,
+            term_caps,
+            display_override: None,
+            theme: Theme::ubuntu_for(term_caps),
+            layout: layout_from(config.layout),
+            config,
+            store,
+            hit: Hit::default(),
+            quit: false,
+            pending_terminal: None,
+            pending_clipboard: None,
+            last_yanked: None,
+            jobs: Jobs::default(),
+            durable: DurableMonitor::new(durable_jobs::default_dir(), !cfg!(test)),
+            // Tests must not depend on what this machine has installed.
+            probe: if cfg!(test) {
+                Probe::pinned(Caps {
+                    sudo: Cap::Ok("test".into()),
+                    systemd: Cap::Ok("test".into()),
+                    docker: Cap::Ok("test".into()),
+                    llm: Cap::Ok("test".into()),
+                    k8s: Cap::Missing("kubectl is not installed".into()),
+                })
+            } else {
+                Probe::start(llm_url)
+            },
+            // Tests keep history in memory; they never touch ~/.local/state.
+            history: History::load((!cfg!(test)).then(crate::history::default_path)),
+            shares_file: (!cfg!(test)).then(crate::net::recent_path),
+            started: Instant::now(),
+            backspace_guard: None,
+            last_click: None,
+            after_open: None,
+            quit_armed: false,
+            host: crate::ticker::hostname(),
+            saved_agent: None,
+        };
+        app.apply_config();
+        if let Some(why) = broken {
+            app.message_error(format!("Settings: {why}. Using defaults; not saving."));
+        }
+        Ok(app)
+    }
+
+    /// Effective terminal capabilities after applying CLI or Settings display-mode overrides.
+    pub fn effective_caps(&self) -> crate::theme::TermCaps {
+        self.term_caps
+            .resolve(self.display_override.unwrap_or(self.config.display))
+    }
+
+    /// Apply a session-only display mode override from `--color` / `--ascii` without editing config.toml.
+    pub fn set_display_override(&mut self, mode: crate::config::DisplayMode) {
+        self.display_override = Some(mode);
+        self.apply_config();
+    }
+
+    /// Push settings into everything that reads them. Safe to call any time.
+    pub fn apply_config(&mut self) {
+        let caps = self.effective_caps();
+        if let Some(t) = Theme::by_name_for(&self.config.skin, caps) {
+            self.theme = t;
+        }
+        self.probe.set_llm_url(&self.config.llm_url);
+        for p in &mut self.panels {
+            if p.provider.configure(&self.config) {
+                let _ = p.refresh();
+            }
+        }
+        if let Some(saved) = &mut self.saved_agent {
+            let _ = saved.configure(&self.config);
+        }
+    }
+
+    pub fn is_agent_active(&self) -> bool {
+        self.panels[self.active].provider.source() == Source::Agent
+    }
+
+    /// Path of the currently selected regular file in `Files` or `Find`, if any (enables `F3 View`).
+    pub fn selected_file_path(&self) -> Option<PathBuf> {
+        let p = &self.panels[self.active];
+        if !p.has_selection() {
+            return None;
+        }
+        let item = p.provider.items().get(p.cursor)?;
+        if matches!(
+            item.kind,
+            crate::provider::ItemKind::Up
+                | crate::provider::ItemKind::Dir
+                | crate::provider::ItemKind::Header
+        ) {
+            return None;
+        }
+        match p.provider.source() {
+            Source::Files => {
+                let path = p.provider.current_dir()?.join(&item.name);
+                path.is_file().then_some(path)
+            }
+            Source::Find => {
+                let path = PathBuf::from(&item.key);
+                path.is_file().then_some(path)
+            }
+            _ => p.provider.viewable_path(p.cursor),
+        }
+    }
+
+
+    pub fn any_streaming(&self) -> bool {
+        self.panels.iter().any(|p| p.provider.streaming())
+            || self.saved_agent.as_ref().is_some_and(|p| p.streaming())
+    }
+
+    /// Stop any in-flight Agent stream, tool, or benchmark before exiting.
+    pub fn stop_background(&mut self) {
+        for p in &mut self.panels {
+            p.provider.chat_stop();
+        }
+        if let Some(saved) = &mut self.saved_agent {
+            saved.chat_stop();
+        }
+    }
+
+    /// Active `F7 Bench` progress across either panel or the stashed Agent provider,
+    /// drawn in the headline/news progress bar just like file copy jobs.
+    pub fn active_bench_progress(&self) -> Option<crate::provider::agent::BenchProgress> {
+        self.panels
+            .iter()
+            .find_map(|p| p.provider.bench_progress())
+            .or_else(|| self.saved_agent.as_ref().and_then(|p| p.bench_progress()))
+    }
+
+    /// Active background Agent tool execution (e.g. `delete_path`, `copy_directory`, `move_file`),
+    /// drawn centered in the headline bar while it runs.
+    pub fn active_tool_progress(&self) -> Option<crate::provider::agent::ToolProgress> {
+        self.panels
+            .iter()
+            .find_map(|p| p.provider.tool_progress())
+            .or_else(|| self.saved_agent.as_ref().and_then(|p| p.tool_progress()))
+    }
+
+    /// Pending Agent approval gate across either panel or the stashed Agent provider, plus
+    /// whether it belongs to the currently active panel.
+    pub fn pending_gate(&self) -> Option<(&crate::tools::PendingApproval, bool)> {
+        if let Some(a) = self.panels[self.active].provider.pending_approval() {
+            return Some((a, true));
+        }
+        if let Some(a) = self.panels[self.other()].provider.pending_approval() {
+            return Some((a, false));
+        }
+        self.saved_agent
+            .as_ref()
+            .and_then(|p| p.pending_approval())
+            .map(|a| (a, false))
+    }
+
+    /// Whether any approval or destructive delete gate is currently awaiting operator attention.
+    pub fn has_active_gate(&self) -> bool {
+        matches!(self.popup, Some(Popup::Approve { .. } | Popup::Delete(_)))
+            || self.pending_gate().is_some()
+    }
+
+    pub fn message_error(&mut self, text: String) {
+        self.message = Some(Message {
+            text,
+            error: true,
+            at: Instant::now(),
+        });
+    }
+
+    /// Post a completion verdict to the auto-expiring headline bar (never hides `agent>` or shell prompt).
+    pub(crate) fn verdict(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        self.message = None;
+        if !text.is_empty() {
+            self.jobs.verdict = Some(crate::jobs::Verdict {
+                text,
+                error,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// Mouse: a click on ⚙ opens settings, on a row selects it, on the key bar presses the key.
+    /// Ctrl+Q or ×. With jobs running, the first ask only warns: quitting abandons them.
+    pub(super) fn request_quit(&mut self, confirmed: bool) {
+        let n = self.jobs.running.len();
+        if n == 0 || confirmed {
+            self.quit = true;
+            return;
+        }
+        self.quit_armed = true;
+        let what = if n == 1 {
+            "1 job is running".to_string()
+        } else {
+            format!("{n} jobs are running")
+        };
+        self.message = Some(Message {
+            text: format!(
+                "{what}: Ctrl+Q (or ×) again quits and cancels them. Any other key stays."
+            ),
+            error: true,
+            at: Instant::now(),
+        });
+    }
+
+    pub fn other(&self) -> usize {
+        1 - self.active
+    }
+
+    pub(crate) fn info(&mut self, text: impl Into<String>) {
+        self.message = Some(Message {
+            text: text.into(),
+            error: false,
+            at: Instant::now(),
+        });
+    }
+
+    pub(super) fn error(&mut self, e: anyhow::Error) {
+        self.message = Some(Message {
+            text: format!("{e:#}"),
+            error: true,
+            at: Instant::now(),
+        });
+    }
+
+    /// Is F`key` usable in the active panel right now? `Err` carries the reason it is withheld.
+    pub fn key_available(&self, side: usize, key: u8) -> Result<(), String> {
+        let panel = &self.panels[side];
+        let marked = panel.marked();
+        if let Some(&first) = marked.first() {
+            // With marks, F-keys act on the marked rows, not the cursor row.
+            let Some(def) = panel.provider.action(key, first) else {
+                return Err(format!("F{key} does nothing here"));
+            };
+            if !panel.provider.multi(key) {
+                return Err(format!(
+                    "F{key} {} works on one item; Esc clears the {} marks",
+                    def.label,
+                    marked.len()
+                ));
+            }
+            return self.target_ok(side, key, def.label, def.needs_target_dir);
+        }
+        if !panel.has_selection() {
+            return Err(format!("F{key}: no row matches the filter (Esc clears it)"));
+        }
+        let Some(def) = panel.provider.action(key, panel.cursor) else {
+            return Err(format!("F{key} does nothing here"));
+        };
+        if let Some(why) = def.withheld {
+            return Err(format!("F{key} {}: {why}", def.label));
+        }
+        if panel.provider.source() == Source::Agent
+            && matches!(key, 5 | 7)
+            && let Cap::Missing(why) = self.probe.get().llm
+        {
+            return Err(format!("F{key} {}: {why}", def.label));
+        }
+        self.target_ok(side, key, def.label, def.needs_target_dir)
+    }
+
+    /// Copy and move need the other panel on screen, showing a folder.
+    fn target_ok(&self, side: usize, key: u8, label: &str, needs: bool) -> Result<(), String> {
+        if needs {
+            if self.layout != Layout::Split {
+                return Err(format!(
+                    "F{key} {label} needs the other panel on screen (F9 Layout)"
+                ));
+            }
+            if self.panels[1 - side].provider.current_dir().is_none() {
+                return Err(format!("F{key} {label} needs a folder in the other panel"));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the top-bar badges mean, in words.
+    pub fn show_system(&mut self) {
+        let caps = self.probe.get();
+        let rows = caps
+            .list()
+            .iter()
+            .map(|(name, cap)| {
+                let mark = match cap {
+                    Cap::Ok(_) => "✓",
+                    Cap::Warn(_) => "!",
+                    Cap::Missing(_) => "✗",
+                    Cap::Unknown => "…",
+                };
+                (format!("{mark} {name}"), cap.why().to_string())
+            })
+            .collect();
+        self.popup = Some(Popup::Info {
+            title: "This system".into(),
+            rows,
+        });
+    }
+
+    pub(super) fn ask_find(&mut self) {
+        if self.panels[self.active].provider.current_dir().is_none() {
+            self.error(anyhow::anyhow!(
+                "Find searches a folder: open Files here first (F2)"
+            ));
+            return;
+        }
+        self.clear_cmdline();
+        self.prompt = Some(PendingPrompt {
+            side: self.active,
+            item: None,
+            key: FIND_PROMPT,
+            label: "Find (part of a name, or *.rs): ",
+        });
+    }
+
+    /// One-key sibling handoff (`Ctrl+A`): open/focus Rusty in the opposite panel and
+    /// pre-fill the chat line with the selected item's context.
+    pub(super) fn ask_rusty(&mut self) {
+        if self.is_agent_active() {
+            self.info("Already in Agent — type your question below and press Enter");
+            return;
+        }
+        if let Cap::Missing(why) = self.probe.get().llm {
+            self.message_error(format!("Ask Rusty (Ctrl+A): {why}"));
+            return;
+        }
+        let p = &self.panels[self.active];
+        let src = p.provider.source();
+        let title = crate::provider::sanitize(&p.provider.title());
+        let subject = if p.has_selection() {
+            let item = &p.provider.items()[p.cursor];
+            if item.kind == crate::provider::ItemKind::Up {
+                format!("{} ({title})", src.label())
+            } else if src == Source::Files
+                && let Some(dir) = p.provider.current_dir()
+            {
+                let full = dir.join(&item.name);
+                let kind = if item.kind == crate::provider::ItemKind::Dir {
+                    "folder"
+                } else {
+                    "file"
+                };
+                format!(
+                    "{kind} {}",
+                    crate::provider::sanitize(&full.display().to_string())
+                )
+            } else {
+                let mut facts: Vec<String> = p
+                    .provider
+                    .details(p.cursor)
+                    .into_iter()
+                    .filter(|(_, v)| !v.trim().is_empty() && v.trim() != "—")
+                    .take(3)
+                    .map(|(k, v)| {
+                        let clean_v: String =
+                            crate::provider::sanitize(&v).chars().take(36).collect();
+                        format!("{}={clean_v}", crate::provider::sanitize(&k))
+                    })
+                    .collect();
+                if facts.is_empty() {
+                    format!(
+                        "{} `{}` ({title})",
+                        src.label(),
+                        crate::provider::sanitize(&item.name)
+                    )
+                } else {
+                    facts.truncate(3);
+                    format!(
+                        "{} `{}` ({}; {title})",
+                        src.label(),
+                        crate::provider::sanitize(&item.name),
+                        facts.join(", ")
+                    )
+                }
+            }
+        } else {
+            format!("{} ({title})", src.label())
+        };
+
+        let target = self.other();
+        if let Err(e) = self.switch_source(target, Source::Agent) {
+            self.error(e);
+            return;
+        }
+        self.cancel_prompt();
+        self.active = target;
+        self.set_cmdline(format!("Inspect {subject}: "));
+        self.verdict(
+            "Handed off to Rusty — press Enter to send or add your question",
+            false,
+        );
+    }
+
+    /// Replace the panel with live results and start the walk.
+    pub(super) fn start_find(&mut self, side: usize, pattern: &str) {
+        let Some(root) = self.panels[side]
+            .provider
+            .current_dir()
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        match FindProvider::start(root.clone(), pattern.to_string()) {
+            Ok((mut provider, job)) => {
+                provider.configure(&self.config);
+                let panel = &mut self.panels[side];
+                panel.last_dir = root;
+                panel.provider = Box::new(provider);
+                panel.cursor = 0;
+                panel.state = TableState::default();
+                panel.new_listing();
+                self.jobs.spawn(side, job);
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Put Files in this panel at `dir`, cursor on `select`.
+    pub(super) fn open_files(&mut self, side: usize, dir: PathBuf, select: Option<String>) -> Result<()> {
+        let mut provider = FilesProvider::new(dir.clone())?;
+        if provider.configure(&self.config) {
+            provider.refresh()?;
+        }
+        let panel = &mut self.panels[side];
+        panel.provider = Box::new(provider);
+        panel.state = TableState::default();
+        panel.new_listing();
+        panel.last_dir = dir;
+        panel.cursor = select.and_then(|k| panel.index_of(&k)).unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go to a network share: straight there if it is mounted, else mount it in the terminal
+    /// and open it once the mount is proven.
+    pub(super) fn open_share(&mut self, share: crate::net::Share) {
+        use crate::net;
+        // SAFETY: getuid/getgid have no preconditions and cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        if let Some(root) = net::mounted(&share, uid) {
+            if let Some(f) = &self.shares_file {
+                net::remember(f, &share.unc());
+            }
+            if let Err(e) = self.open_files(self.active, share.inside(&root), None) {
+                self.error(e);
+            }
+            return;
+        }
+        let has = |p: &str| {
+            if p.starts_with('/') {
+                Path::new(p).exists()
+            } else {
+                crate::caps::in_path(p)
+            }
+        };
+        let bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        let Some(m) = net::method(net::is_wsl(), has, bus) else {
+            self.error(anyhow::anyhow!(net::no_method(&share)));
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| uid.to_string());
+        let (cmd, root) = net::mount_command(&share, m, uid, gid, &user);
+        self.after_open = Some(share.inside(&root));
+        let unc = crate::provider::sanitize(&share.unc());
+        let remember_in = self.shares_file.clone();
+        let verify: Verify = Box::new(move || match net::mounted(&share, uid) {
+            Some(at) => {
+                if let Some(f) = remember_in {
+                    net::remember(&f, &share.unc());
+                }
+                Ok(format!("Mounted {unc} at {}", at.display()))
+            }
+            None => anyhow::bail!(
+                "{unc} is not mounted (wrong name or password, or the server is not reachable)"
+            ),
+        });
+        // Failures pause so the error can be read; success comes straight back.
+        self.pending_terminal = Some(TerminalRun::new(cmd, home()).verify(verify).full_screen());
+    }
+
+    /// F-keys with marks: one action on every marked item (key_available checked `multi`).
+    pub(super) fn fkey_marked(&mut self, side: usize, key: u8, marked: Vec<usize>, armed: Option<Armed>) {
+        let panel = &self.panels[side];
+        if let Some(job) = marked
+            .iter()
+            .filter_map(|&i| panel.key_at(i))
+            .find_map(|k| self.jobs.is_busy(side, &k))
+        {
+            let why = format!("busy: {}", job.label);
+            self.error(anyhow::anyhow!(why));
+            return;
+        }
+        let def = panel
+            .provider
+            .action(key, marked[0])
+            .expect("checked by key_available");
+        if def.needs_target_dir {
+            self.start_transfer(side, &marked, key, def.label);
+            return;
+        }
+        if def.verb == Verb::Destructive {
+            // Armed on the marked set as a whole; marking anything is a key, which disarms.
+            let this = Armed {
+                side,
+                item: MARKED.into(),
+                key,
+            };
+            if armed.as_ref() != Some(&this) {
+                self.message_error(format!(
+                    "F{key} again to {} {} marked items. Any other key cancels.",
+                    def.label,
+                    marked.len()
+                ));
+                self.armed = Some(this);
+                return;
+            }
+        }
+        let ctx = ActionCtx {
+            target_dir: None,
+            input: None,
+            dest: None,
+            overwrite: false,
+        };
+        let r = self.panels[side].provider.perform_many(key, &marked, &ctx);
+        if r.is_ok() {
+            self.panels[side].marks.clear();
+        }
+        self.land(side, r);
+    }
+
+    pub(super) fn fkey(&mut self, key: u8, armed: Option<Armed>) {
+        let side = self.active;
+        let idx = self.panels[side].cursor;
+        if let Err(why) = self.key_available(side, key) {
+            self.error(anyhow::anyhow!(why));
+            return;
+        }
+        let marked = self.panels[side].marked();
+        if !marked.is_empty() {
+            return self.fkey_marked(side, key, marked, armed);
+        }
+        let def = self.panels[side]
+            .provider
+            .action(key, idx)
+            .expect("checked by key_available");
+        let item = self.panels[side].key_at(idx);
+
+        if let Some(job) = item.as_deref().and_then(|k| self.jobs.is_busy(side, k)) {
+            let why = format!("busy: {}", job.label);
+            self.error(anyhow::anyhow!(why));
+            return;
+        }
+
+        // Copy and move: the dialog shows where, and asks before replacing anything.
+        if def.needs_target_dir {
+            self.start_transfer(side, &[idx], key, def.label);
+            return;
+        }
+
+        if def.verb == Verb::Destructive {
+            if self.panels[side].provider.source() == Source::Agent && key == 7 {
+                let this = Armed {
+                    side,
+                    item: "agent:bench".into(),
+                    key,
+                };
+                if armed.as_ref() == Some(&this) {
+                    self.perform(side, idx, key, None);
+                    return;
+                }
+                let model = crate::provider::sanitize(if self.config.llm_model.trim().is_empty() {
+                    crate::llm::DEFAULT_LLM_MODEL
+                } else {
+                    self.config.llm_model.trim()
+                });
+                self.message_error(format!(
+                    "WARNING: Bench clears current chat & graph and warms up {model} for fresh data — F7 again to start (any other key cancels)"
+                ));
+                self.armed = Some(this);
+                return;
+            }
+            let Some(item) = item else {
+                self.error(anyhow::anyhow!("nothing selected"));
+                return;
+            };
+            let this = Armed { side, item, key };
+            if armed.as_ref() == Some(&this) {
+                self.perform(side, idx, key, None);
+                return;
+            }
+            let name = self.panels[side].provider.items()[idx].name.clone();
+            self.message_error(format!(
+                "F{key} again to {} {name}. Any other key cancels.",
+                def.label
+            ));
+            self.armed = Some(this);
+            return;
+        }
+        if let Some(label) = def.prompt {
+            self.clear_cmdline();
+            self.prompt = Some(PendingPrompt {
+                side,
+                item,
+                key,
+                label,
+            });
+            return;
+        }
+        self.perform(side, idx, key, None);
+    }
+
+    /// F3, owned by the shell: syntax-highlighted file viewer on regular files,
+    /// otherwise the provider's cheap details plus the expensive extras.
+    pub(super) fn show_info(&mut self) {
+        if let Some(path) = self.selected_file_path() {
+            let p = &self.panels[self.active];
+            let rows = p.provider.details(p.cursor);
+            let fv = crate::viewer::FileView::open(path, rows);
+            self.popup = Some(Popup::FileView(Box::new(fv)));
+            return;
+        }
+        let p = &self.panels[self.active];
+        if p.provider.source() == Source::Agent {
+            let rows = p.provider.details(0);
+            self.popup = Some(Popup::Info {
+                title: "Agent".into(),
+                rows,
+            });
+            return;
+        }
+        let Some(item) = p
+            .provider
+            .items()
+            .get(p.cursor)
+            .filter(|_| p.has_selection())
+        else {
+            self.error(anyhow::anyhow!("nothing selected"));
+            return;
+        };
+        let title = item.name.clone();
+        let mut rows = p.provider.details(p.cursor);
+        rows.extend(p.provider.extra_details(p.cursor));
+        self.popup = Some(Popup::Info { title, rows });
+    }
+
+    pub(super) fn open_models_picker(&mut self) {
+        let cached = self.probe.llm_models();
+        let res = if !cached.is_empty() {
+            Ok(cached)
+        } else {
+            crate::llm::list_models(&self.config.llm_url, Duration::from_secs(2))
+        };
+        match res {
+            Ok(models) if models.is_empty() => {
+                self.error(anyhow::anyhow!(
+                    "{} returned no models (check Ctrl+S Settings)",
+                    self.config.llm_url
+                ));
+            }
+            Ok(models) => {
+                let selected = models
+                    .iter()
+                    .position(|m| m == self.config.llm_model.trim())
+                    .unwrap_or(0);
+                self.popup = Some(Popup::Models { models, selected });
+            }
+            Err(e) => self.error(anyhow::anyhow!("Cannot reach LLM endpoint: {e:#}")),
+        }
+    }
+
+    pub(super) fn workspace_ctx(&self) -> crate::tools::WorkspaceCtx {
+        let other = &self.panels[self.other()];
+        let default_dir = other
+            .provider
+            .current_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| other.last_dir.clone());
+        let describe = |side: usize| {
+            let p = &self.panels[side];
+            let label = p.provider.source().label();
+            match p.provider.current_dir() {
+                Some(d) => format!("{label} at {}", d.display()),
+                None => label.to_string(),
+            }
+        };
+        let llm = self.panels[self.active]
+            .provider
+            .agent_detail()
+            .map(|d| crate::tools::LlmStatusCtx {
+                url: d.url.to_string(),
+                model: d.model,
+                turns: d.turns,
+                last_tps: d.last_tps,
+                avg_tps: d.avg_tps,
+                peak_tps: d.peak_tps,
+                last_prompt_tps: d.last_prompt_tps,
+                last_ttft_ms: d.last_ttft_ms,
+                session_prompt_tokens: d.session_prompt_tokens,
+                session_completion_tokens: d.session_completion_tokens,
+                last_ctx_tokens: d.last_ctx_tokens,
+                ctx_limit: d.ctx_limit,
+                tool_readonly: d.tool_readonly,
+                tool_approved: d.tool_approved,
+                tool_denied: d.tool_denied,
+                bench_results: d.bench_results.to_vec(),
+            })
+            .unwrap_or_else(|| crate::tools::LlmStatusCtx {
+                url: self.config.llm_url.clone(),
+                model: self.config.llm_model.clone(),
+                ..Default::default()
+            });
+        crate::tools::WorkspaceCtx {
+            host: self.host.clone(),
+            default_dir,
+            left_summary: describe(0),
+            right_summary: describe(1),
+            active_side: self.active,
+            caps: self.probe.get(),
+            llm,
+        }
+    }
+
+    pub(super) fn perform(&mut self, side: usize, idx: usize, key: u8, input: Option<&str>) {
+        let target = self.panels[1 - side]
+            .provider
+            .current_dir()
+            .map(Path::to_path_buf);
+        let ctx = ActionCtx {
+            target_dir: target.as_deref(),
+            input,
+            dest: None,
+            overwrite: false,
+        };
+        let r = self.panels[side].provider.perform(key, idx, &ctx);
+        self.land(side, r);
+    }
+
+    /// What an action came back with: an outcome to apply, or an error to show.
+    pub(crate) fn land(&mut self, side: usize, r: Result<Outcome>) {
+        match r {
+            Ok(o) => self.apply_outcome(side, o),
+            Err(e) => {
+                self.error(e);
+                // A failed action may still have changed things (half a copy).
+                self.refresh_quiet();
+            }
+        }
+    }
+
+    pub(super) fn apply_outcome(&mut self, side: usize, o: Outcome) {
+        match o {
+            Outcome::Done(msg) => {
+                self.refresh_all();
+                // Show action completions in the auto-expiring headline bar so `agent>` / shell
+                // prompts on the command line are never hijacked indefinitely.
+                self.verdict(msg, false);
+            }
+            Outcome::Info { title, rows } => self.popup = Some(Popup::Info { title, rows }),
+            Outcome::RunInTerminal(run) => self.pending_terminal = Some(run),
+            Outcome::Job(spec) => self.jobs.spawn(side, spec),
+            Outcome::DurableJob { label, spec } => self.spawn_durable(label, spec),
+            Outcome::OpenShare(raw) => {
+                if let Some(share) = crate::net::parse(&raw) {
+                    self.open_share(share);
+                } else {
+                    self.message_error(format!(
+                        "Not a share path: {}",
+                        crate::provider::sanitize(&raw)
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn spawn_durable(&mut self, label: String, spec: DurableSpec) {
+        match durable_jobs::spawn_detached(self.durable.dir(), &label, spec) {
+            Ok(job) => {
+                self.durable.note_spawned(job);
+                self.verdict(format!("Started durable job: {label} (F2 → Jobs)"), false);
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Called from the event loop: land finished jobs, then refresh panels that are due.
+    pub fn tick(&mut self) {
+        self.probe.tick();
+        if self.armed.is_none()
+            && !self.quit_armed
+            && self
+                .message
+                .as_ref()
+                .is_some_and(|m| m.at.elapsed() >= MESSAGE_TTL)
+        {
+            self.message = None;
+        }
+        let landed_durable = self.durable.poll();
+        if !landed_durable.is_empty() {
+            for (msg, is_err) in landed_durable {
+                self.verdict(msg, is_err);
+            }
+            self.refresh_quiet();
+        }
+        for landed in self.jobs.pump() {
+            match landed {
+                Landed::Verdict => {
+                    if self.armed.is_none() && !self.quit_armed {
+                        self.message = None;
+                    }
+                    self.refresh_quiet();
+                }
+                Landed::Terminal(run) => self.pending_terminal = Some(run),
+                Landed::AskDelete(plan) => {
+                    if !matches!(self.popup, Some(Popup::Approve { .. })) {
+                        self.message = None;
+                        self.popup = Some(Popup::Delete(*plan));
+                    }
+                }
+            }
+        }
+        let mut mutated = false;
+        for side in 0..2 {
+            self.panels[side].provider.poll();
+            if let Some((text, error)) = self.panels[side].provider.take_bench_verdict() {
+                self.message = None;
+                self.jobs.verdict = Some(crate::jobs::Verdict {
+                    text,
+                    error,
+                    at: Instant::now(),
+                });
+            }
+            if self.panels[side].provider.take_mutated() {
+                mutated = true;
+            }
+            let visible = self.layout == Layout::Split || side == self.active;
+            let p = &mut self.panels[side];
+            let due = p.provider.streaming()
+                || self
+                    .config
+                    .refresh
+                    .interval(p.provider.refresh_every())
+                    .is_some_and(|every| p.last_refresh.elapsed() >= every);
+            if visible && due {
+                // A background refresh that fails stays quiet: the next one may work, and an
+                // error popping up while you type is worse than a stale row for two seconds.
+                let _ = p.refresh();
+            }
+        }
+        if let Some(saved) = &mut self.saved_agent {
+            saved.poll();
+            if let Some((text, error)) = saved.take_bench_verdict() {
+                self.message = None;
+                self.jobs.verdict = Some(crate::jobs::Verdict {
+                    text,
+                    error,
+                    at: Instant::now(),
+                });
+            }
+            if saved.take_mutated() {
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.refresh_quiet();
+        }
+        // Check TTL expiry if an ephemeral approval modal is currently open.
+        // Paused gated actions stay inline in the Agent chat until the operator opens the gate
+        // via Enter / F6 (so they can read the explanation & file preview first).
+        if let Some(Popup::Approve { side, approval }) = &self.popup
+            && approval.is_expired()
+        {
+            let side = *side;
+            let name = crate::provider::sanitize(&approval.tool_name);
+            self.popup = None;
+            self.panels[side].provider.resolve_approval(false, true);
+            self.message_error(format!("Approval expired for `{name}` (TTL elapsed)"));
+        }
+    }
+
+    pub(super) fn open_agent_gate(&mut self, side: usize) {
+        if let Some(approval) = self.panels[side].provider.open_pending_approval() {
+            self.popup = Some(Popup::Approve {
+                side,
+                approval: Box::new(approval),
+            });
+        }
+    }
+
+    /// The row the armed verb points at, if it is still in this panel.
+    pub fn armed_row(&self, side: usize) -> Option<usize> {
+        let a = self.armed.as_ref().filter(|a| a.side == side)?;
+        self.panels[side].index_of(&a.item)
+    }
+
+    pub(super) fn apply_nav(&mut self, r: Result<Nav>) {
+        match r {
+            Ok(Nav::Stay) => {}
+            Ok(Nav::Moved(i)) => {
+                let p = &mut self.panels[self.active];
+                // A new listing (another folder): yesterday's filter and marks mean nothing.
+                p.new_listing();
+                p.cursor = i;
+                p.state = TableState::default();
+                p.clamp();
+                if let Some(d) = p.provider.current_dir() {
+                    p.last_dir = d.to_path_buf();
+                }
+            }
+            Ok(Nav::Outcome(o)) => self.apply_outcome(self.active, o),
+            Ok(Nav::OpenShare(unc)) => match crate::net::parse(&unc) {
+                Some(share) => self.open_share(share),
+                None => self.error(anyhow::anyhow!("not a share: {unc}")),
+            },
+            Ok(Nav::OpenFiles { dir, select }) => {
+                if let Err(e) = self.open_files(self.active, dir, select) {
+                    self.error(e);
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Automatically stays still on Linux VT / serial / ASCII consoles to avoid high-FPS redraws.
+    pub fn ticker_moving(&self) -> bool {
+        !self.theme.limited_font
+            && !self.jobs.visible()
+            && self.durable.running.is_empty()
+            && self.active_bench_progress().is_none()
+            && self.active_tool_progress().is_none()
+            && !self.has_active_gate()
+            && self.config.headline == crate::config::Headline::Scroll
+    }
+
+    /// Why `src` cannot be shown here, if it cannot. Unknown (still probing) is allowed:
+    /// the provider then reports its own error if it really fails.
+    pub fn unavailable(&self, src: Source) -> Option<String> {
+        match src.needs(&self.probe.get()) {
+            Some(Cap::Missing(why)) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn switch_source(&mut self, side: usize, src: Source) -> Result<()> {
+        if let Some(why) = self.unavailable(src) {
+            anyhow::bail!("{}: {why}", src.label());
+        }
+        let panel = &mut self.panels[side];
+        if panel.provider.source() == src {
+            return Ok(());
+        }
+        if let Some(d) = panel.provider.current_dir() {
+            panel.last_dir = d.to_path_buf();
+        }
+        let provider: Box<dyn Provider> = match src {
+            Source::Files => Box::new(FilesProvider::new(panel.last_dir.clone())?),
+            Source::Jobs => Box::new(JobsProvider::with_dir(self.durable.dir().to_path_buf())?),
+            Source::Network => Box::new(NetworkProvider::new(self.shares_file.clone())?),
+            Source::Apps => Box::new(AppsProvider::new()?),
+            Source::Services => Box::new(ServicesProvider::new()?),
+            Source::Performance => Box::new(PerfProvider::new()?),
+            Source::Containers => Box::new(ContainersProvider::new()?),
+            Source::Kubernetes => Box::new(KubeProvider::new()?),
+            Source::Processes => Box::new(ProcessesProvider::new()?),
+            Source::Agent => self
+                .saved_agent
+                .take()
+                .unwrap_or_else(|| Box::new(AgentProvider::new(&self.config))),
+            Source::Find => anyhow::bail!("Find opens with Ctrl+F in a Files panel"),
+        };
+        let mut provider = provider;
+        if provider.configure(&self.config) {
+            provider.refresh()?;
+        }
+        let old = std::mem::replace(&mut panel.provider, provider);
+        if old.source() == Source::Agent {
+            self.saved_agent = Some(old);
+        }
+        panel.cursor = 0;
+        panel.fit_cursor();
+        panel.state = TableState::default();
+        panel.new_listing();
+        Ok(())
+    }
+
+    pub fn refresh_all(&mut self) {
+        for i in 0..2 {
+            if let Err(e) = self.panels[i].refresh() {
+                self.error(e);
+            }
+        }
+    }
+
+    /// Refresh without replacing an error message that is already showing.
+    pub(super) fn refresh_quiet(&mut self) {
+        for p in &mut self.panels {
+            let _ = p.refresh();
+        }
+    }
+
+    /// Back from running something in the terminal: the world may have changed.
+    /// If the action came with a check, its verdict replaces the exit-code line, which only
+    /// says the command ended.
+    ///
+    /// The check runs *before* the panels are re-read: a check may change things itself
+    /// (removing an untouched launcher copy), and a listing read in between would show
+    /// something that no longer exists.
+    pub fn after_terminal(&mut self, result: String, verify: Option<Verify>) {
+        let checked = verify.map(|v| v());
+        // A share that was being mounted opens only once the check says it is there.
+        if let Some(dir) = self.after_open.take()
+            && matches!(checked, Some(Ok(_)))
+            && let Err(e) = self.open_files(self.active, dir, None)
+        {
+            self.error(e);
+        }
+        self.refresh_quiet();
+        // A checked outcome is an action's verdict: it goes where job verdicts go.
+        let (text, error) = match checked {
+            Some(Ok(msg)) => (msg, false),
+            Some(Err(e)) => (format!("{e:#}"), true),
+            None => {
+                self.verdict(result, false);
+                return;
+            }
+        };
+        self.jobs.verdict = Some(crate::jobs::Verdict {
+            text,
+            error,
+            at: Instant::now(),
+        });
+    }
+}
+

@@ -813,3 +813,102 @@ impl Provider for NetworkProvider {
         Some(Duration::from_secs(2))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_rate_scales_bytes_kib_and_mib() {
+        assert_eq!(fmt_rate(0.0), "0 B/s");
+        assert_eq!(fmt_rate(512.0), "512 B/s");
+        assert_eq!(fmt_rate(2048.0), "2.0 KB/s");
+        assert_eq!(fmt_rate(5.0 * 1024.0 * 1024.0), "5.0 MB/s");
+    }
+
+    #[test]
+    fn provider_toggles_f4_lists_recent_shares_and_forgets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("shares.txt");
+        std::fs::write(&rec, "\\\\nas.local\\media\n\\\\nas.local\\backups\n").unwrap();
+
+        let mut p = NetworkProvider::new(Some(rec.clone())).unwrap();
+        assert_eq!(p.source(), Source::Network);
+        assert!(!p.items().is_empty());
+
+        // Recent shares appear in listing and expose details + F8 Forget.
+        let share_idx = p
+            .items()
+            .iter()
+            .position(|i| i.name.contains("nas.local\\media"))
+            .expect("recent share listed");
+        let det = p.details(share_idx);
+        assert!(det.iter().any(|(k, v)| k == "Share" && v.contains("media")));
+        let f8 = p.action(8, share_idx).unwrap();
+        assert_eq!(f8.label, "Forget");
+        assert_eq!(f8.verb, crate::provider::Verb::Constructive);
+
+        // F4 toggles active vs all interfaces.
+        let before = p.show_all_ifaces;
+        let ctx = ActionCtx {
+            target_dir: None,
+            input: None,
+            dest: None,
+            overwrite: false,
+        };
+        let out = p.perform(4, 0, &ctx).unwrap();
+        assert!(matches!(out, Outcome::Done(_)));
+        assert_ne!(p.show_all_ifaces, before);
+
+        // F8 Forget removes the share from the file.
+        let share_idx = p
+            .items()
+            .iter()
+            .position(|i| i.name.contains("nas.local\\media"))
+            .unwrap();
+        let out = p.perform(8, share_idx, &ctx).unwrap();
+        assert!(matches!(out, Outcome::Done(s) if s.contains("Forgot")));
+        let left = std::fs::read_to_string(&rec).unwrap();
+        assert!(!left.contains("media") && left.contains("backups"));
+    }
+
+    #[test]
+    fn interface_graph_builds_rx_tx_series_and_headers_withhold_actions() {
+        let mut p = NetworkProvider::new(None).unwrap();
+        // Section header at index 0 withholds destructive F8.
+        if let Some(hdr_idx) = p.items().iter().position(|i| i.kind == ItemKind::Header) {
+            assert!(p.action(8, hdr_idx).unwrap().withheld.is_some());
+            assert!(p.graph(hdr_idx).is_none());
+        }
+        // Seed a synthetic interface sample and verify dual-series Graph output.
+        p.rows.push(Row::Interface(InterfaceInfo {
+            name: "eth-test".into(),
+            state: "up".into(),
+            ipv4: vec!["192.0.2.10/24".into()],
+            ipv6: vec![],
+            mac: Some("aa:bb:cc:dd:ee:ff".into()),
+            mtu: Some(1500),
+            speed_mbps: Some(2500),
+            counters: net::NetCounters::default(),
+            gateway: Some("192.0.2.1".into()),
+        }));
+        let mut sample = IfaceSample {
+            rx_bytes: 4096,
+            tx_bytes: 1024,
+            at: Instant::now(),
+            rx_rate: Some(4096.0),
+            tx_rate: Some(1024.0),
+            rx_hist: VecDeque::new(),
+            tx_hist: VecDeque::new(),
+        };
+        sample.rx_hist.push_back(4096.0);
+        sample.tx_hist.push_back(1024.0);
+        p.iface_samples.insert("eth-test".into(), sample);
+        let idx = p.rows.len() - 1;
+        let g = p.graph(idx).expect("interface graph");
+        assert_eq!(g.series.len(), 2);
+        assert_eq!(g.series[0].0, "RX");
+        assert_eq!(g.series[1].0, "TX");
+        assert!(g.max >= 4096.0);
+    }
+}

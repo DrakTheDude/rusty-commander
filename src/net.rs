@@ -347,7 +347,7 @@ fn save(file: &Path, list: &[String]) {
 
 // ---- Live interfaces, routes, DNS, listening sockets, and probes ---------- //
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetCounters {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
