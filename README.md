@@ -1,6 +1,7 @@
 # rusty-commander
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/rusty-commander.svg)](https://crates.io/crates/rusty-commander)
 [![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander)](https://github.com/DrakTheDude/rusty-commander/releases/latest)
 [![CI](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml/badge.svg)](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml)
 
@@ -148,14 +149,15 @@ tar -xzf rusty-commander-<version>-x86_64-linux-musl.tar.gz
 sudo install -m 755 rusty-commander-<version>-x86_64-linux-musl/rusty-commander /usr/local/bin/
 ```
 
-### Arch Linux (AUR `PKGBUILD`) & Cargo
+### Cargo (`crates.io`) & Arch Linux (AUR `PKGBUILD`)
 
-- **Arch Linux:** Ready-to-use `PKGBUILD` in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (pulls the static `musl` binary for `x86_64` / `aarch64`).
-- **Build / Install via Cargo** (Rust stable, `edition = "2024"`):
+- **Cargo (`crates.io`)** (Rust stable, `edition = "2024"`):
 
 ```bash
-cargo install --git https://github.com/DrakTheDude/rusty-commander.git
+cargo install rusty-commander
 ```
+
+- **Arch Linux:** Ready-to-use `PKGBUILD` in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD) (pulls the static `musl` binary for `x86_64` / `aarch64`).
 
 Or clone and build locally:
 
