@@ -1,0 +1,423 @@
+//! What this machine can do: sudo, systemd, Docker. Probed in the background (Docker can take
+//! a moment to answer) and again every half minute, since a daemon can start or stop while we
+//! run. Panels that need a missing capability are greyed out in F2 with the reason, and the
+//! top bar shows a badge per capability, red when missing.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cap {
+    /// Not probed yet.
+    Unknown,
+    Ok(String),
+    /// Usable, with a catch worth knowing (not in the sudo group).
+    Warn(String),
+    Missing(String),
+}
+
+impl Cap {
+    pub fn why(&self) -> &str {
+        match self {
+            Cap::Unknown => "checking…",
+            Cap::Ok(s) | Cap::Warn(s) | Cap::Missing(s) => s,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caps {
+    pub sudo: Cap,
+    pub systemd: Cap,
+    pub docker: Cap,
+    pub llm: Cap,
+    pub k8s: Cap,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            sudo: Cap::Unknown,
+            systemd: Cap::Unknown,
+            docker: Cap::Unknown,
+            llm: Cap::Unknown,
+            k8s: Cap::Unknown,
+        }
+    }
+}
+
+impl Caps {
+    /// (badge name, state), in top-bar order. `k8s` appears on the top bar when kubectl/contexts
+    /// are present so non-Kubernetes machines are not nagged by a red badge.
+    pub fn list(&self) -> Vec<(&'static str, &Cap)> {
+        let mut out = vec![
+            ("sudo", &self.sudo),
+            ("systemd", &self.systemd),
+            ("docker", &self.docker),
+            ("llm", &self.llm),
+        ];
+        if matches!(self.k8s, Cap::Ok(_) | Cap::Warn(_)) {
+            out.push(("k8s", &self.k8s));
+        }
+        out
+    }
+}
+
+/// Background prober. The UI reads the last result; it never waits for a probe.
+pub struct Probe {
+    caps: Arc<Mutex<Caps>>,
+    llm_url: Arc<Mutex<String>>,
+    llm_models: Arc<Mutex<Vec<String>>>,
+    busy: Arc<AtomicBool>,
+    last: Option<Instant>,
+    /// Tests pin the capabilities instead of asking the machine.
+    pinned: bool,
+}
+
+const EVERY: Duration = Duration::from_secs(30);
+
+impl Probe {
+    pub fn start(llm_url: String) -> Self {
+        let mut p = Self {
+            caps: Arc::default(),
+            llm_url: Arc::new(Mutex::new(llm_url)),
+            llm_models: Arc::default(),
+            busy: Arc::default(),
+            last: None,
+            pinned: false,
+        };
+        p.refresh();
+        p
+    }
+
+    pub fn pinned(caps: Caps) -> Self {
+        Self {
+            caps: Arc::new(Mutex::new(caps)),
+            llm_url: Arc::new(Mutex::new(crate::llm::DEFAULT_LLM_URL.into())),
+            llm_models: Arc::default(),
+            busy: Arc::default(),
+            last: None,
+            pinned: true,
+        }
+    }
+
+    pub fn set_llm_models(&self, models: Vec<String>) {
+        if let Ok(mut m) = self.llm_models.lock() {
+            *m = models;
+        }
+    }
+
+    pub fn llm_models(&self) -> Vec<String> {
+        self.llm_models
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_llm_url(&mut self, url: &str) {
+        let changed = self
+            .llm_url
+            .lock()
+            .map(|mut u| {
+                if *u != url {
+                    *u = url.to_string();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if changed && !self.pinned {
+            self.set_llm_models(Vec::new());
+            self.refresh();
+        }
+    }
+
+    pub fn get(&self) -> Caps {
+        self.caps.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Start a probe now, unless one is running.
+    pub fn refresh(&mut self) {
+        if self.pinned || self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let (caps, models_slot, busy) = (
+            self.caps.clone(),
+            self.llm_models.clone(),
+            self.busy.clone(),
+        );
+        let url = self.llm_url.lock().map(|u| u.clone()).unwrap_or_default();
+        std::thread::spawn(move || {
+            struct ResetBusy(Arc<AtomicBool>);
+            impl Drop for ResetBusy {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetBusy(busy);
+            let (llm_cap, found_models) = probe_llm(&url);
+            let found = Caps {
+                sudo: probe_sudo(),
+                systemd: probe_systemd(),
+                docker: probe_docker(),
+                llm: llm_cap,
+                k8s: probe_k8s(),
+            };
+            if let Ok(mut m) = models_slot.lock() {
+                *m = found_models;
+            }
+            if let Ok(mut c) = caps.lock() {
+                *c = found;
+            }
+        });
+    }
+
+    pub fn tick(&mut self) {
+        if self.last.is_none_or(|t| t.elapsed() >= EVERY) {
+            self.refresh();
+        }
+    }
+}
+
+/// Run a command, but give up after `limit`: a hung daemon must not hang the UI or a worker.
+pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id() as libc::pid_t;
+    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped_bg = reaped.clone();
+    let (tx, rx) = mpsc::channel();
+    // Reading output on a thread: a full pipe would otherwise block the child forever.
+    std::thread::spawn(move || {
+        let out = child.wait_with_output();
+        reaped_bg.store(true, Ordering::Release);
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => Ok(out?),
+        Err(_) => {
+            if !reaped.load(Ordering::Acquire) {
+                // SAFETY: child is in its own process group (`-pid`), killing it and any
+                // pipe-holding grandchildren so the waiter thread exits cleanly.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            bail!("no answer within {} s", limit.as_secs())
+        }
+    }
+}
+
+pub fn in_path(bin: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p).any(|d| {
+            let f = d.join(bin);
+            f.is_file()
+                && std::fs::metadata(&f).is_ok_and(|m| {
+                    std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+                })
+        })
+    })
+}
+
+fn probe_sudo() -> Cap {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return Cap::Ok("running as root".into());
+    }
+    if !in_path("sudo") {
+        return Cap::Missing(
+            "sudo is not installed: apt, systemctl and other privileged actions cannot run".into(),
+        );
+    }
+    let groups = output_within(Command::new("id").arg("-nG"), Duration::from_secs(2))
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    sudo_from_groups(&groups)
+}
+
+pub fn sudo_from_groups(groups: &str) -> Cap {
+    if groups
+        .split_whitespace()
+        .any(|g| matches!(g, "sudo" | "admin" | "wheel"))
+    {
+        Cap::Ok("sudo installed; you are in an admin group".into())
+    } else {
+        Cap::Warn("sudo is installed, but you are not in the sudo group".into())
+    }
+}
+
+fn probe_systemd() -> Cap {
+    if Path::new("/run/systemd/system").is_dir() {
+        Cap::Ok("systemd is running".into())
+    } else {
+        Cap::Missing("systemd is not running (on WSL: [boot] systemd=true in /etc/wsl.conf)".into())
+    }
+}
+
+fn probe_docker() -> Cap {
+    if !in_path("docker") {
+        return Cap::Missing("docker is not installed".into());
+    }
+    let out = output_within(
+        Command::new("docker").args(["version", "--format", "{{.Server.Version}}"]),
+        Duration::from_secs(3),
+    );
+    match out {
+        Ok(o) if o.status.success() => Cap::Ok(format!(
+            "Docker {}",
+            String::from_utf8_lossy(&o.stdout).trim()
+        )),
+        Ok(o) => docker_problem(&String::from_utf8_lossy(&o.stderr)),
+        Err(e) => Cap::Missing(format!("Docker did not answer: {e}")),
+    }
+}
+
+/// Turn the CLI's complaint into what to do about it.
+pub fn docker_problem(stderr: &str) -> Cap {
+    let s = stderr.to_lowercase();
+    Cap::Missing(if s.contains("permission denied") {
+        "no permission for the Docker socket: join the docker group, then log in again".into()
+    } else if s.contains("cannot connect")
+        || s.contains("failed to connect")
+        || s.contains("is the docker daemon running")
+    {
+        // Docker 29 says "failed to connect to the docker API"; older ones "Cannot connect".
+        "Docker is installed but not running (or DOCKER_HOST points elsewhere)".into()
+    } else {
+        let first = stderr.lines().next().unwrap_or("docker failed").trim();
+        crate::provider::sanitize(first)
+    })
+}
+
+fn probe_k8s() -> Cap {
+    if !in_path("kubectl") {
+        return Cap::Missing("kubectl is not installed".into());
+    }
+    let out = output_within(
+        Command::new("kubectl").args(["config", "get-contexts", "-o", "name"]),
+        Duration::from_secs(3),
+    );
+    match out {
+        Ok(o) if o.status.success() => {
+            let contexts: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::provider::sanitize)
+                .collect();
+            if contexts.is_empty() {
+                return Cap::Missing("no kubeconfig contexts found (~/.kube/config)".into());
+            }
+            let current = output_within(
+                Command::new("kubectl").args(["config", "current-context"]),
+                Duration::from_secs(2),
+            )
+            .ok()
+            .filter(|c| c.status.success())
+            .map(|c| crate::provider::sanitize(String::from_utf8_lossy(&c.stdout).trim()))
+            .filter(|s| !s.is_empty());
+            match current {
+                Some(cur) => Cap::Ok(format!("context {cur} ({} configured)", contexts.len())),
+                None => Cap::Warn(format!(
+                    "{} kubeconfig context(s), none active",
+                    contexts.len()
+                )),
+            }
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let first = err.lines().next().unwrap_or("kubectl config failed").trim();
+            Cap::Missing(crate::provider::sanitize(first))
+        }
+        Err(e) => Cap::Missing(format!("kubectl did not answer: {e}")),
+    }
+}
+
+fn probe_llm(url: &str) -> (Cap, Vec<String>) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return (
+            Cap::Missing("no LLM endpoint configured (set it in Ctrl+S Settings)".into()),
+            Vec::new(),
+        );
+    }
+    match crate::llm::list_models(trimmed, Duration::from_secs(2)) {
+        Ok(models) if models.is_empty() => (
+            Cap::Warn(format!("{trimmed} is up, but reported no models")),
+            Vec::new(),
+        ),
+        Ok(models) => {
+            let cap = Cap::Ok(format!(
+                "{trimmed} ({} model{})",
+                models.len(),
+                if models.len() == 1 { "" } else { "s" }
+            ));
+            (cap, models)
+        }
+        Err(e) => (
+            Cap::Missing(format!(
+                "{trimmed}: {}",
+                crate::provider::sanitize(&format!("{e:#}"))
+            )),
+            Vec::new(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sudo_needs_an_admin_group() {
+        assert!(matches!(
+            sudo_from_groups("drax adm sudo docker"),
+            Cap::Ok(_)
+        ));
+        assert!(matches!(sudo_from_groups("me wheel"), Cap::Ok(_)));
+        assert!(matches!(sudo_from_groups("drax sudoers-ish"), Cap::Warn(_)));
+    }
+
+    #[test]
+    fn docker_errors_say_what_to_do() {
+        let perm = docker_problem(
+            "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock",
+        );
+        assert!(perm.why().contains("docker group"), "{perm:?}");
+        let down = docker_problem(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        );
+        assert!(down.why().contains("not running"), "{down:?}");
+        let new = docker_problem(
+            "failed to connect to the docker API at unix:///x.sock; check if the path is correct and if the daemon is running: dial unix /x.sock: connect: no such file or directory",
+        );
+        assert!(
+            new.why().contains("not running"),
+            "Docker 29 wording: {new:?}"
+        );
+    }
+
+    #[test]
+    fn a_hung_command_is_cut_off() {
+        let t = Instant::now();
+        let r = output_within(Command::new("sleep").arg("5"), Duration::from_millis(200));
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+}

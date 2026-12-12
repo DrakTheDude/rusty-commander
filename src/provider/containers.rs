@@ -1,0 +1,875 @@
+//! Containers, through the `docker` CLI with the person's own access (no sudo, ever: being in
+//! the docker group is the permission). Laid out like folders: compose projects at the top,
+//! Enter opens one, Backspace goes back. Containers outside any project sit at the top too.
+//!
+//! Design rules:
+//! - `docker stats` blocks for about two seconds, so it runs on its own thread and the
+//!   listing shows the last numbers it brought back. The list never waits for it.
+//! - Stop only stops. It never touches the restart policy behind the person's back.
+//! - Verdicts read the state afterwards: a restart counts only if StartedAt moved.
+
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use ratatui::layout::Constraint;
+
+use super::{
+    ActionCtx, ActionDef, Column, Item, ItemKind, JobSpec, Nav, Outcome, Provider, Source,
+    TerminalRun, sanitize, shell_quote,
+};
+use crate::caps::output_within;
+use crate::jobs::JobEnd;
+
+const LIST_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}\t\
+{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}\t\
+{{.Label \"com.docker.compose.project.working_dir\"}}\t\
+{{.Label \"com.docker.compose.project.config_files\"}}";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    /// running, exited, restarting, paused, created, dead.
+    pub state: String,
+    /// "Up 3 hours (healthy)", "Exited (1) 2 days ago".
+    pub status: String,
+    pub ports: String,
+    pub project: String,
+    pub service: String,
+    pub workdir: String,
+    pub config_files: String,
+}
+
+impl Container {
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn health(&self) -> Option<&'static str> {
+        if self.status.contains("(unhealthy)") {
+            Some("unhealthy")
+        } else if self.status.contains("(healthy)") {
+            Some("healthy")
+        } else if self.status.contains("(health: starting)") {
+            Some("starting")
+        } else {
+            None
+        }
+    }
+
+    /// The state column: "running", "running ✓", "running ✗", "exited (1)".
+    fn state_label(&self) -> String {
+        match (self.state.as_str(), self.health()) {
+            ("running", Some("healthy")) => "running ✓".into(),
+            ("running", Some("unhealthy")) => "unhealthy".into(),
+            ("running", Some(_)) => "starting".into(),
+            ("exited", _) => match exit_code(&self.status) {
+                Some(c) => format!("exited ({c})"),
+                None => "exited".into(),
+            },
+            (s, _) => s.to_string(),
+        }
+    }
+
+    fn kind(&self) -> ItemKind {
+        match (self.state.as_str(), self.health()) {
+            ("running", Some("unhealthy")) => ItemKind::Bad,
+            ("running", Some("starting")) => ItemKind::Warn,
+            ("running", _) => ItemKind::Ok,
+            ("restarting" | "paused", _) => ItemKind::Warn,
+            ("dead", _) => ItemKind::Bad,
+            ("exited", _) => match exit_code(&self.status) {
+                // Stopped on request: SIGTERM (143) or Ctrl+C (130). Not a fault.
+                Some(0 | 130 | 143) | None => ItemKind::Dim,
+                // SIGKILL: a stop that timed out, or the OOM killer. Worth a look, not red.
+                Some(137) => ItemKind::Warn,
+                Some(_) => ItemKind::Bad,
+            },
+            _ => ItemKind::Dim,
+        }
+    }
+
+    /// First compose file, if the container came from compose.
+    fn compose_file(&self) -> Option<&str> {
+        self.config_files
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+}
+
+/// "Exited (137) 2 hours ago" → 137.
+pub fn exit_code(status: &str) -> Option<i32> {
+    let rest = status.strip_prefix("Exited (")?;
+    rest.split(')').next()?.parse().ok()
+}
+
+pub fn parse_ps(text: &str) -> Vec<Container> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 10 {
+                return None;
+            }
+            Some(Container {
+                id: f[0].into(),
+                name: f[1].into(),
+                image: f[2].into(),
+                state: f[3].into(),
+                status: f[4].into(),
+                ports: f[5].into(),
+                project: f[6].into(),
+                service: f[7].into(),
+                workdir: f[8].into(),
+                config_files: f[9].into(),
+            })
+        })
+        .collect()
+}
+
+/// "0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp, 8890/tcp" → "8000, 8890".
+/// Published host ports first; IPv6 duplicates of the same mapping are dropped.
+pub fn short_ports(ports: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for p in ports.split(", ").filter(|p| !p.is_empty()) {
+        let host = match p.split_once("->") {
+            Some((left, _)) => left.rsplit(':').next().unwrap_or(left).to_string(),
+            None => p.split('/').next().unwrap_or(p).to_string(),
+        };
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    out.join(", ")
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub cpu: String,
+    pub mem: String,
+}
+
+/// `docker stats --no-stream` lines: id \t cpu% \t "used / limit".
+pub fn parse_stats(text: &str) -> HashMap<String, Usage> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (id, cpu, mem) = (f.next()?, f.next()?, f.next()?);
+            let used = mem.split(" / ").next().unwrap_or(mem);
+            Some((
+                id.to_string(),
+                Usage {
+                    cpu: cpu.trim().to_string(),
+                    mem: used.trim().to_string(),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn docker(args: &[&str]) -> Result<String> {
+    let out = output_within(Command::new("docker").args(args), Duration::from_secs(5))
+        .with_context(|| format!("docker {}", args.first().unwrap_or(&"")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "{}",
+            sanitize(err.lines().next().unwrap_or("docker failed").trim())
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// (running, StartedAt) per container name; absent from the map = no such container.
+fn inspect_states(names: &[String]) -> HashMap<String, (bool, String)> {
+    let mut args = vec![
+        "inspect",
+        "-f",
+        "{{.Name}}\t{{.State.Running}}\t{{.State.StartedAt}}",
+    ];
+    args.extend(names.iter().map(String::as_str));
+    // inspect exits non-zero if any name is missing but still prints the rest.
+    let out = output_within(Command::new("docker").args(&args), Duration::from_secs(5))
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let name = f.next()?.trim_start_matches('/').to_string();
+            Some((name, (f.next()? == "true", f.next()?.to_string())))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verb {
+    Start,
+    Restart,
+    Stop,
+    Remove,
+}
+
+impl Verb {
+    fn word(self) -> &'static str {
+        match self {
+            Verb::Start => "start",
+            Verb::Restart => "restart",
+            Verb::Stop => "stop",
+            Verb::Remove => "rm",
+        }
+    }
+    fn done(self) -> &'static str {
+        match self {
+            Verb::Start => "started",
+            Verb::Restart => "restarted",
+            Verb::Stop => "stopped",
+            Verb::Remove => "removed",
+        }
+    }
+}
+
+/// Did `verb` take, for every container? Judged by state, not by docker's exit code.
+pub fn judge(
+    verb: &str,
+    names: &[String],
+    before: &HashMap<String, (bool, String)>,
+    after: &HashMap<String, (bool, String)>,
+) -> Result<()> {
+    let mut bad = Vec::new();
+    for n in names {
+        let now = after.get(n);
+        let ok = match verb {
+            "rm" => now.is_none(),
+            "stop" => now.is_some_and(|s| !s.0),
+            "start" => now.is_some_and(|s| s.0),
+            // Running again, and started anew: a restart that did not happen leaves
+            // StartedAt where it was, even though the container is running.
+            _ => now.is_some_and(|s| s.0 && before.get(n).is_none_or(|b| b.1 != s.1)),
+        };
+        if !ok {
+            bad.push(n.clone());
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        bail!("not {}: {}", verb, bad.join(", "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Row {
+    Up,
+    Project(String),
+    Container(usize),
+}
+
+pub struct ContainersProvider {
+    all: Vec<Container>,
+    /// Inside a project, or at the top.
+    project: Option<String>,
+    rows: Vec<Row>,
+    items: Vec<Item>,
+    usage: Arc<Mutex<HashMap<String, Usage>>>,
+    stats_busy: Arc<AtomicBool>,
+    stats_at: Option<Instant>,
+    editor: String,
+}
+
+impl ContainersProvider {
+    pub fn new() -> Result<Self> {
+        let mut p = Self {
+            all: Vec::new(),
+            project: None,
+            rows: Vec::new(),
+            items: Vec::new(),
+            usage: Arc::default(),
+            stats_busy: Arc::default(),
+            stats_at: None,
+            editor: super::default_editor(),
+        };
+        p.refresh()?;
+        Ok(p)
+    }
+
+    /// Kick off `docker stats` on a thread, at most every 3 s; results land in `usage`.
+    fn stats_in_background(&mut self) {
+        if self
+            .stats_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            || self.stats_busy.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.stats_at = Some(Instant::now());
+        let (usage, busy) = (self.usage.clone(), self.stats_busy.clone());
+        std::thread::spawn(move || {
+            if let Ok(text) = docker(&[
+                "stats",
+                "--no-stream",
+                "--format",
+                "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}",
+            ]) && let Ok(mut u) = usage.lock()
+            {
+                *u = parse_stats(&text);
+            }
+            busy.store(false, Ordering::Release);
+        });
+    }
+
+    fn container(&self, idx: usize) -> Option<&Container> {
+        match self.rows.get(idx)? {
+            Row::Container(i) => self.all.get(*i),
+            _ => None,
+        }
+    }
+
+    fn members(&self, project: &str) -> Vec<&Container> {
+        self.all.iter().filter(|c| c.project == project).collect()
+    }
+
+    fn build(&mut self) {
+        let usage = self.usage.lock().map(|u| u.clone()).unwrap_or_default();
+        let use_of = |c: &Container| usage.get(&c.id[..c.id.len().min(12)]).cloned();
+        self.rows.clear();
+        self.items.clear();
+        let push = |rows: &mut Vec<Row>, items: &mut Vec<Item>, row: Row, item: Item| {
+            rows.push(row);
+            items.push(item);
+        };
+        let container_item = |c: &Container| {
+            let u = use_of(c).filter(|_| c.running()).unwrap_or_default();
+            Item {
+                key: format!("c:{}", c.name),
+                name: sanitize(&c.name),
+                cols: vec![
+                    c.state_label(),
+                    u.cpu,
+                    u.mem,
+                    sanitize(&short_ports(&c.ports)),
+                ],
+                kind: c.kind(),
+            }
+        };
+        match self.project.clone() {
+            Some(p) => {
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::Up,
+                    Item {
+                        key: "..".into(),
+                        name: "..".into(),
+                        cols: vec![String::new(); 4],
+                        kind: ItemKind::Up,
+                    },
+                );
+                for (i, c) in self.all.iter().enumerate() {
+                    if c.project == p {
+                        push(
+                            &mut self.rows,
+                            &mut self.items,
+                            Row::Container(i),
+                            container_item(c),
+                        );
+                    }
+                }
+            }
+            None => {
+                let mut projects: Vec<String> = self
+                    .all
+                    .iter()
+                    .filter(|c| !c.project.is_empty())
+                    .map(|c| c.project.clone())
+                    .collect();
+                projects.sort();
+                projects.dedup();
+                for p in projects {
+                    let m = self.members(&p);
+                    let up = m.iter().filter(|c| c.running()).count();
+                    let kind = if m.iter().any(|c| c.kind() == ItemKind::Bad) {
+                        ItemKind::Bad
+                    } else if up == m.len() {
+                        ItemKind::Dir
+                    } else {
+                        ItemKind::Warn
+                    };
+                    let item = Item {
+                        key: format!("p:{p}"),
+                        name: format!("{}/", sanitize(&p)),
+                        cols: vec![
+                            format!("{up}/{} up", m.len()),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                        ],
+                        kind,
+                    };
+                    push(&mut self.rows, &mut self.items, Row::Project(p), item);
+                }
+                for (i, c) in self.all.iter().enumerate() {
+                    if c.project.is_empty() {
+                        push(
+                            &mut self.rows,
+                            &mut self.items,
+                            Row::Container(i),
+                            container_item(c),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run a verb on some containers as a job; the verdict comes from `docker inspect`.
+    fn act(&self, verb: Verb, names: Vec<String>, what: String, busy: String) -> Outcome {
+        let label = format!("{} {what}", capitalised(verb.word()));
+        Outcome::Job(JobSpec::new(label, Some(busy), move |_ctx| {
+            let before = inspect_states(&names);
+            let mut args = vec![verb.word()];
+            args.extend(names.iter().map(String::as_str));
+            // A failure here is reported, but the verdict still comes from the state after:
+            // docker can fail on one container and succeed on the others.
+            let ran = Command::new("docker")
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .output();
+            let after = inspect_states(&names);
+            match judge(verb.word(), &names, &before, &after) {
+                Ok(()) => Ok(JobEnd::Done(format!("{what}: {}", verb.done()))),
+                Err(e) => {
+                    let why = ran
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                        .and_then(|s| s.lines().next().map(|l| sanitize(l.trim())))
+                        .filter(|s| !s.is_empty());
+                    match why {
+                        Some(w) => bail!("{what}: {e} ({w})"),
+                        None => bail!("{what}: {e}"),
+                    }
+                }
+            }
+        }))
+    }
+
+    /// What a key acts on: one container, or every container of a project.
+    fn targets(&self, idx: usize) -> Option<(Vec<String>, String, String)> {
+        match self.rows.get(idx)? {
+            Row::Container(i) => {
+                let c = self.all.get(*i)?;
+                Some((
+                    vec![c.name.clone()],
+                    sanitize(&c.name),
+                    format!("c:{}", c.name),
+                ))
+            }
+            Row::Project(p) => Some((
+                self.members(p).iter().map(|c| c.name.clone()).collect(),
+                format!("project {}", sanitize(p)),
+                format!("p:{p}"),
+            )),
+            Row::Up => None,
+        }
+    }
+}
+
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+impl Provider for ContainersProvider {
+    fn source(&self) -> Source {
+        Source::Containers
+    }
+
+    fn title(&self) -> String {
+        let (n, up) = match &self.project {
+            Some(p) => {
+                let m = self.members(p);
+                (m.len(), m.iter().filter(|c| c.running()).count())
+            }
+            None => (
+                self.all.len(),
+                self.all.iter().filter(|c| c.running()).count(),
+            ),
+        };
+        match &self.project {
+            Some(p) => format!("Containers: {}: {up}/{n} up", sanitize(p)),
+            None => format!("Containers: {up}/{n} up"),
+        }
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![
+            Column::new("Name", Constraint::Fill(2)),
+            Column::new("State", Constraint::Length(12)),
+            Column::new("CPU", Constraint::Length(7)).right(),
+            Column::new("Mem", Constraint::Length(9)).right(),
+            Column::new("Ports", Constraint::Fill(1)),
+        ]
+    }
+
+    fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        let text = docker(&["ps", "-a", "--no-trunc", "--format", LIST_FORMAT])?;
+        self.all = parse_ps(&text);
+        self.all.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(p) = &self.project
+            && !self.all.iter().any(|c| &c.project == p)
+        {
+            self.project = None; // the project went away (compose down elsewhere)
+        }
+        self.stats_in_background();
+        self.build();
+        Ok(())
+    }
+
+    fn status(&self, idx: usize) -> String {
+        match self.rows.get(idx) {
+            Some(Row::Container(i)) => {
+                let c = &self.all[*i];
+                format!("{}  {}", sanitize(&c.image), sanitize(&c.status))
+            }
+            Some(Row::Project(p)) => format!(
+                "{}  Enter opens",
+                sanitize(self.members(p).first().map_or("", |c| c.workdir.as_str()))
+            ),
+            Some(Row::Up) => "back to all projects".into(),
+            None if self.all.is_empty() => "No containers.".into(),
+            None => String::new(),
+        }
+    }
+
+    fn activate(&mut self, idx: usize) -> Result<Nav> {
+        match self.rows.get(idx).cloned() {
+            Some(Row::Up) => self.back(),
+            Some(Row::Project(p)) => {
+                self.project = Some(p);
+                self.build();
+                Ok(Nav::Moved(1.min(self.rows.len().saturating_sub(1))))
+            }
+            Some(Row::Container(i)) => {
+                let name = self.all[i].name.clone();
+                Ok(Nav::Outcome(Outcome::RunInTerminal(
+                    TerminalRun::new(
+                        format!(
+                            "docker logs --tail 2000 -t {} 2>&1 | less -R +G",
+                            shell_quote(&name)
+                        ),
+                        "/",
+                    )
+                    .full_screen(),
+                )))
+            }
+            None => Ok(Nav::Stay),
+        }
+    }
+
+    fn back(&mut self) -> Result<Nav> {
+        let Some(p) = self.project.take() else {
+            return Ok(Nav::Stay);
+        };
+        self.build();
+        let at = self
+            .rows
+            .iter()
+            .position(|r| *r == Row::Project(p.clone()))
+            .unwrap_or(0);
+        Ok(Nav::Moved(at))
+    }
+
+    fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
+        let row = self.rows.get(idx);
+        let c = self.container(idx);
+        let project = match row {
+            Some(Row::Project(p)) => Some(self.members(p)),
+            _ => None,
+        };
+        let none = c.is_none() && project.is_none();
+        let running = c.is_some_and(Container::running);
+        let all_up = project
+            .as_ref()
+            .is_some_and(|m| m.iter().all(|c| c.running()));
+        let none_up = project
+            .as_ref()
+            .is_some_and(|m| m.iter().all(|c| !c.running()));
+        const NOTHING: &str = "nothing selected";
+        Some(match key {
+            4 if project.is_some() => {
+                let has_file = project
+                    .as_ref()
+                    .and_then(|m| m.first().and_then(|c| c.compose_file()))
+                    .is_some_and(|f| std::path::Path::new(f).is_file());
+                ActionDef::new("Edit").withheld_if(!has_file, "no compose file found")
+            }
+            4 => ActionDef::new("Shell")
+                .withheld_if(none, NOTHING)
+                .withheld_if(!running, "not running"),
+            5 => ActionDef::new("Start")
+                .withheld_if(none, NOTHING)
+                .withheld_if(running || all_up, "already running"),
+            6 => ActionDef::new("Restart")
+                .withheld_if(none, NOTHING)
+                .withheld_if(!running && project.is_none(), "not running; F5 starts it")
+                .withheld_if(none_up, "nothing running; F5 starts it"),
+            7 => ActionDef::new("Stop")
+                .destructive()
+                .withheld_if(none, NOTHING)
+                .withheld_if(!running && project.is_none(), "not running")
+                .withheld_if(none_up, "nothing running"),
+            8 => ActionDef::new("Remove")
+                .destructive()
+                .withheld_if(
+                    project.is_some(),
+                    "a whole project is compose down; not built yet",
+                )
+                .withheld_if(none, NOTHING)
+                .withheld_if(running, "running; F7 stops it first"),
+            _ => return None,
+        })
+    }
+
+    fn perform(&mut self, key: u8, idx: usize, _ctx: &ActionCtx) -> Result<Outcome> {
+        if key == 4 {
+            if let Some(Row::Project(p)) = self.rows.get(idx) {
+                let m = self.members(p);
+                let Some(file) = m.first().and_then(|c| c.compose_file()) else {
+                    bail!("no compose file recorded for {}", sanitize(p));
+                };
+                return Ok(Outcome::RunInTerminal(super::edit_in_terminal(
+                    &self.editor,
+                    std::path::Path::new(file),
+                )));
+            }
+            let Some(c) = self.container(idx) else {
+                bail!("nothing selected");
+            };
+            // bash where the image has it, sh everywhere else.
+            return Ok(Outcome::RunInTerminal(
+                TerminalRun::new(
+                    format!(
+                        "docker exec -it {} sh -c 'command -v bash >/dev/null && exec bash || exec sh'",
+                        shell_quote(&c.name)
+                    ),
+                    "/",
+                )
+                .full_screen(),
+            ));
+        }
+        let verb = match key {
+            5 => Verb::Start,
+            6 => Verb::Restart,
+            7 => Verb::Stop,
+            8 => Verb::Remove,
+            _ => bail!("F{key} does nothing here"),
+        };
+        let Some((mut names, what, busy)) = self.targets(idx) else {
+            bail!("nothing selected");
+        };
+        if verb == Verb::Remove && self.container(idx).is_none_or(Container::running) {
+            bail!("{what} is running; F7 stops it first");
+        }
+        // A project restart or stop acts on the running members; a start on the stopped ones.
+        if let Some(Row::Project(p)) = self.rows.get(idx) {
+            let want_running = verb != Verb::Start;
+            names = self
+                .members(p)
+                .iter()
+                .filter(|c| c.running() == want_running)
+                .map(|c| c.name.clone())
+                .collect();
+        }
+        if names.is_empty() {
+            bail!("nothing to {} in {what}", verb.word());
+        }
+        Ok(self.act(verb, names, what, busy))
+    }
+
+    fn details(&self, idx: usize) -> Vec<(String, String)> {
+        match self.rows.get(idx) {
+            Some(Row::Container(i)) => {
+                let c = &self.all[*i];
+                let mut d = vec![
+                    ("Name".into(), sanitize(&c.name)),
+                    ("Image".into(), sanitize(&c.image)),
+                    ("State".into(), c.state_label()),
+                    ("Status".into(), sanitize(&c.status)),
+                    ("Ports".into(), sanitize(&c.ports)),
+                    ("ID".into(), c.id.chars().take(12).collect()),
+                ];
+                if !c.project.is_empty() {
+                    d.push((
+                        "Compose".into(),
+                        format!("{} / {}", sanitize(&c.project), sanitize(&c.service)),
+                    ));
+                }
+                d
+            }
+            Some(Row::Project(p)) => {
+                let m = self.members(p);
+                let mut d = vec![("Project".into(), sanitize(p))];
+                if let Some(c) = m.first() {
+                    d.push(("Folder".into(), sanitize(&c.workdir)));
+                    d.push(("Compose file".into(), sanitize(&c.config_files)));
+                }
+                for c in m {
+                    d.push((sanitize(&c.service), c.state_label()));
+                }
+                d
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The expensive facts: restart policy, mounts, health, from `docker inspect`.
+    fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
+        let Some(c) = self.container(idx) else {
+            return vec![];
+        };
+        let fmt = "Restart\t{{.HostConfig.RestartPolicy.Name}}\n\
+                   Created\t{{.Created}}\n\
+                   Started\t{{.State.StartedAt}}\n\
+                   {{if .State.Health}}Health\t{{.State.Health.Status}}\n{{end}}\
+                   {{range .Mounts}}Mount\t{{.Source}} → {{.Destination}}\n{{end}}";
+        let text = docker(&["inspect", "-f", fmt, &c.name]).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(k, v)| (k.to_string(), sanitize(v)))
+            .collect()
+    }
+
+    fn configure(&mut self, config: &crate::config::Config) -> bool {
+        self.editor = config.resolved_editor().0;
+        false
+    }
+
+    fn refresh_every(&self) -> Option<Duration> {
+        Some(Duration::from_secs(3))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PS: &str = "aaa111\twhisper\tghcr.io/speaches:cuda\trunning\tUp 41 seconds (healthy)\t127.0.0.1:8010->8000/tcp\tstackchan\twhisper\t/home/d/deploy\t/home/d/deploy/compose.yml\n\
+bbb222\tespeak\tstackchan-espeak\texited\tExited (1) 2 hours ago\t\tstackchan\tespeak\t/home/d/deploy\t/home/d/deploy/compose.yml\n\
+ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp, 443/tcp\t\t\t\t\n";
+
+    #[test]
+    fn ps_lines_parse_with_compose_labels() {
+        let c = parse_ps(PS);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].project, "stackchan");
+        assert_eq!(c[0].state_label(), "running ✓");
+        assert_eq!(c[1].state_label(), "exited (1)");
+        assert_eq!(c[1].kind(), ItemKind::Bad, "a non-zero exit is a fault");
+        let stopped = |code: &str| Container {
+            status: format!("Exited ({code}) 1 minute ago"),
+            ..c[1].clone()
+        };
+        assert_eq!(
+            stopped("143").kind(),
+            ItemKind::Dim,
+            "docker stop is not a fault"
+        );
+        assert_eq!(
+            stopped("137").kind(),
+            ItemKind::Warn,
+            "killed: timeout or OOM"
+        );
+        assert_eq!(c[2].project, "");
+        assert_eq!(short_ports(&c[2].ports), "80, 443");
+    }
+
+    #[test]
+    fn stats_keep_the_used_half_of_memory() {
+        let s = parse_stats("aaa111\t1.50%\t140.5MiB / 30.92GiB\n");
+        assert_eq!(s["aaa111"].cpu, "1.50%");
+        assert_eq!(s["aaa111"].mem, "140.5MiB");
+    }
+
+    fn st(running: bool, started: &str) -> (bool, String) {
+        (running, started.to_string())
+    }
+
+    #[test]
+    fn a_restart_counts_only_if_it_started_anew() {
+        let names = vec!["x".to_string()];
+        let before = HashMap::from([("x".to_string(), st(true, "T1"))]);
+        let same = HashMap::from([("x".to_string(), st(true, "T1"))]);
+        let moved = HashMap::from([("x".to_string(), st(true, "T2"))]);
+        assert!(
+            judge("restart", &names, &before, &same).is_err(),
+            "running is not proof"
+        );
+        assert!(judge("restart", &names, &before, &moved).is_ok());
+        assert!(judge("rm", &names, &before, &HashMap::new()).is_ok());
+        assert!(judge("rm", &names, &before, &same).is_err());
+        let stopped = HashMap::from([("x".to_string(), st(false, "T1"))]);
+        assert!(judge("stop", &names, &before, &stopped).is_ok());
+        assert!(judge("start", &names, &before, &stopped).is_err());
+    }
+
+    fn offline(ps: &str) -> ContainersProvider {
+        let mut p = ContainersProvider {
+            all: parse_ps(ps),
+            project: None,
+            rows: vec![],
+            items: vec![],
+            usage: Arc::default(),
+            stats_busy: Arc::default(),
+            stats_at: None,
+            editor: "vi".into(),
+        };
+        p.all.sort_by(|a, b| a.name.cmp(&b.name));
+        p.build();
+        p
+    }
+
+    #[test]
+    fn projects_are_folders_and_keys_follow_the_row() {
+        let mut p = offline(PS);
+        let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["stackchan/", "lonely"]);
+        assert_eq!(p.items[0].cols[0], "1/2 up");
+        assert!(
+            p.action(8, 0).unwrap().withheld.is_some(),
+            "no rm on a project"
+        );
+        assert!(
+            p.action(8, 1).unwrap().withheld.is_some(),
+            "no rm while running"
+        );
+        assert!(
+            p.action(5, 1).unwrap().withheld.is_some(),
+            "no start when running"
+        );
+        // Into the project.
+        assert!(matches!(p.activate(0).unwrap(), Nav::Moved(1)));
+        let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["..", "espeak", "whisper"]);
+        assert!(
+            p.action(4, 1).unwrap().withheld.is_some(),
+            "no shell in a stopped one"
+        );
+        assert!(
+            p.action(8, 1).unwrap().withheld.is_none(),
+            "rm a stopped one"
+        );
+        assert_eq!(p.action(4, 2).unwrap().label, "Shell");
+        // Back lands on the project row.
+        assert!(matches!(p.back().unwrap(), Nav::Moved(0)));
+    }
+}

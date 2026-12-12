@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rusty-commander
+GenericName=Terminal Commander
+Comment=Two-panel terminal workspace: files, apps, services, containers, processes
+Exec=rusty-commander
+Icon=utilities-terminal
+Terminal=true
+Categories=System;FileManager;Utility;ConsoleOnly;
+Keywords=files;commander;norton;services;containers;docker;processes;

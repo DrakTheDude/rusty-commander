@@ -1,0 +1,318 @@
+//! The settings popup (Ctrl+S, or ≡ Settings in the top bar). Every change applies at once and is
+//! saved at once; there is no "OK" to forget.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+use crate::app::{App, Layout, Popup};
+use crate::config::{DisplayMode, Headline, LayoutPref, Refresh};
+use crate::theme::Theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Editor,
+    Skin,
+    Display,
+    Layout,
+    Refresh,
+    Hidden,
+    Mouse,
+    Headline,
+    Confirm,
+    LlmUrl,
+    LlmModel,
+}
+
+impl Setting {
+    pub const ALL: [Setting; 11] = [
+        Setting::Editor,
+        Setting::Skin,
+        Setting::Display,
+        Setting::Layout,
+        Setting::Refresh,
+        Setting::Hidden,
+        Setting::Mouse,
+        Setting::Headline,
+        Setting::Confirm,
+        Setting::LlmUrl,
+        Setting::LlmModel,
+    ];
+
+    pub fn is_typed(self) -> bool {
+        matches!(self, Setting::Editor | Setting::LlmUrl)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Setting::Editor => "Editor",
+            Setting::Skin => "Skin",
+            Setting::Display => "Display mode",
+            Setting::Layout => "Layout at start",
+            Setting::Refresh => "Auto-refresh",
+            Setting::Hidden => "Hidden files",
+            Setting::Mouse => "Mouse",
+            Setting::Headline => "Headline",
+            Setting::Confirm => "Confirm copy/move",
+            Setting::LlmUrl => "LLM endpoint",
+            Setting::LlmModel => "LLM model",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Setting::Editor => {
+                "Enter to type; empty = auto ($VISUAL, $EDITOR, nano); GUI editors need --wait"
+            }
+            Setting::Skin => "also Ctrl+T",
+            Setting::Display => {
+                "auto / truecolor / 256 / 16-color / ASCII (fix tmux or serial console live)"
+            }
+            Setting::Layout => "F9 changes it for this session",
+            Setting::Refresh => "how often panels re-read on their own",
+            Setting::Hidden => "dot-files in Files panels",
+            Setting::Mouse => "on: click ≡, rows, keys; select text with Shift+drag",
+            Setting::Headline => "the bar under the menu when nothing runs: scroll or still",
+            Setting::Confirm => "off: F5/F6 act at once; a name already taken still asks",
+            Setting::LlmUrl => "Enter to type; ←→ cycles llama-swap (:9292) / Ollama (:11434)",
+            Setting::LlmModel => {
+                "←→/Enter rotates live models from the LLM endpoint (also F5 in Agent)"
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsState {
+    pub selected: usize,
+    /// Typing a new editor command.
+    pub editing: Option<String>,
+    /// Last save result: text, is_error.
+    pub status: Option<(String, bool)>,
+}
+
+pub fn layout_from(p: LayoutPref) -> Layout {
+    match p {
+        LayoutPref::Split => Layout::Split,
+        LayoutPref::Detail => Layout::Detail,
+        LayoutPref::Full => Layout::Full,
+    }
+}
+
+fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, dir: i32) -> T {
+    let i = all.iter().position(|x| *x == cur).unwrap_or(0) as i32;
+    all[(i + dir).rem_euclid(all.len() as i32) as usize]
+}
+
+fn on_off(b: bool) -> String {
+    if b { "on".into() } else { "off".into() }
+}
+
+impl App {
+    /// The value shown for a setting, as the person would say it.
+    pub fn setting_value(&self, s: Setting) -> String {
+        let c = &self.config;
+        match s {
+            Setting::Editor => {
+                let (cmd, from) = c.resolved_editor();
+                if c.editor.trim().is_empty() {
+                    format!("auto → {cmd} ({from})")
+                } else {
+                    cmd
+                }
+            }
+            Setting::Skin => self.theme.name.to_string(),
+            Setting::Display => {
+                let effective = self.effective_caps();
+                if let Some(cli_mode) = self.display_override {
+                    format!("{} (CLI)", cli_mode.label())
+                } else if c.display == DisplayMode::Auto {
+                    format!("auto → {}", effective.summary())
+                } else {
+                    c.display.label().to_string()
+                }
+            }
+            Setting::Layout => layout_from(c.layout).label().to_string(),
+            Setting::Refresh => c.refresh.label().to_string(),
+            Setting::Hidden => if c.show_hidden { "shown" } else { "hidden" }.to_string(),
+            Setting::Mouse => on_off(c.mouse),
+            Setting::Confirm => on_off(c.confirm_transfer),
+            Setting::Headline => match c.headline {
+                Headline::Scroll => "scroll".into(),
+                Headline::Still => "still".into(),
+            },
+            Setting::LlmUrl => {
+                let u = c.llm_url.trim();
+                if u.is_empty() {
+                    format!("(none) — e.g. {}", crate::llm::DEFAULT_LLM_URL)
+                } else {
+                    u.to_string()
+                }
+            }
+            Setting::LlmModel => {
+                let m = c.llm_model.trim();
+                let models = self.probe.llm_models();
+                if m.is_empty() {
+                    if models.is_empty() {
+                        "(LLM offline)".into()
+                    } else {
+                        format!("{} (1/{})", models[0], models.len())
+                    }
+                } else if !models.is_empty() {
+                    if let Some(pos) = models.iter().position(|x| x == m) {
+                        format!("{m} ({}/{})", pos + 1, models.len())
+                    } else {
+                        format!("{m} (not on server)")
+                    }
+                } else {
+                    m.to_string()
+                }
+            }
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.probe.refresh();
+        self.popup = Some(Popup::Settings(SettingsState::default()));
+    }
+
+    /// Change one setting by one step, apply it, and save.
+    pub fn change_setting(&mut self, s: Setting, dir: i32) {
+        let c = &mut self.config;
+        match s {
+            Setting::Editor => return, // typed, not cycled
+            Setting::Skin => {
+                let names: Vec<&str> = Theme::ALL.iter().map(|t| t().name).collect();
+                let cur = names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&c.skin))
+                    .unwrap_or(0);
+                let next = (cur as i32 + dir).rem_euclid(names.len() as i32) as usize;
+                c.skin = names[next].to_lowercase();
+            }
+            Setting::Display => {
+                let cur = self.display_override.take().unwrap_or(c.display);
+                c.display = cycle(&DisplayMode::ALL, cur, dir);
+            }
+            Setting::Layout => {
+                use LayoutPref::*;
+                c.layout = cycle(&[Split, Detail, Full], c.layout, dir);
+                self.layout = layout_from(c.layout);
+            }
+            Setting::Refresh => c.refresh = cycle(&Refresh::ALL, c.refresh, dir),
+            Setting::Hidden => c.show_hidden = !c.show_hidden,
+            Setting::Mouse => c.mouse = !c.mouse,
+            Setting::Confirm => c.confirm_transfer = !c.confirm_transfer,
+            Setting::Headline => {
+                c.headline = match c.headline {
+                    Headline::Scroll => Headline::Still,
+                    Headline::Still => Headline::Scroll,
+                }
+            }
+            Setting::LlmUrl => {
+                let presets = crate::llm::URL_PRESETS;
+                let cur = presets
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(c.llm_url.trim()))
+                    .unwrap_or(presets.len() - 1);
+                let next = (cur as i32 + dir).rem_euclid(presets.len() as i32) as usize;
+                c.llm_url = presets[next].to_string();
+            }
+            Setting::LlmModel => {
+                let mut models = self.probe.llm_models();
+                if models.is_empty()
+                    && let Ok(live) =
+                        crate::llm::list_models(&c.llm_url, std::time::Duration::from_secs(2))
+                {
+                    self.probe.set_llm_models(live.clone());
+                    models = live;
+                }
+                if models.is_empty() {
+                    if let Some(Popup::Settings(st)) = &mut self.popup {
+                        st.status = Some((
+                            "LLM endpoint unreachable — start llama-swap/Ollama or edit endpoint"
+                                .into(),
+                            true,
+                        ));
+                    }
+                    return;
+                }
+                let cur = models
+                    .iter()
+                    .position(|m| m == c.llm_model.trim())
+                    .unwrap_or(models.len() - 1);
+                let next = (cur as i32 + dir).rem_euclid(models.len() as i32) as usize;
+                c.llm_model = models[next].clone();
+            }
+        }
+        self.apply_config();
+        self.save_config();
+    }
+
+    pub fn set_typed_setting(&mut self, s: Setting, value: String) {
+        let trimmed = value.trim().to_string();
+        match s {
+            Setting::Editor => self.config.editor = trimmed,
+            Setting::LlmUrl => self.config.llm_url = trimmed,
+            Setting::LlmModel => self.config.llm_model = trimmed,
+            _ => return,
+        }
+        self.apply_config();
+        self.save_config();
+    }
+
+    fn save_config(&mut self) {
+        let status = match self.store.save(&self.config) {
+            Ok(()) => (format!("saved to {}", self.store.path.display()), false),
+            Err(e) => (format!("{e:#}"), true),
+        };
+        match &mut self.popup {
+            Some(Popup::Settings(st)) => st.status = Some(status),
+            // Changed from outside the popup (Ctrl+T): only speak up if it failed.
+            _ if status.1 => self.message_error(status.0),
+            _ => {}
+        }
+    }
+
+    pub fn settings_key(&mut self, key: KeyEvent) {
+        let Some(Popup::Settings(st)) = &mut self.popup else {
+            return;
+        };
+        let n = Setting::ALL.len();
+        let s = Setting::ALL[st.selected];
+        if let Some(buf) = &mut st.editing {
+            let ctrl = key
+                .modifiers
+                .contains(ratatui::crossterm::event::KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Char('u' | 'U') if ctrl => buf.clear(),
+                KeyCode::Char('v' | 'V') if ctrl => self.paste_from_clipboard(),
+                KeyCode::Char(ch) if !ctrl => buf.push(ch),
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Esc => st.editing = None,
+                KeyCode::Enter => {
+                    let val = st.editing.take().unwrap_or_default();
+                    self.set_typed_setting(s, val);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Up => st.selected = (st.selected + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => st.selected = (st.selected + 1) % n,
+            KeyCode::Esc | KeyCode::F(10) => self.popup = None,
+            KeyCode::Enter if s.is_typed() => {
+                st.editing = Some(match s {
+                    Setting::Editor => self.config.editor.clone(),
+                    Setting::LlmUrl => self.config.llm_url.clone(),
+                    Setting::LlmModel => self.config.llm_model.clone(),
+                    _ => String::new(),
+                });
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => self.change_setting(s, 1),
+            KeyCode::Left => self.change_setting(s, -1),
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,198 @@
+# Release: push a tag like v1.7.3 (must match Cargo.toml version and have a CHANGELOG.md entry).
+# Runs clippy & tests, builds amd64/arm64 .deb packages and static x86_64/aarch64 musl tarballs,
+# generates SHA256SUMS + GitHub Build Provenance Attestations, and publishes the GitHub Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # 22.04 for everything: a binary built against a newer glibc will not start on older systems.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"
+            exit 1
+          fi
+      - name: CHANGELOG.md has an entry for this tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          chmod +x packaging/extract-changelog.sh
+          packaging/extract-changelog.sh "$GITHUB_REF_NAME" > /dev/null
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  deb:
+    needs: test
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            objdump: objdump
+          # Cross-built on the amd64 runner: only libc to link, so a cross gcc is enough.
+          - target: aarch64-unknown-linux-gnu
+            objdump: aarch64-linux-gnu-objdump
+            apt: gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cross toolchain
+        if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-about
+      - name: Third-party notices, fresh from this build's dependencies
+        run: |
+          cargo about generate packaging/about.hbs -o THIRD-PARTY-LICENSES
+          git diff --quiet THIRD-PARTY-LICENSES || echo "::warning::THIRD-PARTY-LICENSES in the repo is stale; regenerate and commit it (cargo about generate packaging/about.hbs -o THIRD-PARTY-LICENSES)"
+      - name: Build the package
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        # The release profile already strips; cargo-deb's own strip would pick the host tool.
+        run: cargo deb --locked --target ${{ matrix.target }} --no-strip
+      - name: Needs glibc 2.35 or older (Ubuntu 22.04, Debian 12), as the package says
+        run: |
+          bin=target/${{ matrix.target }}/release/rusty-commander
+          need=$(${{ matrix.objdump }} -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "highest glibc symbol: $need"
+          top=$(printf '%s\n' "$need" GLIBC_2.35 | sort -V | tail -1)
+          if [ "$top" != GLIBC_2.35 ]; then
+            echo "::error::binary needs $need, but the package promises libc6 >= 2.35"
+            exit 1
+          fi
+      - name: The package holds what it should
+        run: |
+          deb=$(ls target/${{ matrix.target }}/debian/*.deb)
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb" | grep -q './usr/bin/rusty-commander$'
+          dpkg-deb -c "$deb" | grep -q 'THIRD-PARTY-LICENSES$'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb-${{ matrix.target }}
+          path: target/${{ matrix.target }}/debian/*.deb
+          if-no-files-found: error
+
+  musl:
+    needs: test
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            linker: rust-lld
+            rustflags: -C linker-flavor=ld.lld
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build static musl binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          bin="target/${{ matrix.target }}/release/rusty-commander"
+          file "$bin"
+          file "$bin" | grep -qi "static"
+      - name: Package static tarball
+        run: |
+          ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          stage="rusty-commander-${ver}-${{ matrix.arch }}-linux-musl"
+          mkdir -p "dist-musl/$stage"
+          cp "target/${{ matrix.target }}/release/rusty-commander" "dist-musl/$stage/"
+          cp LICENSE THIRD-PARTY-LICENSES README.md "dist-musl/$stage/"
+          tar -C dist-musl -czf "dist-musl/${stage}.tar.gz" "$stage"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: musl-${{ matrix.target }}
+          path: dist-musl/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [deb, musl]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.tar.gz
+      - name: Build release notes from CHANGELOG.md
+        run: |
+          chmod +x packaging/extract-changelog.sh
+          ver="${GITHUB_REF_NAME#v}"
+          {
+            if notes=$(packaging/extract-changelog.sh "$GITHUB_REF_NAME" 2>/dev/null); then
+              printf '%s\n\n---\n\n' "$notes"
+            fi
+            cat <<EOF
+          ### Install (Ubuntu 22.04+ / Debian 12+)
+
+          Download the \`.deb\` for your architecture below (\`amd64\` or \`arm64\`), verify its checksum, and install:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS --ignore-missing
+          sudo apt install ./rusty-commander_${ver}-1_amd64.deb
+          \`\`\`
+
+          ### Static Linux binary (RHEL / Rocky / Alma / Alpine / rescue ISOs)
+
+          Zero dynamic dependencies (\`musl\` static binary):
+
+          \`\`\`bash
+          tar -xzf rusty-commander-${ver}-x86_64-linux-musl.tar.gz
+          sudo install -m 755 rusty-commander-${ver}-x86_64-linux-musl/rusty-commander /usr/local/bin/
+          \`\`\`
+
+          See [README.md](https://github.com/DrakTheDude/rusty-commander-releases/blob/main/README.md) for keys and panels, and [CHANGELOG.md](https://github.com/DrakTheDude/rusty-commander-releases/blob/main/CHANGELOG.md) for the full release history.
+          EOF
+          } > /tmp/release-notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: rusty-commander ${{ github.ref_name }}
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          body_path: /tmp/release-notes.md
+          generate_release_notes: true

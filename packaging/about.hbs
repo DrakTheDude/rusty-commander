@@ -1,0 +1,21 @@
+Third-party software in rusty-commander
+=======================================
+
+rusty-commander includes the open-source components below. Each is used under the license
+named, and that license's full text follows. rusty-commander's own license (LICENSE) does
+not limit the rights these licenses give you.
+
+{{#each overview}}
+{{{name}}}: {{count}} components
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+
+Used by: {{#each used_by}}{{{crate.name}}} {{{crate.version}}}{{#unless @last}}, {{/unless}}{{/each}}
+================================================================================
+
+{{{text}}}
+
+{{/each}}

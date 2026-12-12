@@ -1,0 +1,2791 @@
+//! Drawing. Reads `App`, writes a frame. The only mutation is the table scroll state.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::symbols::Marker;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Axis, Block, Chart, Clear, Dataset, GraphType, LegendPosition, Paragraph, Row, Table, Wrap,
+};
+
+use crate::app::{App, Layout as Mode, Panel, Popup};
+use crate::caps::Cap;
+use crate::jobs::{human_bytes, human_duration};
+use crate::provider::{ItemKind, Source};
+use crate::settings::{Setting, SettingsState};
+use crate::theme::Theme;
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let theme = app.theme.clone();
+    // Paint the ground everywhere first, so no cell keeps the terminal's own colour by accident.
+    f.render_widget(Block::new().style(theme.ground), f.area());
+
+    // Always one line: news when there is some, the rolling headline/hints ticker otherwise.
+    // Sits directly above the command line and F-key bar so the top stays clean and hints sit
+    // next to where you type.
+    let news_h = 1;
+    let [menu, body, news, cmd, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(news_h),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+
+    (app.hit.settings_button, app.hit.badges, app.hit.close) = draw_menu(f, menu, app);
+    app.hit.lists = [None, None];
+    app.hit.chat_max_scroll = 0;
+
+    let active = app.active;
+    let llm_offline: Option<String> = match app.probe.get().llm {
+        Cap::Missing(why) => Some(why),
+        _ => None,
+    };
+    let marks = [0, 1].map(|side| RowMarks {
+        armed: app.armed_row(side),
+        armed_marked: app
+            .armed
+            .as_ref()
+            .is_some_and(|a| a.side == side && a.item == crate::app::MARKED),
+        busy: app
+            .jobs
+            .running
+            .iter()
+            .filter(|j| j.side == side)
+            .flat_map(|j| j.busy_keys.iter().cloned())
+            .collect(),
+    });
+    let [m0, m1] = marks;
+    let mut marks = [Some(m0), Some(m1)];
+    let mut take_marks = |side: usize| marks[side].take().unwrap_or_default();
+    match app.layout {
+        Mode::Split => {
+            let [l, r] = Layout::horizontal([Constraint::Percentage(50); 2]).areas(body);
+            for (side, area) in [(0, l), (1, r)] {
+                let is_active = side == active;
+                let mut chat_max = 0usize;
+                app.hit.lists[side] = Some(draw_panel(
+                    f,
+                    area,
+                    &mut app.panels[side],
+                    is_active,
+                    false,
+                    llm_offline.as_deref(),
+                    take_marks(side),
+                    &theme,
+                    &mut chat_max,
+                ));
+                if is_active {
+                    app.hit.chat_max_scroll = chat_max;
+                }
+            }
+        }
+        Mode::Detail => {
+            // The active panel keeps its side; the details pane takes the other panel's place.
+            let (wide, narrow) = (Constraint::Percentage(60), Constraint::Percentage(40));
+            let [a, b] = Layout::horizontal(if active == 0 {
+                [wide, narrow]
+            } else {
+                [narrow, wide]
+            })
+            .areas(body);
+            let (panel_area, detail_area) = if active == 0 { (a, b) } else { (b, a) };
+            let mut chat_max = 0usize;
+            app.hit.lists[active] = Some(draw_panel(
+                f,
+                panel_area,
+                &mut app.panels[active],
+                true,
+                false,
+                llm_offline.as_deref(),
+                take_marks(active),
+                &theme,
+                &mut chat_max,
+            ));
+            app.hit.chat_max_scroll = chat_max;
+            draw_details(f, detail_area, &app.panels[active], &theme);
+        }
+        Mode::Full => {
+            let mut chat_max = 0usize;
+            app.hit.lists[active] = Some(draw_panel(
+                f,
+                body,
+                &mut app.panels[active],
+                true,
+                true,
+                llm_offline.as_deref(),
+                take_marks(active),
+                &theme,
+                &mut chat_max,
+            ));
+            app.hit.chat_max_scroll = chat_max;
+        }
+    }
+
+    draw_news(f, news, app);
+    draw_cmdline(f, cmd, app);
+    app.hit.key_cell = draw_keybar(f, keys, app);
+    app.hit.keybar = keys;
+
+    let mut settings_rows = None;
+    let mut list_rows = None;
+    match &app.popup {
+        Some(Popup::Settings(st)) => settings_rows = Some(draw_settings(f, app, st)),
+        Some(Popup::Transfer(tr)) => draw_transfer(f, tr, &theme),
+        Some(Popup::FileView(fv)) => {
+            let mut max_scroll = 0;
+            draw_file_view(f, fv, &theme, &mut max_scroll);
+            app.hit.help_max = max_scroll;
+        }
+        Some(p) => {
+            let unavailable: Vec<Option<String>> =
+                Source::ALL.iter().map(|s| app.unavailable(*s)).collect();
+            let mut help_max = 0;
+            list_rows = draw_popup(
+                f,
+                p,
+                &theme,
+                app.panels[app.active].provider.source(),
+                &unavailable,
+                &mut help_max,
+            );
+            app.hit.help_max = help_max;
+        }
+        None => {}
+    }
+    app.hit.settings_rows = settings_rows;
+    app.hit.popup_list = list_rows;
+    if app.theme.ascii {
+        sanitize_ascii_buffer(f.buffer_mut());
+    }
+}
+
+/// Final safety net for `--ascii` / `DisplayMode::Ascii` / `LANG=C`: guarantees zero non-ASCII
+/// bytes ever leave the terminal buffer (including ratatui's internal `Chart` axes and any
+/// provider text containing Unicode punctuation).
+fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
+    for cell in buf.content.iter_mut() {
+        let sym = cell.symbol();
+        if sym.is_ascii() {
+            continue;
+        }
+        let ch = sym.chars().next().unwrap_or('?');
+        let mapped = match ch {
+            '█' => "#",
+            '▓' | '▒' | '▍' | '▌' | '▋' | '▊' | '▉' => "=",
+            '░' | '▏' | '▎' | '…' | '·' | '•' | '○' => ".",
+            '─' | '═' | '—' | '–' => "-",
+            '│' | '║' => "|",
+            '┌' | '┐' | '└' | '┘' | '╔' | '╗' | '╚' | '╝' | '╭' | '╮' | '╰' | '╯' | '├'
+            | '┤' | '┬' | '┴' | '┼' => "+",
+            '●' | '✓' => "*",
+            '✗' | '×' => "x",
+            '≡' => "=",
+            '►' | '»' | '▸' | '→' => ">",
+            '◄' | '←' => "<",
+            '↑' => "^",
+            '↓' => "v",
+            '▗' | '▛' | '▘' | '▟' => "/",
+            _ => "?",
+        };
+        cell.set_symbol(mapped);
+    }
+}
+
+/// Returns where the Settings button, the capability badges and × landed, for mouse hits.
+fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
+    let t = &app.theme;
+    let side = |i: usize| app.panels[i].provider.source().label();
+    let left = match app.layout {
+        Mode::Split => format!("  Left: {}    Right: {}", side(0), side(1)),
+        m => format!("  {}    [{}]", side(app.active), m.label()),
+    };
+    // ≡, not ⚙: ⚙ is missing from common terminal fonts (Cascadia shows a faint dot).
+    let button = if t.ascii { " = Settings " } else { " ≡ Settings " };
+    let clock = chrono::Local::now().format(" %H:%M ").to_string();
+    let bw = button.chars().count();
+    // Badges: a dot per capability; a missing one stands out in red.
+    // On dark menu bars (Ubuntu) the dot sits directly on `menu_bar`; on light menu bars
+    // (Classic's Cyan) give the LED dot a recessed dark chip (`ground.bg`) so green/yellow/red
+    // dots pop with full contrast beside the black-on-cyan capability labels.
+    let dot_bg = if t.popup_dark {
+        t.menu_bar.bg.unwrap_or_default()
+    } else {
+        t.ground.bg.unwrap_or_default()
+    };
+    let mut badges: Vec<Span> = Vec::new();
+    for (name, cap) in app.probe.get().list() {
+        let (dot, dot_style) = match cap {
+            Cap::Ok(_) => (
+                if t.ascii { "*" } else { "●" },
+                Style::new().fg(t.ok.fg.unwrap_or_default()).bg(dot_bg),
+            ),
+            Cap::Warn(_) => (
+                if t.ascii { "!" } else { "●" },
+                Style::new().fg(t.warn.fg.unwrap_or_default()).bg(dot_bg),
+            ),
+            Cap::Missing(_) => (
+                if t.ascii {
+                    "x"
+                } else if t.limited_font {
+                    "×"
+                } else {
+                    "✗"
+                },
+                if t.popup_dark && !t.limited_font {
+                    t.menu_bar.fg(t.bad.fg.unwrap_or_default())
+                } else {
+                    t.armed
+                },
+            ),
+            Cap::Unknown => (
+                if t.ascii {
+                    "."
+                } else if t.limited_font {
+                    "·"
+                } else {
+                    "○"
+                },
+                Style::new().fg(t.dim.fg.unwrap_or_default()).bg(dot_bg),
+            ),
+        };
+        let label = if matches!(cap, Cap::Missing(_)) {
+            dot_style
+        } else {
+            t.menu_bar
+        };
+        if !t.popup_dark {
+            badges.push(Span::styled(" ", t.menu_bar));
+            badges.push(Span::styled(format!(" {dot} "), dot_style));
+            badges.push(Span::styled(format!(" {name}"), label));
+        } else {
+            // A space after the dot: ● is "ambiguous width", and some terminals (RDP sessions)
+            // draw it two cells wide, over the next letter. The space gives it room.
+            badges.push(Span::styled(format!(" {dot} "), dot_style));
+            badges.push(Span::styled(name, label));
+        }
+    }
+    badges.push(Span::raw("  "));
+    let badges_w: usize = badges.iter().map(|s| s.content.chars().count()).sum();
+    // × closes the app (as Ctrl+Q). `×` is Latin-1: every terminal font has it.
+    let close = if t.ascii { " x " } else { " × " };
+    let cw = close.chars().count();
+    let right = badges_w + bw + clock.len() + cw;
+    let avail_left = (area.width as usize).saturating_sub(right);
+    let left = if left.chars().count() > avail_left {
+        if avail_left <= 1 {
+            String::new()
+        } else {
+            left.chars().take(avail_left - 1).chain(['…']).collect()
+        }
+    } else {
+        left
+    };
+    let left_w = left.chars().count();
+    let pad = (area.width as usize).saturating_sub(left_w + right);
+    let open = matches!(app.popup, Some(Popup::Settings(_)));
+    let mut spans = vec![Span::raw(left), Span::raw(" ".repeat(pad))];
+    spans.extend(badges);
+    spans.push(Span::styled(
+        button,
+        if open { t.title_active } else { t.key_label },
+    ));
+    spans.push(Span::raw(clock.clone()));
+    let armed = app.quit_armed;
+    spans.push(Span::styled(
+        close,
+        if armed { t.armed } else { t.key_label },
+    ));
+    f.render_widget(Paragraph::new(Line::from(spans)).style(t.menu_bar), area);
+    let x = area.x + (left_w + pad) as u16;
+    let badges_at = Rect::new(x, area.y, badges_w as u16, 1).intersection(area);
+    let button_at = Rect::new(x + badges_w as u16, area.y, bw as u16, 1).intersection(area);
+    let close_x = x + (badges_w + bw + clock.len()) as u16;
+    let close_at = Rect::new(close_x, area.y, cw as u16, 1).intersection(area);
+    (button_at, badges_at, close_at)
+}
+
+fn item_style(kind: ItemKind, t: &Theme) -> Style {
+    match kind {
+        ItemKind::Up | ItemKind::Dir => t.dir,
+        ItemKind::Exec => t.exec,
+        ItemKind::Link => t.link,
+        ItemKind::Dim => t.dim,
+        ItemKind::Ok => t.ok,
+        ItemKind::Warn => t.warn,
+        ItemKind::Bad => t.bad,
+        ItemKind::Header => t.border_active,
+        ItemKind::File | ItemKind::App => t.panel,
+    }
+}
+
+/// A title too long for the frame keeps its tail (where you are) and says it was cut.
+fn fit_title(full: String, width: u16) -> String {
+    let max = (width as usize).saturating_sub(6);
+    let n = full.chars().count();
+    if n > max {
+        let tail: String = full.chars().skip(n - max.saturating_sub(1)).collect();
+        format!("…{tail}")
+    } else {
+        full
+    }
+}
+
+const ASCII_BORDER: ratatui::symbols::border::Set = ratatui::symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
+fn bordered<'a>(t: &Theme, active: bool) -> Block<'a> {
+    let b = Block::bordered();
+    if t.ascii {
+        b.border_set(ASCII_BORDER)
+    } else {
+        b.border_type(if active {
+            t.border_type_active
+        } else {
+            t.border_type
+        })
+    }
+}
+
+fn frame(t: &Theme, title: String, active: bool) -> Block<'static> {
+    let shown = if t.ascii || t.limited_font {
+        t.safe_text(&title)
+    } else {
+        title
+    };
+    let title = Line::from(format!(" {shown} ")).centered();
+    bordered(t, active)
+        .title(if active {
+            title.style(t.title_active)
+        } else {
+            title.style(t.header)
+        })
+        .style(t.panel)
+        .border_style(if active { t.border_active } else { t.border })
+}
+
+/// What the app knows about rows that the provider does not: armed, or busy with a job.
+#[derive(Default)]
+struct RowMarks {
+    armed: Option<usize>,
+    /// A destructive key is armed on the marked rows: they all wear the armed colour.
+    armed_marked: bool,
+    busy: Vec<String>,
+}
+
+/// Returns the table area (header row first), for mouse hits.
+#[allow(clippy::too_many_arguments)]
+fn draw_panel(
+    f: &mut Frame,
+    area: Rect,
+    panel: &mut Panel,
+    active: bool,
+    full_screen: bool,
+    llm_offline: Option<&str>,
+    marks: RowMarks,
+    t: &Theme,
+    chat_max_scroll: &mut usize,
+) -> Rect {
+    let armed = marks.armed;
+    let p = &panel.provider;
+    let shown = panel.visible();
+    let mut title = p.title();
+    if !panel.marks.is_empty() {
+        title.push_str(&format!("  [{} marked]", panel.marks.len()));
+    }
+    if !panel.filter.is_empty() || panel.searching {
+        let real = |i: &usize| p.items()[*i].kind != ItemKind::Up;
+        let n = shown.iter().filter(|i| real(i)).count();
+        let of = (0..p.items().len()).filter(real).count();
+        title.push_str(&format!("  [/{}: {n} of {of}]", panel.filter));
+    }
+    let block = frame(t, fit_title(title, area.width), active);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let [list, rule, status] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    if let Some(chat) = p.chat_view() {
+        let detail = if full_screen { p.agent_detail() } else { None };
+        *chat_max_scroll =
+            draw_agent_body(f, list, &chat, detail.as_ref(), full_screen, llm_offline, t);
+        let rule_ch = if t.ascii { "-" } else { "─" };
+        f.render_widget(
+            Paragraph::new(rule_ch.repeat(rule.width as usize)).style(if active {
+                t.border_active
+            } else {
+                t.border
+            }),
+            rule,
+        );
+        let status_line = if chat.scroll_from_bottom > 0 {
+            Line::styled(
+                format!(
+                    "↑ scrolled back · End for latest · {}",
+                    p.status(panel.cursor)
+                ),
+                t.warn,
+            )
+        } else {
+            Line::raw(p.status(panel.cursor))
+        };
+        f.render_widget(Paragraph::new(status_line), status);
+        return list;
+    }
+
+    let cols = p.columns();
+    let header = Row::new(cols.iter().map(|c| Line::from(c.title).centered())).style(t.header);
+    let rows = shown.iter().map(|&i| {
+        let it = &p.items()[i];
+        let busy = marks.busy.contains(&it.key);
+        let marked = panel.marks.contains(&it.key);
+        let style = if armed == Some(i) || (marked && marks.armed_marked) {
+            t.armed
+        } else if busy {
+            t.busy
+        } else if marked {
+            t.marked
+        } else {
+            item_style(it.kind, t)
+        };
+        // A mark shows in the name too: the cursor's colours hide the row colour.
+        let mut name = if busy {
+            format!("» {}", it.name)
+        } else if marked {
+            format!("✓ {}", it.name)
+        } else {
+            it.name.clone()
+        };
+        if t.limited_font {
+            name = t.safe_text(&name);
+        }
+        let cells = std::iter::once(&name)
+            .chain(&it.cols)
+            .zip(&cols)
+            .map(|(text, col)| {
+                if col.gauge {
+                    return gauge_line(text, t);
+                }
+                let shown = if t.limited_font {
+                    t.safe_text(text)
+                } else {
+                    text.clone()
+                };
+                let line = Line::from(shown);
+                if col.right {
+                    line.right_aligned()
+                } else {
+                    line
+                }
+            });
+        Row::new(cells).style(style)
+    });
+    let highlight = match (active, armed) {
+        (true, Some(_)) => t.armed,
+        (true, None) => t.cursor,
+        (false, _) => Style::default(),
+    };
+    let table = Table::new(rows, cols.iter().map(|c| c.width))
+        .header(header)
+        .column_spacing(1)
+        .row_highlight_style(highlight);
+    panel
+        .state
+        .select(shown.iter().position(|&i| i == panel.cursor));
+    f.render_stateful_widget(table, list, &mut panel.state);
+    let hit = list;
+
+    let rule_ch = if t.ascii { "-" } else { "─" };
+    f.render_widget(
+        Paragraph::new(rule_ch.repeat(rule.width as usize)).style(if active {
+            t.border_active
+        } else {
+            t.border
+        }),
+        rule,
+    );
+    let line = if !panel.marks.is_empty() {
+        Line::styled(
+            format!(
+                "{} marked · Insert toggles · + − by pattern · * inverts · Esc clears",
+                panel.marks.len()
+            ),
+            t.marked,
+        )
+    } else if panel.has_selection() {
+        Line::raw(panel.provider.status(panel.cursor))
+    } else {
+        Line::styled(
+            format!("No match for \"{}\". Esc clears.", panel.filter),
+            t.warn,
+        )
+    };
+    f.render_widget(Paragraph::new(line), status);
+    hit
+}
+
+/// Pure-ASCII 3x7 rotating Rusty gear frames (monospaced & unambiguous-width in every terminal).
+const GEAR_3X7: [[&str; 3]; 4] = [
+    [r" \_|_/ ", "--(O)--", r" / | \ "],
+    [r" ._|_. ", " =(O)= ", r" ' | ' "],
+    [r" / | \ ", "--(O)--", r" \ | / "],
+    [r"  \|/  ", " -(O)- ", r"  /|\  "],
+];
+
+/// Inline 1-line spinning Rusty cog for streaming, tool execution, and benchmarking.
+const COG_INLINE: [&str; 4] = ["(*)", "(+)", "(x)", "(+)"];
+
+/// Render an `agy`-style conversational chat transcript inside an Agent panel.
+/// In `Mode::Full`, centers the reading column on wide terminals and adds a compact live HUD bar
+/// with a rotating ASCII Rusty gear. Uses semantic theme roles only for both Ubuntu & Classic skins.
+fn draw_agent_body(
+    f: &mut Frame,
+    area: Rect,
+    chat: &crate::provider::agent::ChatView<'_>,
+    detail: Option<&crate::provider::agent::AgentDetailView<'_>>,
+    full_screen: bool,
+    llm_offline: Option<&str>,
+    t: &Theme,
+) -> usize {
+    use crate::provider::agent::ChatRole;
+    use crate::provider::sanitize;
+
+    if area.width < 4 || area.height == 0 {
+        return 0;
+    }
+
+    let busy = chat.streaming || chat.running_tool.is_some() || chat.bench_step.is_some();
+    let gear_frame = if busy {
+        chat.started
+            .map_or(0, |s| (s.elapsed().as_millis() / 140) as usize)
+            % 4
+    } else {
+        0
+    };
+    let cog = COG_INLINE[gear_frame];
+    let gear_style = if busy { t.border_active } else { t.ok };
+
+    // In Full mode on wide terminals, center the reading column so prose & code stay crisp.
+    let col_area = if full_screen && area.width > 112 {
+        let col_w = 106u16.min(area.width);
+        let pad_x = (area.width - col_w) / 2;
+        Rect::new(area.x + pad_x, area.y, col_w, area.height)
+    } else {
+        area
+    };
+
+    // In Full mode, pin a sleek 1-line live HUD ribbon across the top of the reading column.
+    let chat_area = if full_screen && col_area.height >= 8 {
+        let [hud_area, hud_rule, rest] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(col_area);
+        let mut hud = vec![
+            Span::raw(" "),
+            Span::styled(cog, gear_style),
+            Span::styled(" Rusty · ", t.header),
+            Span::styled(sanitize(chat.model), t.dir),
+        ];
+        if let Some(d) = detail {
+            if let Some(tps) = d.last_tps {
+                hud.push(Span::styled(format!(" · {tps:.0} tok/s"), t.ok));
+            }
+            if let Some(gpu) = &d.gpu {
+                if gpu.vram_total > 0 {
+                    let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let tot_g = gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let mlbl = if gpu.mem_label.is_empty() {
+                        "VRAM"
+                    } else {
+                        gpu.mem_label.as_str()
+                    };
+                    hud.push(Span::styled(
+                        format!(" · {mlbl} {used_g:.1}/{tot_g:.1}G"),
+                        t.panel,
+                    ));
+                }
+                hud.push(Span::styled(format!(" · GPU {:.0}%", gpu.util_pct), t.dim));
+            }
+            if d.ctx_limit > 0 && d.last_ctx_tokens > 0 {
+                let pct = ((d.last_ctx_tokens as f64 / d.ctx_limit as f64) * 100.0).min(100.0);
+                hud.push(Span::styled(format!(" · CTX {pct:.0}%"), t.dim));
+            }
+            if let Some(step) = &d.bench_status {
+                hud.push(Span::styled(format!(" · bench {}", sanitize(step)), t.warn));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(hud)).style(t.panel), hud_area);
+        let hud_rule_ch = if t.ascii { "-" } else { "─" };
+        f.render_widget(
+            Paragraph::new(hud_rule_ch.repeat(hud_rule.width as usize)).style(t.border),
+            hud_rule,
+        );
+        rest
+    } else {
+        col_area
+    };
+
+    let width = chat_area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if chat.entries.is_empty() {
+        let g = GEAR_3X7[gear_frame];
+        let mut hero: Vec<Line<'static>> = vec![
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(g[0], gear_style),
+                Span::raw("  "),
+                Span::styled("Rusty · local LLM workspace assistant", t.header),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(g[1], gear_style),
+                Span::raw("  "),
+                Span::styled("Model     ", t.label),
+                Span::styled(sanitize(chat.model), t.dir),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(g[2], gear_style),
+                Span::raw("  "),
+                Span::styled("Endpoint  ", t.label),
+                Span::styled(sanitize(chat.url), t.dim),
+            ]),
+            Line::raw(""),
+            Line::styled(" Type a message below and press Enter to start.", t.panel),
+            Line::styled(
+                " F5 model · F7 bench · F9 telemetry & full screen · Ctrl+S settings",
+                t.dim,
+            ),
+        ];
+        if let Some(why) = llm_offline {
+            hero.push(Line::raw(""));
+            hero.push(Line::from(vec![
+                Span::styled(" ✗ LLM offline: ", t.bad),
+                Span::styled(sanitize(why), t.warn),
+            ]));
+        }
+        if let Some(step) = chat.bench_step {
+            hero.push(Line::raw(""));
+            hero.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(cog, t.warn),
+                Span::styled(
+                    format!(" benchmarking {}… (F8 stops)", sanitize(step)),
+                    t.warn,
+                ),
+            ]));
+        }
+        let top_pad = if full_screen && chat_area.height > hero.len() as u16 + 4 {
+            (chat_area.height - hero.len() as u16) / 3
+        } else {
+            1
+        };
+        for _ in 0..top_pad {
+            lines.push(Line::raw(""));
+        }
+        lines.extend(hero);
+        f.render_widget(Paragraph::new(lines).style(t.panel), chat_area);
+        return 0;
+    }
+
+    let last_idx = chat.entries.len().saturating_sub(1);
+
+    for (i, entry) in chat.entries.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::raw(""));
+        }
+        let is_live = chat.streaming && i == last_idx && entry.role == ChatRole::Assistant;
+        match entry.role {
+            ChatRole::User => {
+                lines.push(Line::from(vec![Span::styled(" you › ", t.header)]));
+                for wl in wrap_text(
+                    &crate::markdown::sanitize_multiline(&entry.content),
+                    width.saturating_sub(1),
+                ) {
+                    lines.push(Line::from(vec![Span::raw(" "), Span::styled(wl, t.dir)]));
+                }
+            }
+            ChatRole::Assistant => {
+                let mut head = vec![Span::styled(" rusty › ", t.ok)];
+                if let Some(m) = &entry.model {
+                    head.push(Span::styled(sanitize(m), t.dim));
+                }
+                if is_live {
+                    let state = if chat.thinking_chars > 0 && !chat.received_visible {
+                        format!("  {cog} thinking…")
+                    } else {
+                        format!("  {cog} streaming…")
+                    };
+                    head.push(Span::styled(state, t.border_active));
+                } else if let Some(meta) = &entry.meta {
+                    head.push(Span::styled(format!("  · {}", sanitize(meta)), t.dim));
+                }
+                lines.push(Line::from(head));
+
+                if entry.content.is_empty() && is_live {
+                    let wait_msg = if chat.thinking_chars > 0 {
+                        " (reasoning…)"
+                    } else {
+                        " (waiting for first token…)"
+                    };
+                    lines.push(Line::styled(wait_msg, t.dim));
+                } else {
+                    lines.extend(crate::markdown::render(&entry.content, width, t));
+                }
+            }
+            ChatRole::ToolOk => {
+                let name = entry.model.as_deref().unwrap_or("tool");
+                // Extra space after ▸ keeps alignment crisp in Windows Terminal / Cascadia.
+                let mut head = vec![
+                    Span::styled(" ▸ ", t.label),
+                    Span::styled(sanitize(name), t.ok),
+                ];
+                if let Some(meta) = &entry.meta {
+                    head.push(Span::styled(format!(" · {}", sanitize(meta)), t.dim));
+                }
+                lines.push(Line::from(head));
+                for wl in wrap_text(
+                    &crate::markdown::sanitize_multiline(&entry.content),
+                    width.saturating_sub(3),
+                ) {
+                    lines.push(Line::from(vec![Span::raw("   "), Span::styled(wl, t.dim)]));
+                }
+                if let Some((hint, preview)) = &entry.preview {
+                    lines.extend(crate::highlight::render_code_lines(
+                        preview,
+                        Some(hint.as_str()),
+                        width,
+                        "   │ ",
+                        t.dim,
+                        t.panel,
+                        t,
+                    ));
+                }
+            }
+            ChatRole::ToolDenied => {
+                let name = entry.model.as_deref().unwrap_or("tool");
+                let mut head = vec![
+                    Span::styled(" ✗ ", t.bad),
+                    Span::styled(sanitize(name), t.bad),
+                ];
+                if let Some(meta) = &entry.meta {
+                    head.push(Span::styled(format!(" · {}", sanitize(meta)), t.warn));
+                }
+                lines.push(Line::from(head));
+                for wl in wrap_text(
+                    &crate::markdown::sanitize_multiline(&entry.content),
+                    width.saturating_sub(3),
+                ) {
+                    lines.push(Line::from(vec![Span::raw("   "), Span::styled(wl, t.warn)]));
+                }
+            }
+            ChatRole::Error => {
+                lines.push(Line::from(vec![Span::styled(" ✗ error › ", t.bad)]));
+                for wl in wrap_text(
+                    &crate::markdown::sanitize_multiline(&entry.content),
+                    width.saturating_sub(1),
+                ) {
+                    lines.push(Line::from(vec![Span::raw(" "), Span::styled(wl, t.bad)]));
+                }
+            }
+        }
+    }
+
+    if let Some(approval) = chat.pending_approval {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            // Two spaces after ⏸: unicode-width counts U+23F8 as 1 cell, while emoji fallback
+            // in Windows Terminal draws it ~2 cells wide and otherwise hugs the next word.
+            Span::styled(if t.limited_font { " || " } else { " ⏸  " }, t.warn),
+            Span::styled(
+                format!(
+                    "paused before approval gate · {}",
+                    sanitize(&approval.tool_name)
+                ),
+                t.warn,
+            ),
+        ]));
+        for wl in wrap_text(&sanitize(&approval.summary), width.saturating_sub(3)) {
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(wl, t.label),
+            ]));
+        }
+        for wl in wrap_text(
+            &format!("target: {}", sanitize(&approval.target_identity)),
+            width.saturating_sub(3),
+        ) {
+            lines.push(Line::from(vec![Span::raw("   "), Span::styled(wl, t.dim)]));
+        }
+        if let Some(preview) = approval.content_preview(16) {
+            lines.extend(crate::highlight::render_code_lines(
+                &preview,
+                approval.preview_hint(),
+                width,
+                "   │ ",
+                t.dim,
+                t.panel,
+                t,
+            ));
+        }
+        lines.push(Line::from(vec![
+            Span::raw("   "),
+            Span::styled("Enter / F6", t.label),
+            Span::styled(" opens approval gate · ", t.dim),
+            Span::styled("↑↓", t.label),
+            Span::styled(" scroll · ", t.dim),
+            Span::styled("Esc", t.label),
+            Span::styled(" denies", t.dim),
+        ]));
+    } else if let Some(tool) = chat.running_tool {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(" {cog} running tool `{}`…", sanitize(tool)),
+            t.border_active,
+        ));
+    } else if let Some(step) = chat.bench_step {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(" {cog} benchmarking {}… (F8 stops)", sanitize(step)),
+            t.warn,
+        ));
+    }
+
+    let view_h = chat_area.height as usize;
+    let max_scroll = lines.len().saturating_sub(view_h);
+    let from_bottom = chat.scroll_from_bottom.min(max_scroll);
+    let top = max_scroll.saturating_sub(from_bottom);
+    f.render_widget(
+        Paragraph::new(lines).style(t.panel).scroll((top as u16, 0)),
+        chat_area,
+    );
+    max_scroll
+}
+
+/// Word-wrap multiline text to fit `max_w` character cells.
+fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
+    let max_w = max_w.max(8);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        for word in raw_line.split_inclusive(' ') {
+            let wlen = word.chars().count();
+            if cur_len > 0 && cur_len + wlen > max_w {
+                out.push(cur.trim_end().to_string());
+                cur.clear();
+                cur_len = 0;
+            }
+            if wlen > max_w {
+                for ch in word.chars() {
+                    if cur_len >= max_w {
+                        out.push(std::mem::take(&mut cur));
+                        cur_len = 0;
+                    }
+                    cur.push(ch);
+                    cur_len += 1;
+                }
+            } else {
+                cur.push_str(word);
+                cur_len += wlen;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur.trim_end().to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// A meter coloured by where each cell sits: the first 70 % green, to 90 % yellow, then red.
+/// A full bar ends red even if the row's text is plain; a short one never shows red.
+fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
+    let owned;
+    let src = if t.limited_font {
+        owned = t.safe_text(text);
+        owned.as_str()
+    } else {
+        text
+    };
+    let n = src.chars().count().max(1);
+    let fg = |s: Style| Style::default().fg(s.fg.unwrap_or_default());
+    Line::from(
+        src.chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let at = (i + 1) as f64 / n as f64;
+                let style = if at <= 0.7 {
+                    fg(t.ok)
+                } else if at <= 0.9 {
+                    fg(t.warn)
+                } else {
+                    fg(t.bad)
+                };
+                Span::styled(c.to_string(), style)
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Truncate `text` to at most `max_chars` characters, appending `…` when clipped.
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() > max_chars {
+        let keep: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{keep}…")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Center `content` inside a headline bar of `width` cells, tucking an optional right-side
+/// hint (`Ctrl+C cancel `) at the far right without pulling the info text off-center when room permits.
+fn center_news_line(
+    content: Vec<Span<'static>>,
+    hint: Option<&str>,
+    width: usize,
+    t: &Theme,
+) -> Line<'static> {
+    let content_w: usize = content.iter().map(|s| s.content.chars().count()).sum();
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(content.len() + 3);
+    if let Some(h) = hint {
+        let hint_w = h.chars().count();
+        if content_w + 2 + hint_w <= width {
+            let ideal_left = width.saturating_sub(content_w) / 2;
+            let left_pad = if ideal_left + content_w + 2 + hint_w <= width {
+                ideal_left
+            } else {
+                width.saturating_sub(hint_w + 2 + content_w) / 2
+            };
+            let right_gap = width.saturating_sub(left_pad + content_w + hint_w);
+            if left_pad > 0 {
+                spans.push(Span::raw(" ".repeat(left_pad)));
+            }
+            spans.extend(content);
+            if right_gap > 0 {
+                spans.push(Span::raw(" ".repeat(right_gap)));
+            }
+            spans.push(Span::styled(h.to_string(), t.news_dim));
+            return Line::from(spans);
+        }
+    }
+    let left_pad = width.saturating_sub(content_w) / 2;
+    if left_pad > 0 {
+        spans.push(Span::raw(" ".repeat(left_pad)));
+    }
+    spans.extend(content);
+    Line::from(spans)
+}
+
+/// Angled yellow/black caution-tape headline bar for approval and destructive delete gates.
+///
+/// Uses Unicode Block Elements quadrants (`▗`, `▛`, `▘`, `▟` — U+2597..U+259F) instead of
+/// geometric triangles (`◢`/`◤`) because terminals draw Block Elements natively at 100% cell
+/// height edge-to-edge without vertical font padding, giving crisp continuous `/` stripes.
+fn hazard_gate_line(label: &str, width: usize, t: &Theme) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    // Always preserve visible diagonal stripes on both sides whenever the terminal is wide enough.
+    let min_flank = if width >= 24 {
+        4
+    } else if width >= 16 {
+        2
+    } else {
+        0
+    };
+    let max_inner = width.saturating_sub(min_flank * 2 + 2);
+    let banner = if max_inner == 0 {
+        String::new()
+    } else {
+        format!(" {} ", clip_chars(label, max_inner))
+    };
+    let banner_w = banner.chars().count();
+    let total_flank = width.saturating_sub(banner_w);
+    let left_w = total_flank / 2;
+    let right_w = total_flank - left_w;
+
+    // Left flank (`…▛▗▛▗`): `▗` (lower-right yellow) meets the yellow banner with a `/` slant.
+    // On Linux console fonts lacking quadrant blocks, fall back to crisp `/` stripes.
+    let left: String = (0..left_w)
+        .map(|i| {
+            let dist = left_w - 1 - i;
+            if t.limited_font {
+                if dist.is_multiple_of(2) { '/' } else { ' ' }
+            } else if dist.is_multiple_of(2) {
+                '▗'
+            } else {
+                '▛'
+            }
+        })
+        .collect();
+    // Right flank (`▘▟▘▟…`): `▘` (upper-left yellow) leaves the yellow banner with the same `/` slant.
+    let right: String = (0..right_w)
+        .map(|j| {
+            if t.limited_font {
+                if j.is_multiple_of(2) { '/' } else { ' ' }
+            } else if j.is_multiple_of(2) {
+                '▘'
+            } else {
+                '▟'
+            }
+        })
+        .collect();
+
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
+    if !left.is_empty() {
+        spans.push(Span::styled(left, t.gate_stripe));
+    }
+    if !banner.is_empty() {
+        spans.push(Span::styled(banner, t.gate_band));
+    }
+    if !right.is_empty() {
+        spans.push(Span::styled(right, t.gate_stripe));
+    }
+    Line::from(spans)
+}
+
+/// "Breaking news": gates, long-running actions, or what just finished. Lives above the command
+/// line so prompts stay yours while jobs run.
+fn draw_news(f: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 {
+        return;
+    }
+    let t = &app.theme;
+    let w = area.width as usize;
+
+    // 1. Open approval / destructive delete gate modal: angled yellow/black hazard stripes.
+    if let Some(Popup::Approve { approval, .. }) = &app.popup {
+        let label = format!(
+            "APPROVAL GATE · {} · A approve · D/Esc deny",
+            crate::provider::sanitize(&approval.tool_name)
+        );
+        f.render_widget(
+            Paragraph::new(hazard_gate_line(&label, w, t)).style(t.gate_stripe),
+            area,
+        );
+        return;
+    }
+    if let Some(Popup::Delete(plan)) = &app.popup {
+        let label = format!(
+            "DELETE GATE · {} · D delete · Esc cancel",
+            crate::provider::sanitize(&plan.what())
+        );
+        f.render_widget(
+            Paragraph::new(hazard_gate_line(&label, w, t)).style(t.gate_stripe),
+            area,
+        );
+        return;
+    }
+
+    const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
+
+    // 2. Running background job (delete, copy, move, service/container/k8s action): centered.
+    if let Some(job) = app.jobs.running.first() {
+        // Progress first; the label gets whatever room is left, so the bar never falls off.
+        let mut tail: Vec<Span> = vec![Span::raw("  ")];
+        if job.cancel_requested() {
+            tail.push(Span::styled(
+                "cancelling…",
+                t.warn.bg(t.news.bg.unwrap_or_default()),
+            ));
+        } else if let Some(total) = job.total.filter(|t| *t > 0) {
+            let pct = (job.done as f64 / total as f64).clamp(0.0, 1.0);
+            let cells = 16;
+            let filled = (pct * cells as f64).round() as usize;
+            tail.push(Span::styled("█".repeat(filled), t.news_accent));
+            tail.push(Span::styled("░".repeat(cells - filled), t.news_dim));
+            tail.push(Span::raw(format!(
+                " {:>3.0}%  {} / {}",
+                pct * 100.0,
+                human_bytes(job.done),
+                human_bytes(total)
+            )));
+            if let Some(eta) = job.eta() {
+                tail.push(Span::raw(format!("  {} left", human_duration(eta))));
+            }
+        } else {
+            tail.push(Span::raw(human_duration(job.started.elapsed())));
+        }
+        let more = app.jobs.running.len() - 1;
+        if more > 0 {
+            tail.push(Span::styled(format!("   +{more} more"), t.news_accent));
+        }
+        let hint = "Ctrl+C cancel ";
+        let tail_w: usize = tail.iter().map(|s| s.content.chars().count()).sum();
+        let room = w.saturating_sub(3 + tail_w + hint.len() + 2);
+        let room = if room >= 8 {
+            room
+        } else {
+            w.saturating_sub(3 + tail_w + 1)
+        };
+        let label = clip_chars(&job.label, room);
+        let frame = (job.started.elapsed().as_millis() / 120) as usize % SPIN.len();
+        let mut content = vec![
+            Span::styled(format!(" {} ", SPIN[frame]), t.news_accent),
+            Span::raw(label),
+        ];
+        content.extend(tail);
+        let line = center_news_line(content, Some(hint), w, t);
+        f.render_widget(Paragraph::new(line).style(t.news), area);
+        return;
+    }
+
+    // 2b. Running durable background job (survives Ctrl+Q / SSH disconnect): centered.
+    if let Some(dj) = app.durable.running.first() {
+        let mut tail: Vec<Span> = vec![Span::raw("  ")];
+        if let Some(frac) = dj.fraction() {
+            let cells = 14;
+            let filled = (frac * cells as f64).round() as usize;
+            tail.push(Span::styled("█".repeat(filled), t.news_accent));
+            tail.push(Span::styled("░".repeat(cells - filled), t.news_dim));
+            if dj.unit == "bytes" {
+                let tot = dj.total.unwrap_or(0);
+                tail.push(Span::raw(format!(
+                    " {:>3.0}%  {} / {}",
+                    frac * 100.0,
+                    human_bytes(dj.done),
+                    human_bytes(tot)
+                )));
+                if let Some(r) = dj.rate_bps.filter(|&r| r > 0.0) {
+                    tail.push(Span::raw(format!("  {}/s", human_bytes(r as u64))));
+                }
+            } else {
+                tail.push(Span::raw(format!(
+                    " {:>3.0}%  {} / {}",
+                    frac * 100.0,
+                    dj.done,
+                    dj.total.unwrap_or(0)
+                )));
+            }
+            if let Some(eta) = dj.eta() {
+                tail.push(Span::raw(format!("  {} left", human_duration(eta))));
+            }
+        } else {
+            tail.push(Span::raw(dj.progress_summary()));
+        }
+        let more = app.durable.running.len().saturating_sub(1);
+        if more > 0 {
+            tail.push(Span::styled(format!("   +{more} more"), t.news_accent));
+        }
+        let hint = "F2→Jobs [durable] ";
+        let tail_w: usize = tail.iter().map(|s| s.content.chars().count()).sum();
+        let room = w.saturating_sub(3 + tail_w + hint.len() + 2);
+        let room = if room >= 8 {
+            room
+        } else {
+            w.saturating_sub(3 + tail_w + 1)
+        };
+        let label = clip_chars(&dj.label, room);
+        let frame = (app.started.elapsed().as_millis() / 160) as usize % SPIN.len();
+        let mut content = vec![
+            Span::styled(format!(" {} ", SPIN[frame]), t.news_accent),
+            Span::raw(label),
+        ];
+        content.extend(tail);
+        let line = center_news_line(content, Some(hint), w, t);
+        f.render_widget(Paragraph::new(line).style(t.news), area);
+        return;
+    }
+
+    // 3. Running Agent background tool (e.g. approved delete_path / copy_directory / move_file): centered.
+    if let Some(tp) = app.active_tool_progress() {
+        let tail: Vec<Span> = vec![Span::styled(
+            format!("  {}", human_duration(tp.started.elapsed())),
+            t.news_dim,
+        )];
+        let hint = "Ctrl+C stop ";
+        let tail_w: usize = tail.iter().map(|s| s.content.chars().count()).sum();
+        let room = w.saturating_sub(3 + tail_w + hint.len() + 2);
+        let room = if room >= 8 {
+            room
+        } else {
+            w.saturating_sub(3 + tail_w + 1)
+        };
+        let label = clip_chars(&crate::provider::sanitize(&tp.summary), room);
+        let frame = (tp.started.elapsed().as_millis() / 120) as usize % SPIN.len();
+        let mut content = vec![
+            Span::styled(format!(" {} ", SPIN[frame]), t.news_accent),
+            Span::raw(label),
+        ];
+        content.extend(tail);
+        let line = center_news_line(content, Some(hint), w, t);
+        f.render_widget(Paragraph::new(line).style(t.news), area);
+        return;
+    }
+
+    // 4. Live F7 Bench progress bar in the headline bar: centered.
+    if let Some(bp) = app.active_bench_progress() {
+        let total = bp.total.max(1);
+        let completed = bp.step.saturating_sub(1).min(total);
+        let pct = (completed as f64 / total as f64).clamp(0.0, 1.0);
+        let cells = 16;
+        let filled = (pct * cells as f64).round() as usize;
+        let tail: Vec<Span> = vec![
+            Span::raw("  "),
+            Span::styled("█".repeat(filled), t.news_accent),
+            Span::styled("░".repeat(cells - filled), t.news_dim),
+            Span::raw(format!(
+                " {:>3.0}%  {} / {}  {}",
+                pct * 100.0,
+                bp.step,
+                total,
+                human_duration(bp.started.elapsed())
+            )),
+        ];
+        let hint = "Ctrl+C cancel ";
+        let tail_w: usize = tail.iter().map(|s| s.content.chars().count()).sum();
+        let room = w.saturating_sub(3 + tail_w + hint.len() + 2);
+        let room = if room >= 8 {
+            room
+        } else {
+            w.saturating_sub(3 + tail_w + 1)
+        };
+        let raw_label = format!(
+            "Bench {} · {}",
+            crate::provider::sanitize(&bp.model),
+            crate::provider::sanitize(&bp.label)
+        );
+        let label = clip_chars(&raw_label, room);
+        let frame = (bp.started.elapsed().as_millis() / 120) as usize % SPIN.len();
+        let mut content = vec![
+            Span::styled(format!(" {} ", SPIN[frame]), t.news_accent),
+            Span::raw(label),
+        ];
+        content.extend(tail);
+        let line = center_news_line(content, Some(hint), w, t);
+        f.render_widget(Paragraph::new(line).style(t.news), area);
+        return;
+    }
+
+    // 5. Inline Agent approval gate waiting for review: angled yellow/black hazard stripes.
+    if let Some((approval, on_active)) = app.pending_gate() {
+        let tool = crate::provider::sanitize(&approval.tool_name);
+        let label = if on_active {
+            format!("GATE PAUSED · {tool} · Enter/F6 open · Esc deny")
+        } else {
+            format!("GATE PAUSED · {tool} · Tab to Agent · F6 open")
+        };
+        f.render_widget(
+            Paragraph::new(hazard_gate_line(&label, w, t)).style(t.gate_stripe),
+            area,
+        );
+        return;
+    }
+
+    // 6. Completed job verdict: centered.
+    if let Some(v) = &app.jobs.verdict {
+        let (mark, style) = if v.error {
+            (
+                if t.ascii {
+                    " x "
+                } else if t.limited_font {
+                    " × "
+                } else {
+                    " ✗ "
+                },
+                t.bad,
+            )
+        } else {
+            (if t.limited_font { " * " } else { " ✓ " }, t.ok)
+        };
+        let style = style.bg(t.news.bg.unwrap_or_default());
+        let text = t.safe_text(&clip_chars(&v.text, w.saturating_sub(3)));
+        let content = vec![Span::styled(mark, style), Span::styled(text, style)];
+        let line = center_news_line(content, None, w, t);
+        f.render_widget(Paragraph::new(line).style(t.news), area);
+        return;
+    }
+
+    // 7. No news: the rolling / still ticker.
+    draw_ticker(f, area, app);
+}
+
+/// No news: the ticker. Who and where, what is missing, and hints for this panel.
+fn draw_ticker(f: &mut Frame, area: Rect, app: &App) {
+    use crate::ticker;
+    let t = &app.theme;
+    let now = chrono::Local::now().format("%a %d %b").to_string();
+    let info = ticker::info(&app.host, ticker::uptime(), &now);
+    let segs = ticker::segments(
+        info,
+        &app.probe.get(),
+        app.panels[app.active].provider.source(),
+    );
+    let w = area.width as usize;
+    let since = app.started.elapsed();
+    // On degraded consoles (Linux VT / serial / ASCII), automatically keep the headline still
+    // so 115200 baud serial links and fbcon never waste bandwidth on 8 Hz horizontal scrolling.
+    let mode = if t.limited_font {
+        crate::config::Headline::Still
+    } else {
+        app.config.headline
+    };
+    let line = match mode {
+        crate::config::Headline::Scroll => {
+            let step = (since.as_millis() / ticker::STEP.as_millis()) as usize;
+            ticker::scrolling(&segs, w, step, t)
+        }
+        crate::config::Headline::Still => {
+            let which = (since.as_secs() / ticker::HOLD.as_secs()) as usize;
+            ticker::still(&segs, w, which, t)
+        }
+    };
+    f.render_widget(Paragraph::new(line).style(t.news), area);
+}
+
+/// The live details pane: the same facts F3 shows, minus the ones that cost a subprocess.
+fn draw_details(f: &mut Frame, area: Rect, panel: &Panel, t: &Theme) {
+    let p = &panel.provider;
+    if let Some(detail) = p.agent_detail() {
+        draw_agent_details(f, area, &detail, t);
+        return;
+    }
+    if !panel.has_selection() {
+        f.render_widget(frame(t, "Details".into(), false), area);
+        return;
+    }
+    let rows = p.details(panel.cursor);
+    let title = p
+        .items()
+        .get(panel.cursor)
+        .map_or_else(|| "Details".to_string(), |i| i.name.clone());
+    let block = frame(t, fit_title(title, area.width), false);
+    let kw = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = rows
+        .into_iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<kw$}  "), t.label),
+                Span::raw(v),
+            ])
+        })
+        .collect();
+
+    let Some(graph) = p.graph(panel.cursor) else {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("F3 for more", t.dim));
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    };
+
+    // Facts, then the meters (cores), then the history graph in whatever height is left.
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let bar_lines = meter_lines(&graph.bars, inner.width, t);
+    let [facts, bars, _, chart] = Layout::vertical([
+        Constraint::Length(lines.len() as u16),
+        Constraint::Length(bar_lines.len() as u16),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(lines), facts);
+    f.render_widget(Paragraph::new(bar_lines), bars);
+    draw_graph(f, chart, &graph, t);
+}
+
+/// F9 Detail cockpit for `Source::Agent`: session telemetry, live GPU/VRAM/context gauges,
+/// a live Braille `tok/s` graph, and the `F7 Bench` model comparison table.
+fn draw_agent_details(
+    f: &mut Frame,
+    area: Rect,
+    d: &crate::provider::agent::AgentDetailView<'_>,
+    t: &Theme,
+) {
+    use crate::provider::sanitize;
+
+    let block = frame(
+        t,
+        fit_title("Agent · Telemetry & Bench".into(), area.width),
+        false,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let fmt_k = |n: usize| -> String {
+        if n >= 1000 {
+            format!("{:.1}k", n as f64 / 1000.0)
+        } else {
+            n.to_string()
+        }
+    };
+    let bar_style = |frac: f64| -> Style {
+        if frac >= 0.90 {
+            t.bad
+        } else if frac >= 0.70 {
+            t.warn
+        } else {
+            t.ok
+        }
+    };
+
+    // 1. Top telemetry lines.
+    let speed_str = match (d.last_tps, d.avg_tps, d.peak_tps) {
+        (Some(last), Some(avg), Some(peak)) => {
+            format!("{last:.0} tok/s (avg {avg:.0} · peak {peak:.0})")
+        }
+        (Some(last), _, _) => format!("{last:.0} tok/s"),
+        _ => "—".into(),
+    };
+    let latency_str = match (d.last_ttft_ms, d.last_prompt_tps) {
+        (Some(ms), Some(ptps)) => format!("TTFT {ms} ms · prompt {:.0} tok/s", ptps),
+        (Some(ms), None) => format!("TTFT {ms} ms"),
+        (None, Some(ptps)) => format!("prompt {:.0} tok/s", ptps),
+        (None, None) => "—".into(),
+    };
+    let state_style = if d.bench_status.is_some() || d.state == "gate paused" {
+        t.warn
+    } else if d.state == "streaming" || d.state.starts_with("running ") {
+        t.ok
+    } else {
+        t.panel
+    };
+
+    let mut fact_lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled("Model     ", t.label),
+            Span::styled(sanitize(&d.model), t.header),
+        ]),
+        Line::from(vec![
+            Span::styled("Endpoint  ", t.label),
+            Span::styled(sanitize(d.url), t.dim),
+        ]),
+        Line::from(vec![
+            Span::styled("State     ", t.label),
+            Span::styled(sanitize(&d.state), state_style),
+        ]),
+        Line::from(vec![
+            Span::styled("Speed     ", t.label),
+            Span::styled(speed_str, t.panel),
+        ]),
+        Line::from(vec![
+            Span::styled("Latency   ", t.label),
+            Span::styled(latency_str, t.panel),
+        ]),
+        Line::from(vec![
+            Span::styled("Tokens    ", t.label),
+            Span::styled(
+                format!(
+                    "{} in · {} out · {} turn{}",
+                    fmt_k(d.session_prompt_tokens),
+                    fmt_k(d.session_completion_tokens),
+                    d.turns,
+                    if d.turns == 1 { "" } else { "s" }
+                ),
+                t.panel,
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Tools     ", t.label),
+            Span::styled(
+                format!(
+                    "{} read · {} ok · {} denied",
+                    d.tool_readonly, d.tool_approved, d.tool_denied
+                ),
+                t.panel,
+            ),
+        ]),
+    ];
+    if let Some(err) = d.last_error {
+        fact_lines.push(Line::from(vec![
+            Span::styled("Error     ", t.label),
+            Span::styled(sanitize(err), t.bad),
+        ]));
+    }
+
+    // 2. Live GPU / VRAM / Context gauges.
+    let fmt_meter = |frac: f64, w: usize| {
+        let raw = crate::provider::perf::meter(frac, w);
+        t.safe_text(&raw)
+    };
+    let sec = |title: &str| {
+        if t.ascii {
+            format!(".== {title} ==.")
+        } else if t.limited_font {
+            format!("░▒▒ {title} ▒▒░")
+        } else {
+            format!("░▒▓ {title} ▓▒░")
+        }
+    };
+    let mut gauge_lines: Vec<Line<'static>> =
+        vec![Line::styled(sec("Hardware & Context"), t.header)];
+    let meter_w = 12;
+    if let Some(gpu) = &d.gpu {
+        let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
+        let mut gpu_info = format!(" {:>3.0}%", gpu.util_pct);
+        if let Some(c) = gpu.temp_c {
+            gpu_info.push_str(&format!(" · {c}°C"));
+        }
+        if let Some(w) = gpu.power_w {
+            gpu_info.push_str(&format!(" · {w:.0}W"));
+        }
+        gauge_lines.push(Line::from(vec![
+            Span::styled("GPU  ", t.label),
+            Span::styled(fmt_meter(ufrac, meter_w), bar_style(ufrac)),
+            Span::styled(gpu_info, t.panel),
+        ]));
+        if gpu.vram_total > 0 {
+            let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
+            let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
+            let tot_g = gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
+            let mlbl = if gpu.mem_label.is_empty() {
+                "VRAM"
+            } else {
+                gpu.mem_label.as_str()
+            };
+            gauge_lines.push(Line::from(vec![
+                Span::styled(format!("{mlbl:<5}"), t.label),
+                Span::styled(fmt_meter(vfrac, meter_w), bar_style(vfrac)),
+                Span::styled(
+                    format!(" {used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0),
+                    t.panel,
+                ),
+            ]));
+        }
+    }
+    let cfrac = if d.ctx_limit > 0 {
+        (d.last_ctx_tokens as f64 / d.ctx_limit as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    gauge_lines.push(Line::from(vec![
+        Span::styled("CTX  ", t.label),
+        Span::styled(fmt_meter(cfrac, meter_w), bar_style(cfrac)),
+        Span::styled(
+            format!(
+                " {}/{} ({:.0}%)",
+                fmt_k(d.last_ctx_tokens),
+                fmt_k(d.ctx_limit),
+                cfrac * 100.0
+            ),
+            t.panel,
+        ),
+    ]));
+
+    // 3. F7 Bench leaderboard lines.
+    let mut bench_lines: Vec<Line<'static>> =
+        vec![Line::styled(sec("Quick Bench (F7)"), t.header)];
+    if let Some(step) = &d.bench_status {
+        let bullet = if t.limited_font { ">" } else { "▸" };
+        bench_lines.push(Line::styled(
+            format!("{bullet} running {}… (F8 stops)", sanitize(step)),
+            t.warn,
+        ));
+    }
+    if d.bench_results.is_empty() {
+        if d.bench_status.is_none() {
+            bench_lines.push(Line::styled(
+                "Press F7 Bench for warm tok/s, TTFT, 3 tool/safety + ops reasoning.",
+                t.dim,
+            ));
+        }
+    } else {
+        let max_name = (inner.width as usize).saturating_sub(28).clamp(10, 26);
+        bench_lines.push(Line::styled(
+            format!(
+                "  {:<w$} {:>6} {:>6} {:>5} {:>5}",
+                "Model",
+                "tok/s",
+                "TTFT",
+                "Score",
+                "VRAM",
+                w = max_name
+            ),
+            t.label,
+        ));
+        let mut ranked: Vec<&crate::llm::BenchResult> = d.bench_results.iter().collect();
+        ranked.sort_by(|a, b| {
+            let a_ok = a.error.is_none();
+            let b_ok = b.error.is_none();
+            b_ok.cmp(&a_ok)
+                .then_with(|| b.tool_passed.cmp(&a.tool_passed))
+                .then_with(|| {
+                    b.decode_tps
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                })
+        });
+        let max_rows = if inner.height >= 30 { 9 } else { 6 };
+        for res in ranked.into_iter().take(max_rows) {
+            let active = res.model == d.model;
+            let mark = if active { "▸ " } else { "  " };
+            let name_clean = sanitize(&res.model);
+            let name_fit: String = if name_clean.chars().count() > max_name {
+                name_clean
+                    .chars()
+                    .take(max_name.saturating_sub(1))
+                    .chain(['…'])
+                    .collect()
+            } else {
+                name_clean
+            };
+            if let Some(err) = &res.error {
+                let err_clean = sanitize(err);
+                let err_room = (inner.width as usize)
+                    .saturating_sub(2 + max_name + 1 + 4)
+                    .max(6);
+                let err_short: String = if err_clean.chars().count() > err_room {
+                    err_clean
+                        .chars()
+                        .take(err_room.saturating_sub(1))
+                        .chain(['…'])
+                        .collect()
+                } else {
+                    err_clean
+                };
+                bench_lines.push(Line::from(vec![
+                    Span::styled(mark, if active { t.border_active } else { t.dim }),
+                    Span::styled(format!("{name_fit:<max_name$} "), t.panel),
+                    Span::styled(format!("ERR {err_short}"), t.bad),
+                ]));
+                continue;
+            }
+            let tps = res
+                .decode_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            let ttft = res.ttft_ms.map_or_else(
+                || "—".into(),
+                |ms| {
+                    if ms >= 1000 {
+                        format!("{:.1}s", ms as f64 / 1000.0)
+                    } else {
+                        format!("{ms}ms")
+                    }
+                },
+            );
+            let tools = format!("{}/{}", res.tool_passed, res.tool_total);
+            let vram = res
+                .vram_used_mib
+                .map_or_else(|| "—".into(), |m| format!("{:.1}G", m as f64 / 1024.0));
+            let tool_style = if res.tool_passed == res.tool_total {
+                t.ok
+            } else {
+                t.warn
+            };
+            bench_lines.push(Line::from(vec![
+                Span::styled(mark, if active { t.border_active } else { t.dim }),
+                Span::styled(
+                    format!("{name_fit:<max_name$} "),
+                    if active { t.header } else { t.panel },
+                ),
+                Span::styled(format!("{tps:>6} "), t.ok),
+                Span::styled(format!("{ttft:>6} "), t.panel),
+                Span::styled(format!("{tools:>5} "), tool_style),
+                Span::styled(format!("{vram:>5}"), t.dim),
+            ]));
+        }
+    }
+
+    let facts_h = (fact_lines.len() as u16 + 1).min(inner.height);
+    let gauges_h = (gauge_lines.len() as u16 + 1).min(inner.height.saturating_sub(facts_h));
+    let bench_h = (bench_lines.len() as u16).min(inner.height.saturating_sub(facts_h + gauges_h));
+    let [facts_area, gauges_area, graph_area, bench_area] = Layout::vertical([
+        Constraint::Length(facts_h),
+        Constraint::Length(gauges_h),
+        Constraint::Fill(1),
+        Constraint::Length(bench_h),
+    ])
+    .areas(inner);
+
+    f.render_widget(Paragraph::new(fact_lines), facts_area);
+    f.render_widget(Paragraph::new(gauge_lines), gauges_area);
+
+    // 4. Live Braille decode-speed graph in the flexible middle area.
+    if graph_area.height >= 4 {
+        let [hdr, chart] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(graph_area);
+        f.render_widget(
+            Paragraph::new(Line::styled(sec("Decode Speed (tok/s)"), t.header)),
+            hdr,
+        );
+        if d.tps_history.len() >= 2 {
+            let max_seen = d.tps_history.iter().copied().fold(0.0_f64, f64::max);
+            let max_axis = ((max_seen * 1.15) / 20.0).ceil().max(1.0) * 20.0;
+            fn fmt_tps(v: f64) -> String {
+                format!("{v:.0} t/s")
+            }
+            let graph = crate::provider::Graph {
+                max: max_axis,
+                series: vec![("tok/s".into(), d.tps_history.to_vec())],
+                fmt: fmt_tps,
+                bars: Vec::new(),
+            };
+            draw_graph(f, chart, &graph, t);
+        } else {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "Stream a reply or press F7 Bench to plot live tok/s.",
+                    t.dim,
+                )),
+                chart,
+            );
+        }
+    }
+
+    if bench_area.height > 0 {
+        f.render_widget(Paragraph::new(bench_lines), bench_area);
+    }
+}
+
+/// Per-core style meters, as many to a line as fit: " 3 ▕████▌   ▏".
+fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'static>> {
+    const CELL: usize = 14; // label 2, space, 10 meter, gap
+    let per_line = (width as usize / CELL).max(1);
+    bars.chunks(per_line)
+        .map(|chunk| {
+            Line::from(
+                chunk
+                    .iter()
+                    .flat_map(|(label, frac)| {
+                        let style = if *frac >= 0.95 {
+                            t.bad
+                        } else if *frac >= 0.80 {
+                            t.warn
+                        } else {
+                            t.border_active
+                        };
+                        let bar = t.safe_text(&crate::provider::perf::meter(*frac, 10));
+                        [
+                            Span::styled(format!("{label} "), t.label),
+                            Span::styled(bar, style),
+                            Span::raw(" "),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// The last two minutes of a resource, newest at the right edge.
+fn draw_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Theme) {
+    if area.height < 3 {
+        return;
+    }
+    const WINDOW: usize = 120;
+    let points: Vec<Vec<(f64, f64)>> = g
+        .series
+        .iter()
+        .map(|(_, v)| {
+            let start = v.len().saturating_sub(WINDOW);
+            let shown = &v[start..];
+            let offset = WINDOW - shown.len();
+            shown
+                .iter()
+                .enumerate()
+                .map(|(i, y)| ((offset + i) as f64, *y))
+                .collect()
+        })
+        .collect();
+    let styles = [t.border_active, t.label];
+    let datasets: Vec<Dataset> = g
+        .series
+        .iter()
+        .zip(&points)
+        .zip(styles)
+        .enumerate()
+        .map(|(i, (((name, _), pts), style))| {
+            // The first series is filled to the axis (btop style); a second one stays a line
+            // so it is not hidden behind the first.
+            let kind = if i == 0 {
+                GraphType::Bar
+            } else {
+                GraphType::Line
+            };
+            let d = Dataset::default()
+                .marker(if t.ascii {
+                    Marker::Custom('#')
+                } else if t.limited_font {
+                    Marker::Block
+                } else {
+                    Marker::Braille
+                })
+                .graph_type(kind)
+                .style(style)
+                .data(pts);
+            if name.is_empty() {
+                d
+            } else {
+                d.name(name.clone())
+            }
+        })
+        .collect();
+    let fmt = g.fmt;
+    let chart = Chart::new(datasets)
+        .style(t.panel)
+        .x_axis(
+            Axis::default()
+                .bounds([0.0, WINDOW as f64])
+                .labels(["-2m", "-1m", "now"])
+                .style(t.dim),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds([0.0, g.max])
+                .labels([fmt(0.0), fmt(g.max / 2.0), fmt(g.max)])
+                .style(t.dim),
+        )
+        .legend_position(Some(LegendPosition::TopLeft))
+        .hidden_legend_constraints((Constraint::Percentage(50), Constraint::Percentage(50)));
+    f.render_widget(chart, area);
+    // The latest value, top right, so the graph reads without the facts above it.
+    let now: Vec<String> = g
+        .series
+        .iter()
+        .filter_map(|(_, v)| v.last().map(|x| fmt(*x)))
+        .collect();
+    if !now.is_empty() {
+        let label = format!(" now {} ", now.join(" · "));
+        let w = (label.chars().count() as u16).min(area.width);
+        let at = Rect::new(area.x + area.width - w, area.y, w, 1);
+        f.render_widget(Paragraph::new(label).style(t.border_active), at);
+    }
+}
+
+/// Render an editable single-line input with horizontal viewport panning around `cursor`.
+/// When `cursor == len`, draws a trailing `█`; when `cursor < len`, highlights the char under
+/// the cursor so left/right arrow navigation is unmistakably clear.
+fn render_editable_spans(
+    text: &str,
+    cursor: usize,
+    max_cells: usize,
+    cursor_style: Style,
+    dim_style: Style,
+) -> Vec<Span<'static>> {
+    if max_cells == 0 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let cur = cursor.min(len);
+    // Total visual cells needed including the trailing block cursor when at EOL.
+    let visual_len = if cur == len { len + 1 } else { len };
+
+    let (start, end, left_cut, right_cut) = if visual_len <= max_cells {
+        (0, len, false, false)
+    } else {
+        // Reserve 1 cell for `…` on the left when scrolled past 0, and 1 cell on the right
+        // when more text continues off the right edge.
+        let inner = max_cells.saturating_sub(2).max(1);
+        let mut s = cur.saturating_sub(inner.saturating_sub(1));
+        let mut e = (s + inner).min(len);
+        // If we are near the end, pull `s` back to fill the viewport cleanly.
+        let need_tail = usize::from(cur == len);
+        if e == len && len + need_tail > inner {
+            s = (len + need_tail).saturating_sub(inner);
+        }
+        // Keep `cur` inside `[s..=e]`.
+        if cur < s {
+            s = cur;
+            e = (s + inner).min(len);
+        }
+        (s, e, s > 0, e < len)
+    };
+
+    let mut spans = Vec::with_capacity(5);
+    if left_cut {
+        spans.push(Span::styled("…", dim_style));
+    }
+    if cur == len {
+        let body: String = chars[start..end].iter().collect();
+        if !body.is_empty() {
+            spans.push(Span::raw(body));
+        }
+        spans.push(Span::raw("█"));
+    } else {
+        let before: String = chars[start..cur].iter().collect();
+        let on_cursor = chars[cur].to_string();
+        let after: String = chars[(cur + 1).min(end)..end].iter().collect();
+        if !before.is_empty() {
+            spans.push(Span::raw(before));
+        }
+        spans.push(Span::styled(on_cursor, cursor_style));
+        if !after.is_empty() {
+            spans.push(Span::raw(after));
+        }
+    }
+    if right_cut {
+        spans.push(Span::styled("…", dim_style));
+    }
+    spans
+}
+
+fn draw_cmdline(f: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let cmd_bg = t.cmdline.bg.unwrap_or_default();
+    let cmd_dim = t.dim.bg(cmd_bg);
+    let cmd_warn = t.warn.bg(cmd_bg);
+    let cmd_cursor = t.cmdline.add_modifier(ratatui::style::Modifier::REVERSED);
+    let w = area.width as usize;
+    let panel = &app.panels[app.active];
+    let gate_paused = app.is_agent_active()
+        && app.cmdline.is_empty()
+        && app.panels[app.active].provider.pending_approval().is_some();
+    let line = if panel.searching {
+        Line::from(vec![
+            Span::styled("search: ", t.message),
+            Span::raw(panel.filter.clone()),
+            Span::raw("█"),
+            Span::styled("   Enter keeps the filter · Esc clears · ↑↓ move", cmd_dim),
+        ])
+    } else if let Some(p) = &app.prompt {
+        let prefix_w = p.label.chars().count();
+        let avail = w.saturating_sub(prefix_w);
+        let mut spans = vec![Span::styled(p.label, t.message)];
+        spans.extend(render_editable_spans(
+            &app.cmdline,
+            app.cmdline_cursor,
+            avail,
+            cmd_cursor,
+            cmd_dim,
+        ));
+        Line::from(spans)
+    } else if let Some(m) = app
+        .message
+        .as_ref()
+        .filter(|m| m.error && app.cmdline.is_empty())
+    {
+        Line::from(Span::styled(m.text.clone(), t.error))
+    } else if gate_paused {
+        Line::from(vec![
+            Span::styled("gate paused> ", cmd_warn),
+            Span::styled(
+                "Enter / F6 opens approval gate · Esc denies · ↑↓ scroll",
+                cmd_dim,
+            ),
+        ])
+    } else if let (Some(m), true) = (&app.message, app.cmdline.is_empty()) {
+        Line::from(Span::styled(m.text.clone(), t.message))
+    } else {
+        let p = &app.panels[app.active].provider;
+        let here = match p.current_dir() {
+            Some(d) => crate::provider::sanitize(&d.display().to_string()),
+            None => p.source().label().to_lowercase(),
+        };
+        let prefix = format!("{here}> ");
+        let prefix_w = prefix.chars().count();
+        let avail = w.saturating_sub(prefix_w);
+        if avail >= 6 {
+            let mut spans = vec![Span::raw(prefix)];
+            spans.extend(render_editable_spans(
+                &app.cmdline,
+                app.cmdline_cursor,
+                avail,
+                cmd_cursor,
+                cmd_dim,
+            ));
+            Line::from(spans)
+        } else {
+            let short_prefix = "> ";
+            let mut spans = vec![Span::raw(short_prefix)];
+            spans.extend(render_editable_spans(
+                &app.cmdline,
+                app.cmdline_cursor,
+                w.saturating_sub(short_prefix.len()),
+                cmd_cursor,
+                cmd_dim,
+            ));
+            Line::from(spans)
+        }
+    };
+    f.render_widget(Paragraph::new(line).style(t.cmdline), area);
+}
+
+/// Returns the width of one key cell, for mouse hits.
+fn draw_keybar(f: &mut Frame, area: Rect, app: &App) -> u16 {
+    let t = &app.theme;
+    let side = app.active;
+    let panel = &app.panels[side];
+    let cell = (area.width / 10).max(4) as usize;
+    let mut spans = Vec::with_capacity(20);
+    for k in 1..=10u8 {
+        let (label, style) = match k {
+            1 => ("Help", t.key_label),
+            2 => ("Source", t.key_label),
+            3 => (
+                if app.selected_file_path().is_some() {
+                    "View"
+                } else {
+                    "Info"
+                },
+                t.key_label,
+            ),
+            9 => ("Layout", t.key_label),
+            10 => ("Search", t.key_label),
+            _ => {
+                let idx = panel.marked().first().copied().unwrap_or(panel.cursor);
+                match panel.provider.action(k, idx) {
+                    Some(def) => {
+                        let style = if app
+                            .armed
+                            .as_ref()
+                            .is_some_and(|a| a.key == k && a.side == side)
+                        {
+                            t.armed
+                        } else if app.key_available(side, k).is_err() {
+                            t.key_disabled
+                        } else {
+                            t.key_label
+                        };
+                        (def.label, style)
+                    }
+                    None => ("", t.key_num),
+                }
+            }
+        };
+        let num = format!("{k}");
+        // One cell of ground after each button, so they read as separate keys.
+        let width = cell.saturating_sub(num.len() + 1);
+        let label: String = label.chars().take(width).collect();
+        spans.push(Span::styled(num, t.key_num));
+        spans.push(Span::styled(format!("{label:<width$}"), style));
+        spans.push(Span::styled(" ", t.key_num));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(t.key_num), area);
+    cell as u16
+}
+
+/// "Copy notes.txt to: [/dst/█]", or, when names are taken, what clashes and what to do.
+fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) {
+    use crate::provider::sanitize;
+    let area = f.area();
+    let w = area.width.saturating_sub(8).clamp(30, 78);
+    let inner = w as usize - 4;
+    let fit = |s: String| -> String {
+        let n = s.chars().count();
+        if n > inner {
+            format!("…{}", s.chars().skip(n - inner + 1).collect::<String>())
+        } else {
+            s
+        }
+    };
+    // The names, at most three of them.
+    let names = {
+        let shown: Vec<String> = tr.items.iter().take(3).map(|i| sanitize(i)).collect();
+        let more = tr.items.len().saturating_sub(3);
+        let mut s = shown.join(", ");
+        if more > 0 {
+            s.push_str(&format!(" and {more} more"));
+        }
+        s
+    };
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled(format!("{} ", tr.verb), t.popup_label),
+        Span::raw(fit(if tr.single() {
+            names.clone()
+        } else {
+            format!("{}: {names}", tr.what())
+        })),
+    ])];
+    match tr.conflicts.as_slice() {
+        [] => {
+            lines.push(Line::styled("to:", t.popup_label));
+            let typed = fit(format!("{}█", sanitize(&tr.target)));
+            lines.push(Line::styled(format!("{typed:<inner$}"), t.cursor));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                if tr.single() {
+                    "a folder keeps the name; any other path renames"
+                } else {
+                    "a folder; each item keeps its name"
+                },
+                t.popup_dim,
+            ));
+            lines.push(Line::styled(
+                format!(
+                    "Enter {} · Esc cancel · Ctrl+U clear",
+                    tr.verb.to_lowercase()
+                ),
+                t.popup_dim,
+            ));
+        }
+        [c] if tr.single() => {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                fit(format!(
+                    "{} is already there",
+                    sanitize(&c.dst.display().to_string())
+                )),
+                t.popup_warn,
+            ));
+            lines.push(Line::from(vec![
+                Span::styled("  there   ", t.popup_label),
+                Span::raw(c.there.clone()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  this    ", t.popup_label),
+                Span::raw(format!("{}  ({})", c.this, c.age)),
+            ]));
+            lines.push(Line::raw(""));
+            if c.can_overwrite {
+                lines.push(Line::from("[O]verwrite   [R]ename   [S]kip"));
+            } else {
+                lines.push(Line::styled("folders are not merged", t.popup_dim));
+                lines.push(Line::from("[R]ename   [S]kip"));
+            }
+        }
+        cs => {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!(
+                    "{} of {} names are already taken:",
+                    cs.len(),
+                    tr.items.len()
+                ),
+                t.popup_warn,
+            ));
+            for c in cs.iter().take(5) {
+                let name = c
+                    .dst
+                    .file_name()
+                    .map(|n| sanitize(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                lines.push(Line::raw(fit(format!("  {name}  ({})", c.age))));
+            }
+            if cs.len() > 5 {
+                lines.push(Line::styled(
+                    format!("  and {} more", cs.len() - 5),
+                    t.popup_dim,
+                ));
+            }
+            lines.push(Line::raw(""));
+            if cs.iter().all(|c| c.can_overwrite) {
+                lines.push(Line::from(
+                    "[O]verwrite those   [S]kip those, do the rest   [C]ancel",
+                ));
+            } else {
+                lines.push(Line::styled("folders are not merged", t.popup_dim));
+                lines.push(Line::from("[S]kip those, do the rest   [C]ancel"));
+            }
+        }
+    }
+    if let Some(e) = &tr.error {
+        lines.push(Line::styled(fit(e.clone()), t.popup_bad));
+    }
+    let r = centered(area, w, lines.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let block = bordered(t, true)
+        .title(Line::from(format!(" {} ", tr.verb)).centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+/// Shown at the bottom of F1 Help.
+const AUTHOR: &str = "Petr Draxler";
+const REPO: &str = "github.com/DrakTheDude/rusty-commander-releases";
+
+/// Paths under the home folder read better as `~/…`.
+fn tilde(s: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && s.contains(&h) => s.replacen(&h, "~", 1),
+        _ => s.to_string(),
+    }
+}
+
+/// Returns where the setting rows landed (one line each), for mouse hits.
+fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
+    let t = &app.theme;
+    let lw = Setting::ALL
+        .iter()
+        .map(|s| s.label().len())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, s) in Setting::ALL.iter().enumerate() {
+        let selected = i == st.selected;
+        let value = match (&st.editing, s) {
+            (Some(buf), s) if selected && s.is_typed() => format!("{buf}█"),
+            _ => app.setting_value(*s),
+        };
+        let marker = if selected { "›" } else { " " };
+        let line = if selected {
+            Line::styled(format!(" {marker} {:<lw$}  {value} ", s.label()), t.cursor)
+        } else {
+            Line::from(vec![
+                Span::styled(format!(" {marker} {:<lw$}  ", s.label()), t.popup_label),
+                Span::raw(format!("{value} ")),
+            ])
+        };
+        lines.push(line);
+    }
+    let sel = Setting::ALL[st.selected];
+    // Size the box by the settings and hints, not by a status or path that may be long.
+    let body_w = lines.iter().map(Line::width).max().unwrap_or(40);
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("   {}", sel.hint()), t.popup_label));
+    let keys = if st.editing.is_some() {
+        "   Enter save · Esc cancel"
+    } else {
+        "   ↑↓ choose · ←→/Enter change · Esc close"
+    };
+    lines.push(Line::styled(keys, t.popup_dim));
+    match (&app.store.broken, &st.status) {
+        (Some(why), _) => lines.push(Line::styled(format!("   ✗ {why}"), t.popup_bad)),
+        (None, Some((text, err))) => {
+            let text = tilde(text);
+            let style = if *err { t.popup_bad } else { t.popup_ok };
+            let mark = if *err { "✗" } else { "✓" };
+            lines.push(Line::styled(format!("   {mark} {text}"), style));
+        }
+        (None, None) => lines.push(Line::styled(
+            format!("   {}", tilde(&app.store.path.display().to_string())),
+            t.popup_dim,
+        )),
+    }
+    let hint_w = Setting::ALL
+        .iter()
+        .map(|s| s.hint().len() + 3)
+        .max()
+        .unwrap_or(0);
+    let w = body_w.max(hint_w).max(50) as u16 + 4;
+    let area = centered(f.area(), w, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    let block = bordered(t, true)
+        .title(Line::from(" Settings ").centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    let rows = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        Setting::ALL.len() as u16,
+    )
+    .intersection(area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    rows
+}
+
+fn draw_file_view(f: &mut Frame, fv: &crate::viewer::FileView, t: &Theme, max_out: &mut u16) {
+    let full = f.area();
+    let w = ((full.width as usize * 90) / 100)
+        .max(52)
+        .min(full.width as usize) as u16;
+    let h = ((full.height as usize * 86) / 100)
+        .max(14)
+        .min(full.height as usize) as u16;
+    let area = centered(full, w, h);
+    f.render_widget(Clear, area);
+
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(2);
+    let lines = fv.render_lines(inner_w, t);
+    let max_scroll = (lines.len() as u16).saturating_sub(inner_h);
+    *max_out = max_scroll;
+    let scroll = fv.scroll.min(max_scroll);
+
+    let title = format!(" F3 View · {} [{}] ", fv.title, fv.mode_badge());
+    let footer = if fv.is_markdown() {
+        " ↑↓/PgUp/PgDn scroll · M raw/md · W wrap · F4 edit · Esc close "
+    } else {
+        " ↑↓/PgUp/PgDn scroll · W wrap · F4 edit · Esc close "
+    };
+
+    let mut block = bordered(t, true)
+        .title(Line::styled(title, t.title_active))
+        .title_bottom(Line::styled(footer, t.dim).centered())
+        .style(t.panel)
+        .border_style(t.border_active);
+    if max_scroll > 0 {
+        let pct = ((scroll as usize * 100) / max_scroll as usize).min(100);
+        block = block.title(
+            Line::styled(format!(" ↑↓ {pct}% ({scroll}/{max_scroll}) "), t.label).right_aligned(),
+        );
+    }
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(t.panel)
+            .scroll((scroll, 0))
+            .block(block),
+        area,
+    );
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let [r] = Layout::horizontal([Constraint::Length(w.min(area.width))])
+        .flex(Flex::Center)
+        .areas(area);
+    let [r] = Layout::vertical([Constraint::Length(h.min(area.height))])
+        .flex(Flex::Center)
+        .areas(r);
+    r
+}
+
+/// For list popups (F2 sources, Alt+F8 history) returns where the rows landed and which
+/// entry the first row shows, for mouse hits.
+fn draw_popup(
+    f: &mut Frame,
+    popup: &Popup,
+    t: &Theme,
+    current: Source,
+    unavailable: &[Option<String>],
+    help_max: &mut u16,
+) -> Option<(Rect, usize)> {
+    let mut first_row: Option<usize> = None;
+    // Help scrolls when the terminal is shorter than it, and carries the about line.
+    let mut help_scroll: Option<u16> = None;
+    let (title, lines): (String, Vec<Line>) = match popup {
+        Popup::Settings(_) | Popup::Transfer(_) | Popup::FileView(_) => return None, // drawn by their own functions
+        Popup::Approve { approval, .. } => {
+            use crate::provider::sanitize;
+            let rem = approval.remaining().as_secs();
+            let title = format!(" Approve gated action · {rem}s ");
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" Action  ", t.popup_label),
+                    Span::styled(sanitize(&approval.summary), t.popup_warn),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Tool    ", t.popup_label),
+                    Span::raw(sanitize(&approval.tool_name)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Target  ", t.popup_label),
+                    Span::raw(sanitize(&approval.target_identity)),
+                ]),
+                Line::raw(""),
+            ];
+            let kw = approval
+                .normalized_args
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .max()
+                .unwrap_or(0);
+            for (k, v) in &approval.normalized_args {
+                let cut: String = sanitize(v).chars().take(60).collect();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("   {k:<kw$}  "), t.popup_label),
+                    Span::raw(cut),
+                ]));
+            }
+            if let Some(preview) = approval.content_preview(8) {
+                let lang =
+                    crate::highlight::Lang::detect(approval.preview_hint(), preview.lines().next());
+                let pop_bg = t.popup.bg.unwrap_or_default();
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(" Preview:", t.popup_label));
+                for raw in preview.lines() {
+                    let cut: String = if raw.chars().count() > 64 {
+                        raw.chars().take(63).chain(['…']).collect()
+                    } else {
+                        raw.to_string()
+                    };
+                    let mut spans = vec![Span::styled("   │ ", t.popup_dim)];
+                    if t.popup_dark {
+                        spans.extend(
+                            crate::highlight::highlight_line(&cut, lang, t.popup, t)
+                                .into_iter()
+                                .map(|mut s| {
+                                    s.style = s.style.bg(pop_bg);
+                                    s
+                                }),
+                        );
+                    } else {
+                        spans.push(Span::raw(cut));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+            if !approval.preconditions.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(" Preconditions:", t.popup_label));
+                for c in &approval.preconditions {
+                    let mark = if c.passed { "✓" } else { "✗" };
+                    let st = if c.passed { t.popup_ok } else { t.popup_bad };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("   {mark} "), st),
+                        Span::raw(format!("{}: {}", sanitize(&c.label), sanitize(&c.detail))),
+                    ]));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!(
+                    " Token: {} (single-use, TTL {}s)",
+                    approval.approval_id, rem
+                ),
+                t.popup_label,
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(" A ", t.armed),
+                Span::raw(" approve and run     "),
+                Span::styled(" D / Esc ", t.cursor),
+                Span::raw(" deny   (Enter ignored)"),
+            ]));
+            (title, lines)
+        }
+        Popup::Delete(plan) => {
+            let c = &plan.cost;
+            let count = |n: u64| {
+                // 4210 → "4,210": counts are read, not parsed.
+                let d = n.to_string();
+                let mut out = String::new();
+                for (i, ch) in d.chars().enumerate() {
+                    if i > 0 && (d.len() - i).is_multiple_of(3) {
+                        out.push(',');
+                    }
+                    out.push(ch);
+                }
+                out
+            };
+            let what = crate::provider::sanitize(&plan.what());
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::raw(" Delete "),
+                    Span::styled(what.clone(), t.popup_warn),
+                    Span::raw(if plan.roots.len() == 1 {
+                        " and everything in it?"
+                    } else {
+                        " and everything in them?"
+                    }),
+                ]),
+                Line::raw(""),
+            ];
+            let mut total = format!(
+                "   {} files · {} folders · {}",
+                count(c.files),
+                count(c.dirs),
+                crate::jobs::human_bytes(c.bytes)
+            );
+            if c.links > 0 {
+                let links = if c.links == 1 { "link" } else { "links" };
+                total.push_str(&format!(
+                    " · {} {links} (removed, not followed)",
+                    count(c.links)
+                ));
+            }
+            lines.push(Line::raw(total));
+            if !c.largest.is_empty() {
+                lines.push(Line::styled("   largest:", t.popup_label));
+                for (path, size) in &c.largest {
+                    let p: String = path.chars().take(56).collect();
+                    lines.push(Line::raw(format!(
+                        "     {p}  {}",
+                        crate::jobs::human_bytes(*size)
+                    )));
+                }
+            }
+            if let Some(parent) = plan.roots.first().and_then(|r| r.parent()) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!(
+                        "   in {}",
+                        crate::provider::sanitize(&parent.display().to_string())
+                    ),
+                    t.popup_label,
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(" D ", t.armed),
+                Span::raw(" deletes it all     Esc keeps it"),
+            ]));
+            ("Delete".into(), lines)
+        }
+        Popup::Help { scroll } => {
+            help_scroll = Some(*scroll);
+            (
+                "Help".into(),
+                [
+                    "Tab           switch panel",
+                    "Enter         open / run / execute command line (Services: logs)",
+                    "Backspace     up one level",
+                    "F2            choose what this panel shows",
+                    "F3            view file (syntax/Markdown/hex) or item info",
+                    "F4            edit: a file, a service override, a launcher copy",
+                    "F5..F8        actions; they change per panel and per item",
+                    "Insert        mark a row (Shift+arrows mark as they move);",
+                    "              + / - mark or unmark by pattern, * inverts, Esc clears.",
+                    "              F5 F6 F8 in Files act on everything marked",
+                    "F8 F8         destructive: first press arms (red),",
+                    "              the same key again acts, anything else cancels",
+                    "F9            layout: Split / Detail (live details) / Full",
+                    "cd <path>     go to a folder (Files)",
+                    "<cmd> Enter   run in your shell, in this folder",
+                    "bg <cmd>      run as a durable background job (survives Ctrl+Q; F2 → Jobs)",
+                    "Ctrl+R        re-read both panels",
+                    "F10           search: type to filter this panel; Enter keeps,",
+                    "              Esc clears (Esc again later clears a kept filter)",
+                    "Ctrl+T        switch skin",
+                    "Ctrl+F        find by name below this folder (*.rs works);",
+                    "              results stream in; Enter shows one in Files",
+                    "Ctrl+O        hide the panels: your shell; exit or Ctrl+D returns",
+                    "← → / Del     move cursor & edit text in input line (Ctrl+←/→ word, Home/End)",
+                    "Ctrl+V / Y    paste clipboard (or terminal Ctrl+Shift+V); copy input / Agent reply",
+                    "Ctrl+U / W    clear input line / delete previous word",
+                    "Ctrl+A        Ask Rusty about the selected item (opens Agent opposite)",
+                    "Ctrl+K        Agent: compact older tool payloads to free context window",
+                    "Ctrl+E Ctrl+X command or Agent prompt history back / forward; Alt+F8 list",
+                    "              (start a command with a space to keep it out)",
+                    "Ctrl+S        settings",
+                    "Ctrl+Q        quit",
+                    "Mouse         click selects, double click opens (as Enter),",
+                    "              right click is Esc; F-keys and ≡ Settings click too",
+                ]
+                .into_iter()
+                .map(Line::from)
+                .collect(),
+            )
+        }
+        Popup::Info { title, rows } => {
+            let kw = rows
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .max()
+                .unwrap_or(0);
+            (
+                title.clone(),
+                rows.iter()
+                    .map(|(k, v)| {
+                        Line::from(vec![
+                            Span::styled(format!("{k:<kw$}  "), t.popup_label),
+                            Span::raw(v.clone()),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        Popup::History { entries, selected } => {
+            // A window of 16 around the selection, newest at the bottom like a shell.
+            let end = (*selected + 8).max(16).min(entries.len());
+            let start = end.saturating_sub(16);
+            first_row = Some(start);
+            (
+                "History: Enter puts it in the command line".into(),
+                entries[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let shown: String = e.chars().take(70).collect();
+                        let line = Line::from(format!(" {shown} "));
+                        if start + i == *selected {
+                            line.style(t.cursor)
+                        } else {
+                            line
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Popup::Models { models, selected } => {
+            let end = (*selected + 8).max(16).min(models.len());
+            let start = end.saturating_sub(16);
+            first_row = Some(start);
+            (
+                "Pick LLM model (Enter selects)".into(),
+                models[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let shown: String = m.chars().take(60).collect();
+                        let line = Line::from(format!(" {shown:<32} "));
+                        if start + i == *selected {
+                            line.style(t.cursor)
+                        } else {
+                            line
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Popup::Source { selected } => {
+            first_row = Some(0);
+            (
+                "Show in this panel".into(),
+                Source::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let mark = if *s == current { "•" } else { " " };
+                        match unavailable.get(i).cloned().flatten() {
+                            // Greyed out, with the reason: the panel cannot work here.
+                            Some(why) => {
+                                // The full reason is one click away (top-bar badge); keep the
+                                // list narrow enough to stay on screen.
+                                let short: String = if why.chars().count() > 48 {
+                                    why.chars().take(47).chain(['…']).collect()
+                                } else {
+                                    why
+                                };
+                                if i == *selected {
+                                    Line::styled(
+                                        format!(" {mark} {:<14}{short}", s.label()),
+                                        t.cursor,
+                                    )
+                                } else {
+                                    Line::from(vec![
+                                        Span::styled(
+                                            format!(" {mark} {:<14}", s.label()),
+                                            t.popup_dim,
+                                        ),
+                                        Span::styled(short, t.popup_dim),
+                                    ])
+                                }
+                            }
+                            None => {
+                                let line = Line::from(format!(" {mark} {:<20}", s.label()));
+                                if i == *selected {
+                                    line.style(t.cursor)
+                                } else {
+                                    line
+                                }
+                            }
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    };
+    let w = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(10)
+        .max(title.chars().count() + 4) as u16
+        + 4;
+    let about = format!(
+        " rusty-commander {} · {AUTHOR} · {REPO} ",
+        env!("CARGO_PKG_VERSION")
+    );
+    let w = if help_scroll.is_some() {
+        w.max(about.chars().count() as u16 + 4)
+    } else {
+        w
+    };
+    let area = centered(f.area(), w, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    let mut block = bordered(t, true)
+        .title(Line::from(format!(" {title} ")).centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    let rows = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        lines.len() as u16,
+    )
+    .intersection(area);
+    let mut para = Paragraph::new(lines.clone());
+    if let Some(scroll) = help_scroll {
+        // Taller than the screen: scroll, and say so in the top border.
+        let room = area.height.saturating_sub(2);
+        let max = (lines.len() as u16).saturating_sub(room);
+        if max > 0 {
+            block = block
+                .title(Line::from(format!(" ↑↓ {}/{} ", scroll.min(max), max)).right_aligned());
+        }
+        *help_max = max;
+        para = para.scroll((scroll.min(max), 0));
+        block = block.title_bottom(Line::styled(about, t.popup_label).centered());
+    }
+    f.render_widget(para.block(block), area);
+    first_row.map(|first| (rows, first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn center_news_line_centers_action_text_and_tucks_cancel_hint_right() {
+        let t = Theme::ubuntu();
+        let content = vec![
+            Span::styled(" | ", t.news_accent),
+            Span::raw("Deleting PicoCalc"),
+            Span::raw("  4s"),
+        ];
+        let line = center_news_line(content, Some("Ctrl+C cancel "), 120, &t);
+        let s = line_text(&line);
+        assert_eq!(s.chars().count(), 120, "fills full bar width: {s:?}");
+        let start = s.find(" | Deleting PicoCalc").unwrap();
+        // Content is 24 chars wide; ideal centered start on 120 cols is (120 - 24) / 2 = 48.
+        assert_eq!(start, 48, "info text must sit dead-center: {s:?}");
+        assert!(
+            s.ends_with("Ctrl+C cancel "),
+            "hint stays flush right: {s:?}"
+        );
+    }
+
+    #[test]
+    fn hazard_gate_line_fills_width_with_angled_yellow_black_stripes_in_both_themes() {
+        for t in [Theme::ubuntu(), Theme::classic()] {
+            let line = hazard_gate_line("GATE PAUSED · delete_path", 80, &t);
+            let s = line_text(&line);
+            assert_eq!(s.chars().count(), 80, "fills exact width: {s:?}");
+            assert!(
+                s.contains("▛▗ GATE PAUSED · delete_path ▘▟"),
+                "full-height quadrant diagonals must frame the centered yellow band: {s:?}"
+            );
+            // Verify symmetric flanking stripes on both sides.
+            let banner_start = s.find(" GATE PAUSED").unwrap();
+            let left_chars = s[..banner_start].chars().count();
+            let right_chars = 80 - left_chars - " GATE PAUSED · delete_path ".chars().count();
+            assert!((left_chars as isize - right_chars as isize).abs() <= 1);
+            assert!(left_chars >= 4 && right_chars >= 4);
+            // Every span uses the semantic gate styles (yellow/black only).
+            for sp in &line.spans {
+                assert!(
+                    sp.style == t.gate_band || sp.style == t.gate_stripe,
+                    "unexpected style {:?} in {}",
+                    sp.style,
+                    t.name
+                );
+            }
+            // Narrow terminal still keeps visible diagonal flanks by clipping the label.
+            let narrow = line_text(&hazard_gate_line(
+                "APPROVAL GATE · very_long_tool_name · A approve · D/Esc deny",
+                32,
+                &t,
+            ));
+            assert_eq!(narrow.chars().count(), 32);
+            assert!(narrow.contains('▗') && narrow.contains('▘'), "{narrow:?}");
+        }
+    }
+}

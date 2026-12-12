@@ -181,13 +181,31 @@ display mode (auto / truecolor / 256-color / 16-color / ASCII), startup layout, 
 pace, hidden files, mouse support, headline ticker mode, copy/move confirmation, **LLM endpoint**,
 and **LLM model** (live arrow rotation across `/v1/models`).
 
-## Feedback
+## Build from source
 
-Petr Draxler <petrdraxler@gmail.com>
+Requires Rust stable (`edition = "2024"`, zero external C/OpenSSL dependencies):
+
+```bash
+git clone https://github.com/DrakTheDude/rusty-commander-releases.git
+cd rusty-commander-releases
+cargo build --release
+./target/release/rusty-commander
+```
+
+Run the test & lint suite:
+
+```bash
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Feedback & Contributing
+
+Built by **Petr Draxler**. Bug reports, feature ideas, and pull requests are welcome via
+[GitHub Issues](https://github.com/DrakTheDude/rusty-commander-releases/issues).
 
 ## License
 
-Free to use, at home or at work, and to pass on unmodified. It may not be sold, modified, or
-reverse engineered. See [LICENSE](LICENSE). Bundled open-source components keep their own
-licenses in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) (also installed under
-`/usr/share/doc/rusty-commander/`).
+MIT License — copyright (c) 2026 Petr Draxler. See [LICENSE](LICENSE). Bundled open-source
+dependencies keep their own licenses in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) (also
+installed under `/usr/share/doc/rusty-commander/`).

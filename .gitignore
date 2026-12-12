@@ -1,0 +1,6 @@
+/target
+# Downloaded or built packages and local GGUF weights never belong in the repo.
+*.deb
+/deb-*/
+*.gguf
+*.part

@@ -1,0 +1,50 @@
+[package]
+name = "rusty-commander"
+version = "1.7.2"
+edition = "2024"
+description = "Two-panel terminal workspace: files, durable jobs, apps, services, containers, kubernetes, network, processes, performance, local LLM agent"
+repository = "https://github.com/DrakTheDude/rusty-commander-releases"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = "0.4.45"
+libc = "0.2.191"
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+toml = "1.2.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# `cargo deb` (cargo-deb) builds the .deb; the release workflow runs it for amd64 and arm64.
+[package.metadata.deb]
+maintainer = "DrakTheDude <DrakTheDude@users.noreply.github.com>"
+copyright = "2026, Petr Draxler"
+section = "utils"
+priority = "optional"
+extended-description = "A Norton Commander style terminal workspace: menu bar, two panels, a live command line and an F-key bar. Panels show files, installed applications, systemd services, Docker containers, processes or a performance monitor, and the F-keys change to match. Destructive actions arm before they act, and results are checked afterwards."
+# Explicit, not $auto: dpkg-shlibdeps cannot see arm64 libraries on the amd64 build machine.
+# The release workflow builds on Ubuntu 22.04 and fails if a binary needs a glibc newer than
+# 2.35, so this line stays true. less is the pager for service and container logs.
+depends = "libc6 (>= 2.35), less"
+recommends = "sudo"
+# The same program under its old name: installing this one takes the old package's place.
+conflicts = "drax-commander"
+replaces = "drax-commander"
+provides = "drax-commander"
+suggests = "docker.io"
+assets = [
+    ["target/release/rusty-commander", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/rusty-commander/README.md", "644"],
+    # Notices the bundled MIT / Apache / Zlib / Unicode components require (cargo-about).
+    ["THIRD-PARTY-LICENSES", "usr/share/doc/rusty-commander/THIRD-PARTY-LICENSES", "644"],
+    # The launcher: lists it in app menus, and in its own Applications panel.
+    ["packaging/rusty-commander.desktop", "usr/share/applications/", "644"],
+]

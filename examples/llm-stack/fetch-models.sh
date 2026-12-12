@@ -3,7 +3,7 @@
 # fetch-models.sh — download GGUFs into stack/models/ via plain resumable curl
 #
 # Uses atomic .part downloads and plain HTTPS resolve/main (avoiding hf-xet
-# slowdowns; lesson carried forward from agent_drax/infra/fetch-models.sh).
+# Downloads GGUF weights reliably over HTTP/1.1 to avoid HTTP/2 CDN stalls.
 #
 # Usage:
 #   bash stack/fetch-models.sh qwen4      # Qwen4-35B-A3B UD-IQ4_XS (20.5 + 11.5 GB)

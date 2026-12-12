@@ -1,0 +1,740 @@
+//! Colours by *role*, not by value.
+//!
+//! Widgets ask for `theme.armed`, never for `Color::Red`. A new skin is a new constructor here;
+//! nothing downstream changes. Semantic roles keep their meaning in every skin: `ok` is healthy,
+//! `bad` and `armed` are danger, and the accent (borders, cursor) never signals state.
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::BorderType;
+
+/// Terminal color depth detected from `$TERM` / `$COLORTERM` / `$WT_SESSION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorCaps {
+    /// 24-bit RGB (`COLORTERM=truecolor|24bit`, Windows Terminal, Kitty, Ghostty, etc.).
+    TrueColor,
+    /// 256-color indexed palette (`TERM=*-256color`, tmux/screen/SSH without `COLORTERM`).
+    Color256,
+    /// 16-color basic ANSI (`TERM=linux`, `vt100`, `vt220`, serial/IPMI consoles).
+    Ansi16,
+}
+
+/// Terminal rendering capabilities used to pick safe palettes and glyphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermCaps {
+    pub colors: ColorCaps,
+    /// True on Linux virtual consoles (`TERM=linux`) and legacy VT/serial TTYs whose PSF
+    /// fonts lack Braille (`U+2800..`), eighth-block meters (`▏..▉`), `▓`, and quadrant blocks.
+    pub limited_font: bool,
+    /// True when pure 7-bit ASCII is requested (`--ascii`, `DisplayMode::Ascii`, or non-UTF-8 locale).
+    pub ascii: bool,
+}
+
+impl TermCaps {
+    pub const fn full() -> Self {
+        Self {
+            colors: ColorCaps::TrueColor,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    pub const fn linux_console() -> Self {
+        Self {
+            colors: ColorCaps::Ansi16,
+            limited_font: true,
+            ascii: false,
+        }
+    }
+
+    pub const fn ascii_console() -> Self {
+        Self {
+            colors: ColorCaps::Ansi16,
+            limited_font: true,
+            ascii: true,
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        if self.ascii {
+            "ASCII"
+        } else {
+            match (self.colors, self.limited_font) {
+                (ColorCaps::TrueColor, _) => "TrueColor",
+                (ColorCaps::Color256, _) => "256-color",
+                (ColorCaps::Ansi16, true) => "16-color VT",
+                (ColorCaps::Ansi16, false) => "16-color",
+            }
+        }
+    }
+
+    /// Resolve the effective capabilities given a configured/CLI `DisplayMode`.
+    pub fn resolve(self, mode: crate::config::DisplayMode) -> Self {
+        use crate::config::DisplayMode;
+        match mode {
+            DisplayMode::Auto => self,
+            DisplayMode::TrueColor => Self::full(),
+            DisplayMode::Color256 => Self {
+                colors: ColorCaps::Color256,
+                limited_font: false,
+                ascii: false,
+            },
+            DisplayMode::Ansi16 => Self::linux_console(),
+            DisplayMode::Ascii => Self::ascii_console(),
+        }
+    }
+
+    /// Detect capabilities from the current process environment (returns `full()` in unit tests
+    /// so test output stays deterministic regardless of the host's `$TERM`).
+    pub fn detect() -> Self {
+        if cfg!(test) {
+            return Self::full();
+        }
+        let locale = std::env::var("LC_ALL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("LC_CTYPE").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| std::env::var("LANG").ok().filter(|s| !s.trim().is_empty()));
+        Self::from_env_locale(
+            std::env::var("TERM").ok().as_deref(),
+            std::env::var("COLORTERM").ok().as_deref(),
+            std::env::var("TERM_PROGRAM").ok().as_deref(),
+            std::env::var_os("WT_SESSION").is_some(),
+            locale.as_deref(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn from_env(
+        term: Option<&str>,
+        colorterm: Option<&str>,
+        term_program: Option<&str>,
+        wt_session: bool,
+    ) -> Self {
+        Self::from_env_locale(term, colorterm, term_program, wt_session, None)
+    }
+
+    pub fn from_env_locale(
+        term: Option<&str>,
+        colorterm: Option<&str>,
+        term_program: Option<&str>,
+        wt_session: bool,
+        locale: Option<&str>,
+    ) -> Self {
+        let term_lc = term.unwrap_or("").trim().to_ascii_lowercase();
+        let ct_lc = colorterm.unwrap_or("").trim().to_ascii_lowercase();
+        let tp_lc = term_program.unwrap_or("").trim().to_ascii_lowercase();
+        let non_utf8_locale = locale
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|l| !l.to_ascii_lowercase().contains("utf"));
+
+        // Linux kernel VT (`tty1`..`tty6`) and serial/legacy VTs: 16 ANSI colors + limited PSF font.
+        let mut caps = if term_lc == "linux"
+            || term_lc == "dumb"
+            || term_lc == "cons25"
+            || term_lc == "ansi"
+            || term_lc.starts_with("vt1")
+            || term_lc.starts_with("vt2")
+            || term_lc.starts_with("vt5")
+        {
+            Self::linux_console()
+        } else if ct_lc == "truecolor"
+            || ct_lc == "24bit"
+            || wt_session
+            || term_lc.contains("direct")
+            || term_lc.contains("kitty")
+            || term_lc.contains("ghostty")
+            || term_lc.contains("wezterm")
+            || term_lc.contains("alacritty")
+            || matches!(
+                tp_lc.as_str(),
+                "iterm.app" | "wezterm" | "vscode" | "ghostty" | "alacritty" | "hyper"
+            )
+        {
+            Self::full()
+        } else if term_lc.contains("256color")
+            || term_lc.starts_with("xterm")
+            || term_lc.starts_with("screen")
+            || term_lc.starts_with("tmux")
+            || term_lc.starts_with("rxvt")
+        {
+            Self {
+                colors: ColorCaps::Color256,
+                limited_font: false,
+                ascii: false,
+            }
+        } else if term_lc.is_empty() {
+            Self::linux_console()
+        } else {
+            Self {
+                colors: ColorCaps::Ansi16,
+                limited_font: false,
+                ascii: false,
+            }
+        };
+
+        if non_utf8_locale {
+            caps.limited_font = true;
+            caps.ascii = true;
+        }
+        caps
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Theme {
+    pub name: &'static str,
+    /// The ground everything sits on. Matches the terminal's own background where we can.
+    pub ground: Style,
+    /// Panel body text.
+    pub panel: Style,
+    pub border: Style,
+    pub border_active: Style,
+    pub border_type: BorderType,
+    pub border_type_active: BorderType,
+    /// Panel title of the active panel.
+    pub title_active: Style,
+    /// Column titles.
+    pub header: Style,
+    /// The selected row in the active panel.
+    pub cursor: Style,
+    pub dir: Style,
+    pub exec: Style,
+    pub link: Style,
+    pub dim: Style,
+    /// Semantic state. Never reused as decoration.
+    pub ok: Style,
+    pub warn: Style,
+    pub bad: Style,
+    /// A destructive verb is armed: the row and its key both wear this.
+    pub armed: Style,
+    pub menu_bar: Style,
+    /// The news bar: running jobs and fresh verdicts.
+    pub news: Style,
+    pub news_accent: Style,
+    pub news_dim: Style,
+    /// Approval / delete gate attention bar: bold dark text on safety yellow, and diagonal yellow/black stripes.
+    pub gate_band: Style,
+    pub gate_stripe: Style,
+    /// A row with a job running on it: dimmed, ignores keys until the job lands.
+    pub busy: Style,
+    /// A marked row (Insert): bright yellow, as NC marked them.
+    pub marked: Style,
+    pub key_num: Style,
+    pub key_label: Style,
+    /// A key the current target cannot use (withheld, not offered then refused).
+    pub key_disabled: Style,
+    pub cmdline: Style,
+    pub message: Style,
+    pub error: Style,
+    pub popup: Style,
+    pub popup_border: Style,
+    /// Labels in key/value detail views on panels. Foreground only: sits on panel ground.
+    pub label: Style,
+    /// Foreground-only styles for popups (dark-friendly on Ubuntu, high-contrast on Classic's gray popup).
+    pub popup_label: Style,
+    pub popup_dim: Style,
+    pub popup_ok: Style,
+    pub popup_warn: Style,
+    pub popup_bad: Style,
+    /// IDE-style syntax highlighting roles (foreground only: inherit panel/popup ground).
+    pub syn_keyword: Style,
+    pub syn_string: Style,
+    pub syn_comment: Style,
+    pub syn_number: Style,
+    pub syn_type: Style,
+    pub syn_func: Style,
+    pub syn_var: Style,
+    /// Whether `popup` uses a dark background (safe for foreground-only syntax colors).
+    pub popup_dark: bool,
+    /// True on Linux virtual consoles (`TERM=linux`) whose PSF font lacks Braille & eighth-blocks.
+    pub limited_font: bool,
+    /// True when pure 7-bit ASCII output is enabled (`--ascii`, `DisplayMode::Ascii`, or `LANG=C`).
+    pub ascii: bool,
+}
+
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+impl Theme {
+    pub const ALL: [fn() -> Theme; 2] = [Theme::ubuntu, Theme::classic];
+
+    /// Look a skin up by name, adapted for the terminal's color depth and console font limits.
+    pub fn by_name_for(name: &str, caps: TermCaps) -> Option<Theme> {
+        if name.eq_ignore_ascii_case("Ubuntu") {
+            Some(Self::ubuntu_for(caps))
+        } else if name.eq_ignore_ascii_case("Classic") {
+            Some(Self::classic_for(caps))
+        } else {
+            None
+        }
+    }
+
+    /// Ubuntu skin adapted to the detected terminal capabilities (`TrueColor`, `Color256`, `Ansi16`).
+    pub fn ubuntu_for(caps: TermCaps) -> Self {
+        let mut t = match caps.colors {
+            ColorCaps::TrueColor => Self::ubuntu(),
+            ColorCaps::Color256 => Self::ubuntu_256(),
+            ColorCaps::Ansi16 => Self::ubuntu_ansi16(),
+        };
+        t.limited_font = caps.limited_font || caps.ascii;
+        t.ascii = caps.ascii;
+        if t.limited_font {
+            t.border_type = BorderType::Plain;
+            t.border_type_active = BorderType::Double;
+        }
+        t
+    }
+
+    /// Classic Norton Commander skin adapted for console font safety on `TERM=linux`.
+    pub fn classic_for(caps: TermCaps) -> Self {
+        let mut t = Self::classic();
+        t.limited_font = caps.limited_font || caps.ascii;
+        t.ascii = caps.ascii;
+        t
+    }
+
+    /// Render text safely for this theme's terminal font (`ascii` → 7-bit ASCII, `limited_font` → Linux VT PSF safe).
+    pub fn safe_text(&self, text: &str) -> String {
+        if self.ascii {
+            ascii_safe_text(text)
+        } else if self.limited_font {
+            console_safe_text(text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Ubuntu: the terminal's aubergine ground, orange rules, warm-grey keys. Truecolor.
+    pub fn ubuntu() -> Self {
+        let ground = rgb(0x300A24); // Ubuntu terminal background
+        let raised = rgb(0x3D1232); // bars and popups, one step up from the ground
+        let orange = rgb(0xE95420);
+        let ember = rgb(0x8C3A1E); // orange at rest: inactive rules
+        let text = rgb(0xEEEEEC);
+        let warm_grey = rgb(0xAEA79F);
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Ubuntu",
+            ground: on(text),
+            panel: on(text),
+            border: on(ember),
+            border_active: on(orange),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(orange)
+                .add_modifier(Modifier::BOLD),
+            header: on(orange).add_modifier(Modifier::BOLD),
+            cursor: Style::new().fg(rgb(0xFFFFFF)).bg(rgb(0x77216F)),
+            dir: on(rgb(0xFFFFFF)).add_modifier(Modifier::BOLD),
+            exec: on(rgb(0x8AE234)),
+            link: on(rgb(0x34E2E2)),
+            dim: on(rgb(0x8A7F86)),
+            ok: on(rgb(0x8AE234)),
+            warn: on(rgb(0xF6C343)),
+            bad: on(rgb(0xFF5F5F)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(rgb(0xC7162B))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(text).bg(raised),
+            news: Style::new().fg(text).bg(rgb(0x4A1A3E)),
+            news_accent: Style::new().fg(orange).bg(rgb(0x4A1A3E)),
+            news_dim: Style::new().fg(warm_grey).bg(rgb(0x4A1A3E)),
+            gate_band: Style::new()
+                .fg(rgb(0x1E1E1E))
+                .bg(rgb(0xF6C343))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(rgb(0xF6C343)).bg(rgb(0x1E1E1E)),
+            busy: on(rgb(0x8A7F86)).add_modifier(Modifier::ITALIC),
+            marked: on(rgb(0xFCE94F)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(warm_grey).bg(ground),
+            key_label: Style::new().fg(rgb(0x1E1E1E)).bg(warm_grey),
+            key_disabled: Style::new().fg(rgb(0x8A8580)).bg(rgb(0x5A5450)),
+            cmdline: on(text),
+            message: on(rgb(0x8AE234)),
+            error: on(rgb(0xFF5F5F)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(text).bg(raised),
+            popup_border: Style::new().fg(orange).bg(raised),
+            label: Style::new().fg(warm_grey),
+            popup_label: Style::new().fg(warm_grey),
+            popup_dim: Style::new().fg(rgb(0x9A8B95)),
+            popup_ok: Style::new().fg(rgb(0x8AE234)),
+            popup_warn: Style::new().fg(rgb(0xF6C343)).add_modifier(Modifier::BOLD),
+            popup_bad: Style::new().fg(rgb(0xFF5F5F)).add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new().fg(rgb(0xFF8AD8)).add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(rgb(0xA6E3A1)),
+            syn_comment: Style::new()
+                .fg(rgb(0x9A8B95))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(rgb(0xFAB387)),
+            syn_type: Style::new().fg(rgb(0x89DCEB)),
+            syn_func: Style::new().fg(rgb(0x89B4FA)),
+            syn_var: Style::new().fg(rgb(0xF9E2AF)),
+            popup_dark: true,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Ubuntu skin for 256-color terminals (`xterm-256color` / `tmux` / SSH without `COLORTERM`).
+    fn ubuntu_256() -> Self {
+        let ground = Color::Indexed(234); // deep dark charcoal
+        let raised = Color::Indexed(53); // rich aubergine bars & popups
+        let orange = Color::Indexed(202); // vivid Ubuntu orange
+        let ember = Color::Indexed(130); // muted burnt-orange inactive rules
+        let text = Color::Indexed(255);
+        let warm_grey = Color::Indexed(248);
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Ubuntu",
+            ground: on(text),
+            panel: on(text),
+            border: on(ember),
+            border_active: on(orange),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(Color::Indexed(255))
+                .bg(orange)
+                .add_modifier(Modifier::BOLD),
+            header: on(orange).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(Color::Indexed(255))
+                .bg(Color::Indexed(89))
+                .add_modifier(Modifier::BOLD),
+            dir: on(Color::Indexed(255)).add_modifier(Modifier::BOLD),
+            exec: on(Color::Indexed(113)),
+            link: on(Color::Indexed(80)),
+            dim: on(Color::Indexed(244)),
+            ok: on(Color::Indexed(113)),
+            warn: on(Color::Indexed(221)),
+            bad: on(Color::Indexed(203)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(Color::Indexed(255))
+                .bg(Color::Indexed(160))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(text).bg(raised),
+            news: Style::new().fg(text).bg(raised),
+            news_accent: Style::new().fg(orange).bg(raised).add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(warm_grey).bg(raised),
+            gate_band: Style::new()
+                .fg(Color::Indexed(234))
+                .bg(Color::Indexed(221))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::Indexed(221)).bg(Color::Indexed(234)),
+            busy: on(Color::Indexed(244)).add_modifier(Modifier::ITALIC),
+            marked: on(Color::Indexed(227)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(warm_grey).bg(ground),
+            key_label: Style::new().fg(Color::Indexed(234)).bg(warm_grey),
+            key_disabled: Style::new().fg(Color::Indexed(244)).bg(Color::Indexed(238)),
+            cmdline: on(text),
+            message: on(Color::Indexed(113)),
+            error: on(Color::Indexed(203)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(text).bg(raised),
+            popup_border: Style::new().fg(orange).bg(raised),
+            label: Style::new().fg(warm_grey),
+            popup_label: Style::new().fg(warm_grey),
+            popup_dim: Style::new().fg(Color::Indexed(245)),
+            popup_ok: Style::new().fg(Color::Indexed(113)),
+            popup_warn: Style::new()
+                .fg(Color::Indexed(221))
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(Color::Indexed(203))
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::Indexed(212))
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::Indexed(114)),
+            syn_comment: Style::new()
+                .fg(Color::Indexed(245))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(Color::Indexed(215)),
+            syn_type: Style::new().fg(Color::Indexed(117)),
+            syn_func: Style::new().fg(Color::Indexed(111)),
+            syn_var: Style::new().fg(Color::Indexed(223)),
+            popup_dark: true,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Ubuntu skin for 16-color Linux virtual consoles (`TERM=linux`, serial/IPMI/VM TTYs):
+    /// avoids `Color::Rgb` quantization collapse so menus, cursors, popups, and borders stay vivid.
+    fn ubuntu_ansi16() -> Self {
+        let ground = Color::Black;
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Ubuntu",
+            ground: on(Color::White),
+            panel: on(Color::White),
+            border: on(Color::Magenta),
+            border_active: on(Color::LightYellow),
+            border_type: BorderType::Plain,
+            border_type_active: BorderType::Double,
+            title_active: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            header: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+            dir: on(Color::White).add_modifier(Modifier::BOLD),
+            exec: on(Color::LightGreen),
+            link: on(Color::LightCyan),
+            dim: on(Color::Gray),
+            ok: on(Color::LightGreen),
+            warn: on(Color::LightYellow),
+            bad: on(Color::LightRed).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+            news: Style::new().fg(Color::White).bg(Color::Magenta),
+            news_accent: Style::new()
+                .fg(Color::LightYellow)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(Color::Gray).bg(Color::Magenta),
+            gate_band: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::Yellow).bg(Color::Black),
+            busy: on(Color::Gray),
+            marked: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(Color::LightYellow).bg(Color::Black),
+            key_label: Style::new().fg(Color::Black).bg(Color::Gray),
+            key_disabled: Style::new().fg(Color::DarkGray).bg(Color::Black),
+            cmdline: on(Color::White),
+            message: on(Color::LightGreen),
+            error: on(Color::LightRed).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(Color::White).bg(Color::Black),
+            popup_border: Style::new().fg(Color::LightYellow).bg(Color::Black),
+            label: Style::new().fg(Color::LightYellow),
+            popup_label: Style::new().fg(Color::LightYellow),
+            popup_dim: Style::new().fg(Color::Gray),
+            popup_ok: Style::new().fg(Color::LightGreen),
+            popup_warn: Style::new()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::LightGreen),
+            syn_comment: Style::new().fg(Color::Gray),
+            syn_number: Style::new().fg(Color::LightYellow),
+            syn_type: Style::new().fg(Color::LightCyan),
+            syn_func: Style::new().fg(Color::LightBlue),
+            syn_var: Style::new().fg(Color::White),
+            popup_dark: true,
+            limited_font: true,
+            ascii: false,
+        }
+    }
+
+    /// The Norton Commander look: 16 colours, blue ground, bright cyan & gold-yellow on blue.
+    pub fn classic() -> Self {
+        let ground = Color::Blue;
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Classic",
+            ground: on(Color::LightCyan),
+            panel: on(Color::LightCyan),
+            border: on(Color::LightCyan),
+            border_active: on(Color::White),
+            border_type: BorderType::Double,
+            border_type_active: BorderType::Double,
+            title_active: Style::new().fg(Color::Black).bg(Color::Cyan),
+            header: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            cursor: Style::new().fg(Color::Black).bg(Color::Cyan),
+            dir: on(Color::White).add_modifier(Modifier::BOLD),
+            exec: on(Color::LightGreen),
+            link: on(Color::White),
+            dim: on(Color::Gray),
+            ok: on(Color::LightGreen),
+            warn: on(Color::LightYellow),
+            bad: on(Color::LightRed).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(Color::Black).bg(Color::Cyan),
+            news: Style::new().fg(Color::White).bg(Color::Black),
+            // White, as the active borders and section headers: yellow means "marked" here.
+            news_accent: Style::new().fg(Color::White).bg(Color::Black),
+            news_dim: Style::new().fg(Color::Gray).bg(Color::Black),
+            gate_band: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::LightYellow).bg(Color::Black),
+            busy: on(Color::Gray).add_modifier(Modifier::ITALIC),
+            marked: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(Color::White).bg(Color::Black),
+            key_label: Style::new().fg(Color::Black).bg(Color::Cyan),
+            key_disabled: Style::new().fg(Color::DarkGray).bg(Color::Cyan),
+            cmdline: Style::new().fg(Color::Gray).bg(Color::Black),
+            message: Style::new().fg(Color::LightGreen).bg(Color::Black),
+            error: Style::new()
+                .fg(Color::LightRed)
+                .bg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(Color::Black).bg(Color::Gray),
+            popup_border: Style::new().fg(Color::White).bg(Color::Gray),
+            label: Style::new().fg(Color::LightYellow),
+            popup_label: Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(Color::DarkGray),
+            popup_ok: Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            popup_warn: Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
+            popup_bad: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::LightGreen),
+            syn_comment: Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(Color::LightYellow),
+            syn_type: Style::new().fg(Color::LightCyan),
+            syn_func: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            syn_var: Style::new().fg(Color::LightYellow),
+            popup_dark: false,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+}
+
+/// Pure 7-bit ASCII fallback for serial lines, IPMI SOL, non-UTF-8 (`LANG=C`) locales, or `--ascii`.
+pub fn ascii_safe_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '█' => out.push('#'),
+            '▓' | '▒' | '▍' | '▌' | '▋' | '▊' | '▉' => out.push('='),
+            '░' | '▏' | '▎' => out.push('.'),
+            '─' | '═' | '—' | '–' => out.push('-'),
+            '│' | '║' => out.push('|'),
+            '┌' | '┐' | '└' | '┘' | '╔' | '╗' | '╚' | '╝' | '╭' | '╮' | '╰' | '╯' => {
+                out.push('+')
+            }
+            '●' | '✓' => out.push('*'),
+            '○' | '·' | '•' => out.push('.'),
+            '✗' | '×' => out.push('x'),
+            '≡' => out.push('='),
+            '►' | '»' | '▸' => out.push('>'),
+            '◄' => out.push('<'),
+            '→' => out.push_str("->"),
+            '←' => out.push_str("<-"),
+            '↑' => out.push('^'),
+            '↓' => out.push('v'),
+            '…' => out.push_str("..."),
+            '°' => out.push(' '),
+            '≥' => out.push_str(">="),
+            '▗' | '▛' | '▘' | '▟' => out.push('/'),
+            other if other.is_ascii() => out.push(other),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Replace glyphs missing from Linux kernel console PSF fonts (`Lat15-Fixed16` / `Uni2-Fixed16`)
+/// with clean equivalents that exist in every Linux VT font (`█`, `▒`, `░`, ASCII).
+pub fn console_safe_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '▓' => '▒',
+            '▍' | '▌' | '▋' | '▊' | '▉' => '▒',
+            '▏' | '▎' => '░',
+            '►' | '»' | '▸' => '>',
+            '◄' => '<',
+            '✓' => '*',
+            '✗' => '×',
+            '○' => '·',
+            '▗' | '▛' | '▘' | '▟' => '/',
+            other => other,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_theme_avoids_low_contrast_dark_gray_and_muddy_yellow_on_blue() {
+        let t = Theme::classic();
+        assert_eq!(t.ground.bg, Some(Color::Blue));
+        assert_ne!(
+            t.dim.fg,
+            Some(Color::DarkGray),
+            "DarkGray on Blue is unreadable in Classic mode"
+        );
+        assert_eq!(t.header.fg, Some(Color::LightYellow));
+        assert_eq!(t.warn.fg, Some(Color::LightYellow));
+        assert_eq!(t.label.fg, Some(Color::LightYellow));
+        // Classic popups have a light gray background, so popup_label must contrast cleanly.
+        assert!(!t.popup_dark);
+        assert_ne!(t.popup_label.fg, t.label.fg);
+        assert_eq!(t.popup_label.fg, Some(Color::Blue));
+    }
+
+    #[test]
+    fn detects_linux_console_256color_and_truecolor_and_adapts_ubuntu_palette() {
+        let vt = TermCaps::from_env(Some("linux"), None, None, false);
+        assert_eq!(vt.colors, ColorCaps::Ansi16);
+        assert!(vt.limited_font);
+
+        let ssh = TermCaps::from_env(Some("xterm-256color"), None, None, false);
+        assert_eq!(ssh.colors, ColorCaps::Color256);
+        assert!(!ssh.limited_font);
+
+        let tc = TermCaps::from_env(Some("xterm-256color"), Some("truecolor"), None, false);
+        assert_eq!(tc.colors, ColorCaps::TrueColor);
+        assert!(!tc.limited_font);
+
+        let wt = TermCaps::from_env(Some("xterm-256color"), None, None, true);
+        assert_eq!(wt.colors, ColorCaps::TrueColor);
+
+        // Ubuntu on Linux VT uses only 16-color ANSI roles, visible cursor/menu bg, and limited_font.
+        let u_vt = Theme::by_name_for("Ubuntu", vt).unwrap();
+        assert!(u_vt.limited_font);
+        assert_eq!(u_vt.ground.bg, Some(Color::Black));
+        assert_eq!(u_vt.cursor.bg, Some(Color::Magenta));
+        assert_eq!(u_vt.menu_bar.bg, Some(Color::Magenta));
+        assert_eq!(u_vt.border_active.fg, Some(Color::LightYellow));
+        assert_eq!(u_vt.border_type, BorderType::Plain);
+        assert_eq!(u_vt.border_type_active, BorderType::Double);
+
+        // Ubuntu on 256-color uses Indexed colors (never RGB).
+        let u_256 = Theme::by_name_for("Ubuntu", ssh).unwrap();
+        assert!(!u_256.limited_font);
+        assert!(matches!(u_256.ground.bg, Some(Color::Indexed(_))));
+        assert!(matches!(u_256.cursor.bg, Some(Color::Indexed(_))));
+        assert_ne!(u_256.ground.bg, u_256.cursor.bg);
+
+        // Console glyph sanitizer strips glyphs absent from Lat15-Fixed16 / Uni2-Fixed16.
+        assert_eq!(console_safe_text("░▒▓ CPU ▓▒░"), "░▒▒ CPU ▒▒░");
+        assert_eq!(console_safe_text("██▌▏  ►UP--DIR◄"), "██▒░  >UP--DIR<");
+
+        // Non-UTF-8 locale (`LANG=C` / `POSIX`) automatically engages pure ASCII mode.
+        let c_loc = TermCaps::from_env_locale(Some("xterm-256color"), None, None, false, Some("C"));
+        assert!(c_loc.ascii && c_loc.limited_font);
+        let u_ascii = Theme::by_name_for("Ubuntu", c_loc).unwrap();
+        assert!(u_ascii.ascii);
+        assert_eq!(u_ascii.safe_text("░▒▓ CPU → 50% ▓▒░"), ".== CPU -> 50% ==.");
+    }
+}
