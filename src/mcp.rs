@@ -779,6 +779,7 @@ pub fn run_mcp_server() -> Result<()> {
         left_summary: format!("Files ({})", cwd.display()),
         right_summary: "headless --mcp-server".into(),
         active_side: 0,
+        use_trash: false,
         caps: crate::caps::Caps::default(),
         llm: tools::LlmStatusCtx::default(),
     };
@@ -813,6 +814,7 @@ mod tests {
             left_summary: "Files".into(),
             right_summary: "Agent".into(),
             active_side: 0,
+            use_trash: false,
             caps: crate::caps::Caps::default(),
             llm: tools::LlmStatusCtx::default(),
         }
@@ -851,7 +853,7 @@ mod tests {
         .unwrap();
         let list: Value = serde_json::from_str(&list_raw).unwrap();
         let tools_arr = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 17);
+        assert_eq!(tools_arr.len(), 20);
         for t in tools_arr {
             let name = t["name"].as_str().unwrap();
             assert_eq!(

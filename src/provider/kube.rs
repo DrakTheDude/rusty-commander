@@ -1823,7 +1823,7 @@ impl Provider for KubeProvider {
     }
 }
 
-fn parse_secondary_resources_json(
+pub fn parse_secondary_resources_json(
     raw: &str,
 ) -> (
     Vec<KubeCronJob>,

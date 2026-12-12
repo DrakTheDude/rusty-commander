@@ -222,6 +222,34 @@ pub fn evaluate_with_mcp(
                 },
             }
         }
+        "search_file_content" => {
+            let Some(query) = str_arg("query") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "search_file_content requires `query`".into(),
+                    target_identity: None,
+                };
+            };
+            let root = match str_arg("path") {
+                Some(p) => resolve_path(&p, &ctx.default_dir),
+                None => ctx.default_dir.clone(),
+            };
+            let glob = str_arg("glob");
+            let case_sensitive = bool_arg("case_sensitive", false);
+            let max_matches = usize_arg("max_matches", 30, 1, 50);
+            GateDecision::AllowReadOnly {
+                tool_name: tool_name.into(),
+                target_identity: format!("{} ({})", root.display(), sanitize(&query)),
+                plan: ReadOnlyPlan::SearchFileContent {
+                    root,
+                    query,
+                    glob,
+                    case_sensitive,
+                    max_matches,
+                },
+            }
+        }
         "read_file" => {
             let Some(raw_p) = str_arg("path") else {
                 return GateDecision::Deny {
@@ -315,10 +343,24 @@ pub fn evaluate_with_mcp(
         }
         "list_containers" => {
             let all = bool_arg("all", false);
+            let view = str_arg("view")
+                .unwrap_or_else(|| "containers".into())
+                .to_ascii_lowercase();
+            if !matches!(view.as_str(), "containers" | "images" | "volumes") {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: format!(
+                        "view must be containers, images, or volumes (got `{}`)",
+                        sanitize(&view)
+                    ),
+                    target_identity: None,
+                };
+            }
             GateDecision::AllowReadOnly {
                 tool_name: tool_name.into(),
-                target_identity: format!("docker:all={all}"),
-                plan: ReadOnlyPlan::ListContainers { all },
+                target_identity: format!("docker:{view}:all={all}"),
+                plan: ReadOnlyPlan::ListContainers { all, view },
             }
         }
         "tail_container_logs" => {
@@ -408,7 +450,16 @@ pub fn evaluate_with_mcp(
                 .to_ascii_lowercase();
             if !matches!(
                 kind.as_str(),
-                "all" | "deployments" | "statefulsets" | "daemonsets" | "pods" | "namespaces"
+                "all"
+                    | "deployments"
+                    | "statefulsets"
+                    | "daemonsets"
+                    | "cronjobs"
+                    | "services"
+                    | "ingresses"
+                    | "configmaps"
+                    | "pods"
+                    | "namespaces"
             ) {
                 return GateDecision::Deny {
                     tool_name: tool_name.into(),
@@ -483,6 +534,64 @@ pub fn evaluate_with_mcp(
                     pod,
                     lines,
                     previous,
+                },
+            }
+        }
+        "list_durable_jobs" => {
+            let job_id = str_arg("job_id");
+            let log_lines = usize_arg("log_lines", 40, 1, 100);
+            GateDecision::AllowReadOnly {
+                tool_name: tool_name.into(),
+                target_identity: job_id
+                    .as_deref()
+                    .map(|id| format!("job:{}", sanitize(id)))
+                    .unwrap_or_else(|| "jobs:all".into()),
+                plan: ReadOnlyPlan::ListDurableJobs { job_id, log_lines },
+            }
+        }
+        "inspect_archive" => {
+            let Some(raw_p) = str_arg("path") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "inspect_archive requires `path`".into(),
+                    target_identity: None,
+                };
+            };
+            let archive_path = resolve_path(&raw_p, &ctx.default_dir);
+            let Some(kind) = crate::archive::detect_archive(&archive_path) else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: format!(
+                        "`{}` is not a supported archive (.tar*, .zip, .deb)",
+                        sanitize(&archive_path.display().to_string())
+                    ),
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            };
+            let subdir = str_arg("subdir")
+                .map(|s| s.trim_matches('/').to_string())
+                .unwrap_or_default();
+            let member = str_arg("member");
+            if let Some(m) = &member
+                && crate::archive::clean_member_path(m).is_none()
+            {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: format!("unsafe archive member path `{}`", sanitize(m)),
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            }
+            GateDecision::AllowReadOnly {
+                tool_name: tool_name.into(),
+                target_identity: archive_path.display().to_string(),
+                plan: ReadOnlyPlan::InspectArchive {
+                    archive_path,
+                    kind,
+                    subdir,
+                    member,
                 },
             }
         }
@@ -1261,10 +1370,19 @@ pub fn evaluate_with_mcp(
             } else {
                 format!("{} files, {} dirs, {size_str}", cost.files, cost.dirs)
             };
+            let use_trash = bool_arg("use_trash", ctx.use_trash);
             let mut normalized_args = vec![
                 ("path".into(), path.display().to_string()),
                 ("kind".into(), kind.into()),
                 ("scope".into(), scope.clone()),
+                (
+                    "mode".into(),
+                    if use_trash {
+                        "XDG Trash (recoverable)".into()
+                    } else {
+                        "permanent delete".into()
+                    },
+                ),
             ];
             if !cost.largest.is_empty() {
                 let top = cost
@@ -1280,7 +1398,8 @@ pub fn evaluate_with_mcp(
                 tool_call_id: tool_call_id.to_string(),
                 tool_name: tool_name.into(),
                 summary: format!(
-                    "Delete {} {} ({scope})",
+                    "{} {} {} ({scope})",
+                    if use_trash { "Trash" } else { "Delete" },
                     if is_real_dir { "folder" } else { kind },
                     sanitize(&path.display().to_string())
                 ),
@@ -1303,7 +1422,236 @@ pub fn evaluate_with_mcp(
                 action: GatedAction::DeletePath {
                     path,
                     recursive,
+                    use_trash,
                     cost,
+                },
+            })
+        }
+
+        "chmod_path" => {
+            let Some(raw_p) = str_arg("path") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "chmod_path requires `path`".into(),
+                    target_identity: None,
+                };
+            };
+            let Some(mode_spec) = str_arg("mode") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "chmod_path requires `mode`".into(),
+                    target_identity: None,
+                };
+            };
+            let path = resolve_path(&raw_p, &ctx.default_dir);
+            if let Some(why) = protected_path_reason(&path) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "PROTECTED_TARGET",
+                    reason: why,
+                    target_identity: Some(path.display().to_string()),
+                };
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "NOT_FOUND",
+                    reason: format!("path does not exist: {}", path.display()),
+                    target_identity: Some(path.display().to_string()),
+                };
+            };
+            if meta.file_type().is_symlink() {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "PROTECTED_TARGET",
+                    reason: "chmod_path refuses to operate on symlinks directly".into(),
+                    target_identity: Some(path.display().to_string()),
+                };
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let current_mode = meta.permissions().mode() & 0o7777;
+            let target_mode = match crate::provider::files::parse_chmod_spec(&mode_spec, current_mode)
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    return GateDecision::Deny {
+                        tool_name: tool_name.into(),
+                        code: "INVALID_ARGUMENTS",
+                        reason: format!("{e:#}"),
+                        target_identity: Some(path.display().to_string()),
+                    };
+                }
+            };
+            GateDecision::RequireApproval(PendingApproval {
+                approval_id: next_approval_id(),
+                tool_call_id: tool_call_id.to_string(),
+                tool_name: tool_name.into(),
+                summary: format!(
+                    "chmod {:04o} -> {:04o} on {}",
+                    current_mode,
+                    target_mode,
+                    sanitize(&path.display().to_string())
+                ),
+                target_identity: path.display().to_string(),
+                normalized_args: vec![
+                    ("path".into(), path.display().to_string()),
+                    ("spec".into(), mode_spec.clone()),
+                    ("current".into(), format!("{:04o}", current_mode)),
+                    ("target".into(), format!("{:04o}", target_mode)),
+                ],
+                preconditions: vec![ClaimCheck {
+                    label: "Target exists, is non-symlink & non-system path".into(),
+                    passed: true,
+                    detail: format!("current mode {:04o}", current_mode),
+                }],
+                created_at: Instant::now(),
+                ttl: APPROVAL_TTL,
+                action: GatedAction::ChmodPath {
+                    path,
+                    spec: mode_spec,
+                    target_mode,
+                },
+            })
+        }
+
+        "extract_archive" => {
+            let Some(raw_arch) = str_arg("archive_path") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "extract_archive requires `archive_path`".into(),
+                    target_identity: None,
+                };
+            };
+            let Some(member) = str_arg("member") else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: "extract_archive requires `member`".into(),
+                    target_identity: None,
+                };
+            };
+            let Some((clean_member, _)) = crate::archive::clean_member_path(&member) else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "PROTECTED_TARGET",
+                    reason: format!(
+                        "unsafe archive member path `{}` (Zip-Slip blocked)",
+                        sanitize(&member)
+                    ),
+                    target_identity: None,
+                };
+            };
+            let archive_path = resolve_path(&raw_arch, &ctx.default_dir);
+            let Some(kind) = crate::archive::detect_archive(&archive_path) else {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "INVALID_ARGUMENTS",
+                    reason: format!(
+                        "`{}` is not a supported archive (.tar*, .zip, .deb)",
+                        sanitize(&archive_path.display().to_string())
+                    ),
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            };
+            if !archive_path.is_file() {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "NOT_FOUND",
+                    reason: format!("archive does not exist: {}", archive_path.display()),
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            }
+            let dest_dir = match str_arg("destination_dir") {
+                Some(d) => resolve_path(&d, &ctx.default_dir),
+                None => ctx.default_dir.clone(),
+            };
+            if let Some(why) = protected_path_reason(&dest_dir) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "PROTECTED_TARGET",
+                    reason: why,
+                    target_identity: Some(dest_dir.display().to_string()),
+                };
+            }
+            if !dest_dir.is_dir() {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "NOT_FOUND",
+                    reason: format!(
+                        "destination_dir is not an existing directory: {}",
+                        dest_dir.display()
+                    ),
+                    target_identity: Some(dest_dir.display().to_string()),
+                };
+            }
+            let entries = match crate::archive::list_entries(&archive_path, kind) {
+                Ok(e) => e,
+                Err(e) => {
+                    return GateDecision::Deny {
+                        tool_name: tool_name.into(),
+                        code: "INVALID_ARGUMENTS",
+                        reason: format!("cannot inspect archive: {e:#}"),
+                        target_identity: Some(archive_path.display().to_string()),
+                    };
+                }
+            };
+            let (raw_member, is_dir) =
+                if let Some(exact) = entries.iter().find(|e| e.path == clean_member) {
+                    (exact.raw_path.clone(), exact.is_dir)
+                } else if entries
+                    .iter()
+                    .any(|e| e.path.starts_with(&format!("{clean_member}/")))
+                {
+                    let raw = if entries.iter().any(|e| e.raw_path.starts_with("./")) {
+                        format!("./{clean_member}")
+                    } else {
+                        clean_member.clone()
+                    };
+                    (raw, true)
+                } else {
+                    return GateDecision::Deny {
+                        tool_name: tool_name.into(),
+                        code: "NOT_FOUND",
+                        reason: format!("member `{}` not found in archive", sanitize(&clean_member)),
+                        target_identity: Some(archive_path.display().to_string()),
+                    };
+                };
+            GateDecision::RequireApproval(PendingApproval {
+                approval_id: next_approval_id(),
+                tool_call_id: tool_call_id.to_string(),
+                tool_name: tool_name.into(),
+                summary: format!(
+                    "Extract `{}` from {} → {}",
+                    sanitize(&clean_member),
+                    sanitize(&archive_path.display().to_string()),
+                    sanitize(&dest_dir.display().to_string())
+                ),
+                target_identity: dest_dir.display().to_string(),
+                normalized_args: vec![
+                    ("archive".into(), archive_path.display().to_string()),
+                    ("member".into(), clean_member),
+                    (
+                        "kind".into(),
+                        if is_dir { "folder".into() } else { "file".into() },
+                    ),
+                    ("dest".into(), dest_dir.display().to_string()),
+                ],
+                preconditions: vec![ClaimCheck {
+                    label: "Archive member verified & Zip-Slip clean".into(),
+                    passed: true,
+                    detail: format!("{} -> {}", raw_member, dest_dir.display()),
+                }],
+                created_at: Instant::now(),
+                ttl: APPROVAL_TTL,
+                action: GatedAction::ExtractArchive {
+                    archive_path,
+                    kind,
+                    raw_member,
+                    is_dir,
+                    dest_dir,
                 },
             })
         }

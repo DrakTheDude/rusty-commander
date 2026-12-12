@@ -2368,6 +2368,7 @@ mod tests {
             left_summary: "Files".into(),
             right_summary: "Agent".into(),
             active_side: 1,
+            use_trash: false,
             caps: crate::caps::Caps {
                 sudo: crate::caps::Cap::Unknown,
                 systemd: crate::caps::Cap::Unknown,

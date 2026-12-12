@@ -519,6 +519,7 @@ pub fn execute_approved(
         GatedAction::DeletePath {
             path,
             recursive,
+            use_trash,
             cost,
         } => {
             if let Some(why) = protected_path_reason(path) {
@@ -570,7 +571,15 @@ pub fn execute_approved(
                     postconditions: vec![],
                 };
             }
-            let del_res = if !*recursive {
+            let del_res = if *use_trash {
+                crate::provider::files::move_to_trash(path).map(|dest| {
+                    format!(
+                        "Trashed {} → {}",
+                        sanitize(&path.display().to_string()),
+                        sanitize(&dest.display().to_string())
+                    )
+                })
+            } else if !*recursive {
                 fs::remove_file(path)
                     .map(|()| format!("Deleted {}", sanitize(&path.display().to_string())))
                     .map_err(anyhow::Error::from)
@@ -622,6 +631,125 @@ pub fn execute_approved(
                         passed: is_not_found(&fs::symlink_metadata(path)),
                         detail: path.display().to_string(),
                     }],
+                },
+            }
+        }
+
+        GatedAction::ChmodPath {
+            path,
+            spec,
+            target_mode,
+        } => {
+            if let Some(why) = protected_path_reason(path) {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: why.clone(),
+                    result_json:
+                        json!({"status": "denied", "code": "PROTECTED_TARGET", "reason": why})
+                            .to_string(),
+                    postconditions: vec![],
+                };
+            }
+            match crate::provider::files::apply_chmod(path, spec) {
+                Ok(msg) => {
+                    let claim = ClaimCheck {
+                        label: format!("Mode verified as {:04o} on disk", target_mode),
+                        passed: true,
+                        detail: path.display().to_string(),
+                    };
+                    ToolExecution {
+                        ok: true,
+                        mutated: true,
+                        summary: format!("{msg} (verified)"),
+                        result_json: json!({
+                            "status": "ok",
+                            "path": path.display().to_string(),
+                            "mode": format!("{:04o}", target_mode),
+                            "verified": true,
+                        })
+                        .to_string(),
+                        postconditions: vec![claim],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("chmod failed: {e:#}"),
+                    result_json: json!({
+                        "status": "error",
+                        "path": path.display().to_string(),
+                        "error": format!("{e:#}"),
+                    })
+                    .to_string(),
+                    postconditions: vec![],
+                },
+            }
+        }
+
+        GatedAction::ExtractArchive {
+            archive_path,
+            kind,
+            raw_member,
+            is_dir,
+            dest_dir,
+        } => {
+            if let Some(why) = protected_path_reason(dest_dir) {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: why.clone(),
+                    result_json:
+                        json!({"status": "denied", "code": "PROTECTED_TARGET", "reason": why})
+                            .to_string(),
+                    postconditions: vec![],
+                };
+            }
+            match crate::archive::extract_member_to_dir(
+                archive_path,
+                *kind,
+                raw_member,
+                *is_dir,
+                dest_dir,
+            ) {
+                Ok(msg) => {
+                    let clean = crate::archive::clean_member_path(raw_member)
+                        .map(|(c, _)| c)
+                        .unwrap_or_else(|| raw_member.clone());
+                    let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+                    let expected = dest_dir.join(leaf);
+                    let verified = fs::symlink_metadata(&expected).is_ok();
+                    let claim = ClaimCheck {
+                        label: "Extracted output verified on disk".into(),
+                        passed: verified,
+                        detail: expected.display().to_string(),
+                    };
+                    ToolExecution {
+                        ok: verified,
+                        mutated: true,
+                        summary: format!("{msg} (verified={verified})"),
+                        result_json: json!({
+                            "status": if verified { "ok" } else { "verification_failed" },
+                            "archive": archive_path.display().to_string(),
+                            "member": clean,
+                            "extracted_path": expected.display().to_string(),
+                            "verified": verified,
+                        })
+                        .to_string(),
+                        postconditions: vec![claim],
+                    }
+                }
+                Err(e) => ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: format!("extract failed: {e:#}"),
+                    result_json: json!({
+                        "status": "error",
+                        "archive": archive_path.display().to_string(),
+                        "error": format!("{e:#}"),
+                    })
+                    .to_string(),
+                    postconditions: vec![],
                 },
             }
         }
@@ -714,7 +842,10 @@ pub fn execute_approved(
                 path: PathBuf::from("/"),
             });
             let gpu = execute_read_only(ReadOnlyPlan::GpuStatus);
-            let containers = execute_read_only(ReadOnlyPlan::ListContainers { all: true });
+            let containers = execute_read_only(ReadOnlyPlan::ListContainers {
+                all: true,
+                view: "containers".into(),
+            });
             let procs = execute_read_only(ReadOnlyPlan::ListProcesses {
                 sort_by: "mem".into(),
                 limit: 10,

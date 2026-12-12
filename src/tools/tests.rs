@@ -14,6 +14,7 @@ fn test_ctx(dir: &Path) -> WorkspaceCtx {
         left_summary: format!("Files at {}", dir.display()),
         right_summary: "Agent".into(),
         active_side: 1,
+        use_trash: false,
         caps: Caps {
             sudo: Cap::Ok("test".into()),
             systemd: Cap::Ok("test".into()),
@@ -307,16 +308,24 @@ fn get_llm_status_reports_active_model_and_live_server_models() {
 }
 
 #[test]
-fn tool_registry_exposes_all_30_tools_with_matching_tiers() {
+fn tool_registry_exposes_all_35_tools_with_matching_tiers() {
     let schemas = tool_schemas();
-    assert_eq!(schemas.len(), 30);
+    assert_eq!(schemas.len(), 35);
+    let mut ro = 0usize;
+    let mut gated = 0usize;
     for s in &schemas {
         let name = s
             .pointer("/function/name")
             .and_then(|v| v.as_str())
             .expect("tool name");
-        assert_ne!(tier_of(name), Tier::Denied, "tool {name} missing tier");
+        match tier_of(name) {
+            Tier::ReadOnly => ro += 1,
+            Tier::Gated => gated += 1,
+            Tier::Denied => panic!("tool {name} missing tier"),
+        }
     }
+    assert_eq!(ro, 20);
+    assert_eq!(gated, 15);
 }
 
 #[test]
@@ -955,4 +964,148 @@ fn write_cap_ambiguous_edit_overwrite_guard_and_pid_protection() {
     assert!(protected_pid_reason(1).is_some());
     assert!(protected_pid_reason(2).is_some());
     assert!(protected_pid_reason(std::process::id()).is_some());
+}
+
+#[test]
+fn search_file_content_finds_text_skips_binaries_and_respects_glob() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join("src/app.rs"), "fn main() {\n    let port = 9292;\n}\n").unwrap();
+    fs::write(dir.path().join("src/notes.txt"), "PORT 9292 in notes\n").unwrap();
+    fs::write(dir.path().join("src/blob.bin"), b"\0\x01\x02port = 9292\0").unwrap();
+    fs::write(dir.path().join(".git/HEAD"), "port 9292\n").unwrap();
+    let ctx = test_ctx(dir.path());
+
+    let GateDecision::AllowReadOnly { plan, .. } = evaluate(
+        "s1",
+        "search_file_content",
+        r#"{"query":"9292","glob":"*.rs"}"#,
+        &ctx,
+    ) else {
+        panic!("expected AllowReadOnly");
+    };
+    let exec = execute_read_only(plan);
+    assert!(exec.ok, "{}", exec.summary);
+    assert!(exec.result_json.contains("app.rs"), "{}", exec.result_json);
+    assert!(!exec.result_json.contains("notes.txt"), "glob must filter notes.txt");
+    assert!(!exec.result_json.contains("blob.bin"), "binary files must be skipped");
+    assert!(!exec.result_json.contains(".git"), ".git must be skipped");
+}
+
+#[test]
+fn inspect_and_extract_archive_tools_enforce_zip_slip_and_verify_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("pkg");
+    let out = dir.path().join("out");
+    fs::create_dir_all(pkg.join("docs")).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(pkg.join("docs/info.txt"), "archive secret line\n").unwrap();
+    let arch = dir.path().join("demo.tar.gz");
+    let st = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&arch)
+        .arg("-C")
+        .arg(&pkg)
+        .arg("docs")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let ctx = test_ctx(dir.path());
+
+    // 1. Read-only inspect_archive lists & reads member.
+    let GateDecision::AllowReadOnly { plan, .. } = evaluate(
+        "a1",
+        "inspect_archive",
+        r#"{"path":"demo.tar.gz","member":"docs/info.txt"}"#,
+        &ctx,
+    ) else {
+        panic!("expected AllowReadOnly");
+    };
+    let read_exec = execute_read_only(plan);
+    assert!(read_exec.ok, "{}", read_exec.summary);
+    assert!(read_exec.result_json.contains("archive secret line"));
+
+    // 2. Zip-Slip member path is hard-denied.
+    let bad = evaluate(
+        "a2",
+        "extract_archive",
+        r#"{"archive_path":"demo.tar.gz","member":"../../etc/passwd","destination_dir":"out"}"#,
+        &ctx,
+    );
+    assert!(matches!(
+        bad,
+        GateDecision::Deny {
+            code: "PROTECTED_TARGET",
+            ..
+        }
+    ));
+
+    // 3. Valid extract_archive requires approval and extracts cleanly with postcondition.
+    let GateDecision::RequireApproval(approval) = evaluate(
+        "a3",
+        "extract_archive",
+        r#"{"archive_path":"demo.tar.gz","member":"docs/info.txt","destination_dir":"out"}"#,
+        &ctx,
+    ) else {
+        panic!("expected RequireApproval");
+    };
+    let mut used = HashSet::new();
+    let exec = execute_approved(&mut used, &approval);
+    assert!(exec.ok, "{}", exec.summary);
+    assert_eq!(
+        fs::read_to_string(out.join("info.txt")).unwrap(),
+        "archive secret line\n"
+    );
+}
+
+#[test]
+fn chmod_path_and_list_durable_jobs_work_and_protect_system_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("script.sh");
+    fs::write(&f, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+    let ctx = test_ctx(dir.path());
+
+    // Protected system path is hard-denied.
+    let denied = evaluate(
+        "ch0",
+        "chmod_path",
+        r#"{"path":"/etc/passwd","mode":"0644"}"#,
+        &ctx,
+    );
+    assert!(matches!(
+        denied,
+        GateDecision::Deny {
+            code: "PROTECTED_TARGET",
+            ..
+        }
+    ));
+
+    // Valid chmod_path requires approval and verifies resulting mode.
+    let GateDecision::RequireApproval(app) = evaluate(
+        "ch1",
+        "chmod_path",
+        r#"{"path":"script.sh","mode":"+x"}"#,
+        &ctx,
+    ) else {
+        panic!("expected RequireApproval");
+    };
+    let mut used = HashSet::new();
+    let exec = execute_approved(&mut used, &app);
+    assert!(exec.ok, "{}", exec.summary);
+    assert_eq!(
+        fs::symlink_metadata(&f).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+
+    // list_durable_jobs succeeds read-only.
+    let GateDecision::AllowReadOnly { plan, .. } =
+        evaluate("j1", "list_durable_jobs", "{}", &ctx)
+    else {
+        panic!("expected AllowReadOnly");
+    };
+    let jobs_exec = execute_read_only(plan);
+    assert!(jobs_exec.ok, "{}", jobs_exec.summary);
 }

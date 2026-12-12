@@ -1046,6 +1046,7 @@ impl App {
             left_summary: describe(0),
             right_summary: describe(1),
             active_side: self.active,
+            use_trash: self.config.use_trash,
             caps: self.probe.get(),
             llm,
         }

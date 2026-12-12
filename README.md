@@ -19,7 +19,7 @@ Manage **files, durable background jobs, systemd services, Docker containers, Ku
 - **Works on every terminal:** Automatically adapts between 24-bit Truecolor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling).
 - **Safety-first & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive folder deletes measure file/byte cost first and require `D`; every mutating action verifies real system state afterwards instead of trusting exit codes.
 - **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects.
-- **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`), **30 Rust-enforced tools**, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
+- **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`), **35 Rust-enforced tools** + external MCP servers, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
 
 ---
 
@@ -86,10 +86,10 @@ Long copies, cross-filesystem moves, recursive deletes, and `bg <cmd>` shell tas
 
 ## Local LLM Agent & Safety Architecture
 
-All **30 MCP-shaped tools** are parsed, validated, and enforced in Rust outside the model:
+All **35 built-in tools** (plus any external MCP tools) are parsed, validated, and enforced in Rust outside the model:
 
-- **17 read-only tools** run automatically: workspace context, file listing, recursive `find_files`, file reading, system summary, processes, systemd status/logs, Docker containers/logs, disk usage, AMD/NVIDIA GPU status, LLM/benchmark status, network interfaces, listening ports, and Kubernetes workloads/pod logs.
-- **13 gated mutating tools** require explicit human approval (`A` in the ephemeral 60 s modal) and run TOCTOU + postcondition checks: `write_text_file`, `edit_text_file` (unified diff preview), `copy_file`, `copy_directory`, `move_file` (cross-filesystem), `delete_path` (measured scope), `mkdir`, `diagnostic_snapshot`, `signal_process`, `restart_service`, `restart_container`, `scale_k8s_workload`, and `rollout_restart_k8s`.
+- **20 read-only tools** run automatically (and are also exposed over `--mcp-server`): workspace context, file listing, recursive `find_files`, recursive `search_file_content` (grep), file reading, `inspect_archive` (`.tar*`/`.zip`/`.deb`), `list_durable_jobs` (+ log tail), system summary, processes, systemd status/logs, Docker containers/images/volumes/logs, disk usage, AMD/NVIDIA GPU status, LLM/benchmark status, network interfaces, listening ports, and Kubernetes workloads/CronJobs/Services/Ingresses/ConfigMaps/pod logs.
+- **15 gated mutating tools** require explicit human approval (`A` in the ephemeral 60 s modal) and run TOCTOU + postcondition checks: `write_text_file`, `edit_text_file` (unified diff preview), `copy_file`, `copy_directory`, `move_file` (cross-filesystem), `delete_path` (measured scope + optional XDG Trash), `chmod_path`, `extract_archive`, `mkdir`, `diagnostic_snapshot`, `signal_process`, `restart_service`, `restart_container`, `scale_k8s_workload`, and `rollout_restart_k8s`.
 - **Fail-closed protections:** Unknown tools and critical targets (PID 1/2, kernel threads, this app & ancestors, `sshd`/`dbus`, `/`, `$HOME`, mount points, scaling `kube-system` to 0) are hard-denied before any gate opens. All actions log redacted JSONL to `~/.local/state/rusty-commander/agent.jsonl`.
 - **Companion docs & stack:** See [docs/local-llm.md](docs/local-llm.md) for measured 8 GB–24 GB GPU model benchmarks and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose stack + optional Windows WSL2 tray monitor.
 
@@ -111,7 +111,7 @@ read_only = false
 read_only_tools = ["get_issue", "list_repos"]
 ```
 
-You can also expose Rusty's **17 read-only Linux diagnostic tools** to external MCP clients (local or over SSH) with zero extra daemons — mutating tools are never advertised or runnable in headless mode:
+You can also expose Rusty's **20 read-only Linux diagnostic tools** to external MCP clients (local or over SSH) with zero extra daemons — mutating tools are never advertised or runnable in headless mode:
 
 ```bash
 ssh my-server rusty-commander --mcp-server

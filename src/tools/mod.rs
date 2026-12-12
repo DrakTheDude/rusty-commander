@@ -68,6 +68,7 @@ pub struct WorkspaceCtx {
     pub left_summary: String,
     pub right_summary: String,
     pub active_side: usize,
+    pub use_trash: bool,
     pub caps: Caps,
     pub llm: LlmStatusCtx,
 }
@@ -99,6 +100,13 @@ pub enum ReadOnlyPlan {
         pattern: String,
         max_results: usize,
     },
+    SearchFileContent {
+        root: PathBuf,
+        query: String,
+        glob: Option<String>,
+        case_sensitive: bool,
+        max_matches: usize,
+    },
     ReadFile {
         path: PathBuf,
         start_line: usize,
@@ -118,6 +126,7 @@ pub enum ReadOnlyPlan {
     },
     ListContainers {
         all: bool,
+        view: String,
     },
     TailContainerLogs {
         container_id: String,
@@ -143,6 +152,16 @@ pub enum ReadOnlyPlan {
         pod: String,
         lines: usize,
         previous: bool,
+    },
+    ListDurableJobs {
+        job_id: Option<String>,
+        log_lines: usize,
+    },
+    InspectArchive {
+        archive_path: PathBuf,
+        kind: crate::archive::ArchiveKind,
+        subdir: String,
+        member: Option<String>,
     },
     McpCall {
         server: String,
@@ -187,7 +206,20 @@ pub enum GatedAction {
     DeletePath {
         path: PathBuf,
         recursive: bool,
+        use_trash: bool,
         cost: crate::rmtree::Cost,
+    },
+    ChmodPath {
+        path: PathBuf,
+        spec: String,
+        target_mode: u32,
+    },
+    ExtractArchive {
+        archive_path: PathBuf,
+        kind: crate::archive::ArchiveKind,
+        raw_member: String,
+        is_dir: bool,
+        dest_dir: PathBuf,
     },
     Mkdir {
         path: PathBuf,
