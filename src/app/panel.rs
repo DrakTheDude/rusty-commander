@@ -200,6 +200,24 @@ impl Panel {
         r
     }
 
+    /// Drain background provider updates (e.g. async Kubernetes fetch, slow-mount metadata),
+    /// keeping the cursor anchored on the same item key when rows change.
+    pub(super) fn poll(&mut self) -> bool {
+        let keep = self.key_at(self.cursor).filter(|k| k != "loading");
+        if !self.provider.poll() {
+            return false;
+        }
+        if let Some(i) = keep.and_then(|k| self.index_of(&k)) {
+            self.cursor = i;
+        } else {
+            self.cursor = 0;
+        }
+        self.clamp();
+        self.fit_cursor();
+        self.prune_marks();
+        true
+    }
+
     pub(super) fn clamp(&mut self) {
         let n = self.provider.items().len();
         self.cursor = self.cursor.min(n.saturating_sub(1));

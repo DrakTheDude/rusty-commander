@@ -327,6 +327,10 @@ impl App {
             || self.saved_agent.as_ref().is_some_and(|p| p.streaming())
     }
 
+    pub fn any_loading(&self) -> bool {
+        self.panels.iter().any(|p| p.provider.loading())
+    }
+
     /// Stop any in-flight Agent stream, tool, or benchmark before exiting.
     pub fn stop_background(&mut self) {
         for p in &mut self.panels {
@@ -1035,7 +1039,7 @@ impl App {
         }
         let mut mutated = false;
         for side in 0..2 {
-            self.panels[side].provider.poll();
+            self.panels[side].poll();
             if let Some((text, error)) = self.panels[side].provider.take_bench_verdict() {
                 self.message = None;
                 self.jobs.verdict = Some(crate::jobs::Verdict {

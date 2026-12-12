@@ -170,7 +170,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         // Fast while an Agent/Find panel streams, short while jobs run, relaxed otherwise.
         // On degraded consoles (Linux VT / serial / ASCII), throttle idle redraws to <= 2 Hz
         // to avoid saturating 115200 baud serial buffers or fbcon.
-        let wait = if app.any_streaming() {
+        let wait = if app.any_streaming() || app.any_loading() {
             if app.theme.limited_font { 250 } else { 50 }
         } else if !app.jobs.running.is_empty() || !app.durable.running.is_empty() {
             if app.theme.limited_font { 500 } else { 100 }

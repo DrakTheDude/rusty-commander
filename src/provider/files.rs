@@ -950,6 +950,10 @@ impl Provider for FilesProvider {
     fn refresh_every(&self) -> Option<std::time::Duration> {
         (!self.slow).then(|| std::time::Duration::from_secs(2))
     }
+
+    fn loading(&self) -> bool {
+        self.loader.is_some()
+    }
 }
 
 #[cfg(test)]

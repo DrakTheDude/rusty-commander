@@ -308,9 +308,16 @@ pub trait Provider {
     }
 
     /// Take in whatever background work has produced since the last tick (Files on a slow
-    /// mount fills in sizes and dates this way) without re-reading the listing. Returns true
-    /// if anything on screen changed. Cheap: called on every tick for every panel.
+    /// mount fills in sizes and dates this way; Kubernetes loads cluster listings this way)
+    /// without re-reading the listing. Returns true if anything on screen changed. Cheap:
+    /// called on every tick for every panel.
     fn poll(&mut self) -> bool {
+        false
+    }
+
+    /// Background listing load is currently in flight (shortens the event-loop poll sleep so
+    /// results render as soon as they arrive, without re-triggering `refresh()`).
+    fn loading(&self) -> bool {
         false
     }
 

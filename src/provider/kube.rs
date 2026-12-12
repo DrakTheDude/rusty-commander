@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -174,6 +175,7 @@ enum View {
 enum Row {
     Up,
     Header,
+    Loading,
     Context(KubeContext),
     Namespace(KubeNamespace),
     Workload(KubeWorkload),
@@ -184,11 +186,25 @@ enum Row {
     ConfigMap(KubeConfigMap),
 }
 
+struct FetchResult {
+    generation: u64,
+    resolved_view: Option<View>,
+    rows: Vec<Row>,
+    items: Vec<Item>,
+    error: Option<String>,
+}
+
 pub struct KubeProvider {
     view: View,
+    /// True only while initial `kubectl config current-context` lookup is still in flight.
+    booting: bool,
     rows: Vec<Row>,
     items: Vec<Item>,
     last_error: Option<String>,
+    /// Incremented on every view change so stale background fetches are discarded.
+    generation: u64,
+    /// Active background kubectl fetch (generation + channel receiver).
+    pending: Option<(u64, mpsc::Receiver<FetchResult>)>,
 }
 
 fn kubectl(args: &[&str]) -> Result<String> {
@@ -205,6 +221,15 @@ fn kubectl(args: &[&str]) -> Result<String> {
         bail!("{}", sanitize(first));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Cluster API call with an explicit `--request-timeout=4s` so unreachable/WSL clusters
+/// fail fast inside kubectl before the outer 5 s process kill guard fires.
+fn kubectl_api(args: &[&str]) -> Result<String> {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--request-timeout=4s");
+    full.extend_from_slice(args);
+    kubectl(&full)
 }
 
 fn format_age(iso: Option<&str>) -> String {
@@ -639,21 +664,260 @@ fn up_item(dest: &str) -> Item {
     }
 }
 
+fn loading_item(label: &str) -> Item {
+    Item {
+        key: "loading".into(),
+        name: label.into(),
+        cols: vec!["fetching…".into(), String::new(), String::new()],
+        kind: ItemKind::Dim,
+    }
+}
+
+/// Fetch all rows and items for `view` on a background worker thread.
+fn fetch_view_data(view: &View) -> (Vec<Row>, Vec<Item>, Option<String>) {
+    let mut rows = Vec::new();
+    let mut items = Vec::new();
+
+    let res: Result<()> = (|| match view {
+        View::Contexts => {
+            let raw = kubectl(&["config", "view", "-o", "json"])?;
+            let (ctxs, _) = parse_contexts_json(&raw)?;
+            for c in ctxs {
+                let state = if c.is_current { "current" } else { "" };
+                let kind = if c.is_current {
+                    ItemKind::Ok
+                } else {
+                    ItemKind::Dir
+                };
+                items.push(Item {
+                    key: format!("ctx:{}", c.name),
+                    name: c.name.clone(),
+                    cols: vec![c.cluster.clone(), c.namespace.clone(), state.into()],
+                    kind,
+                });
+                rows.push(Row::Context(c));
+            }
+            Ok(())
+        }
+        View::Namespaces { context } => {
+            rows.push(Row::Up);
+            items.push(up_item("contexts"));
+            let raw = kubectl_api(&["--context", context, "get", "namespaces", "-o", "json"])?;
+            for ns in parse_namespaces_json(&raw)? {
+                let kind = if ns.status == "Active" {
+                    ItemKind::Dir
+                } else {
+                    ItemKind::Warn
+                };
+                items.push(Item {
+                    key: format!("ns:{}", ns.name),
+                    name: ns.name.clone(),
+                    cols: vec![ns.status.clone(), ns.age.clone(), String::new()],
+                    kind,
+                });
+                rows.push(Row::Namespace(ns));
+            }
+            Ok(())
+        }
+        View::Workloads {
+            context,
+            namespace,
+            all_pods,
+        } => {
+            rows.push(Row::Up);
+            items.push(up_item("namespaces"));
+            if *all_pods {
+                let raw = kubectl_api(&[
+                    "--context",
+                    context,
+                    "-n",
+                    namespace,
+                    "get",
+                    "pods",
+                    "-o",
+                    "json",
+                ])?;
+                let pods = parse_pods_json(&raw)?;
+                if !pods.is_empty() {
+                    rows.push(Row::Header);
+                    items.push(header_item("pods", "Pods"));
+                    KubeProvider::push_pod_rows(&mut rows, &mut items, pods);
+                }
+            } else {
+                // Run primary workloads and secondary RBAC-tolerant resources in parallel
+                // so entering a namespace takes 1 round-trip instead of 2.
+                let (primary_res, secondary_res) = std::thread::scope(|s| {
+                    let h1 = s.spawn(|| {
+                        kubectl_api(&[
+                            "--context",
+                            context,
+                            "-n",
+                            namespace,
+                            "get",
+                            "deployments,statefulsets,daemonsets",
+                            "-o",
+                            "json",
+                        ])
+                    });
+                    let h2 = s.spawn(|| {
+                        kubectl_api(&[
+                            "--context",
+                            context,
+                            "-n",
+                            namespace,
+                            "get",
+                            "cronjobs,services,ingresses,configmaps",
+                            "-o",
+                            "json",
+                        ])
+                    });
+                    (
+                        h1.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("kubectl worker panicked"))),
+                        h2.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("kubectl worker panicked"))),
+                    )
+                });
+                let raw = primary_res?;
+                let (deps, sts, ds) = parse_mixed_workloads_json(&raw)?;
+                KubeProvider::push_workload_section(
+                    &mut rows,
+                    &mut items,
+                    "deploy",
+                    "Deployments",
+                    deps,
+                );
+                KubeProvider::push_workload_section(&mut rows, &mut items, "sts", "StatefulSets", sts);
+                KubeProvider::push_workload_section(&mut rows, &mut items, "ds", "DaemonSets", ds);
+                if let Ok(extra_raw) = secondary_res {
+                    let (cjs, svcs, ings, cms) = parse_secondary_resources_json(&extra_raw);
+                    if !cjs.is_empty() {
+                        rows.push(Row::Header);
+                        items.push(header_item("cronjobs", "CronJobs"));
+                        for cj in cjs {
+                            let state = if cj.suspend {
+                                "suspended".into()
+                            } else {
+                                format!("{} act", cj.active)
+                            };
+                            items.push(Item {
+                                key: format!("cj:{}", cj.name),
+                                name: cj.name.clone(),
+                                cols: vec![state, cj.schedule.clone(), cj.age.clone()],
+                                kind: if cj.suspend {
+                                    ItemKind::Dim
+                                } else {
+                                    ItemKind::File
+                                },
+                            });
+                            rows.push(Row::CronJob(cj));
+                        }
+                    }
+                    if !svcs.is_empty() {
+                        rows.push(Row::Header);
+                        items.push(header_item("services", "Services"));
+                        for s in svcs {
+                            items.push(Item {
+                                key: format!("svc:{}", s.name),
+                                name: s.name.clone(),
+                                cols: vec![s.svc_type.clone(), s.ports.clone(), s.age.clone()],
+                                kind: ItemKind::File,
+                            });
+                            rows.push(Row::Service(s));
+                        }
+                    }
+                    if !ings.is_empty() {
+                        rows.push(Row::Header);
+                        items.push(header_item("ingresses", "Ingresses"));
+                        for ing in ings {
+                            items.push(Item {
+                                key: format!("ing:{}", ing.name),
+                                name: ing.name.clone(),
+                                cols: vec![
+                                    ing.class_name.clone(),
+                                    ing.hosts.clone(),
+                                    ing.age.clone(),
+                                ],
+                                kind: ItemKind::Link,
+                            });
+                            rows.push(Row::Ingress(ing));
+                        }
+                    }
+                    if !cms.is_empty() {
+                        rows.push(Row::Header);
+                        items.push(header_item("configmaps", "ConfigMaps"));
+                        for cm in cms {
+                            items.push(Item {
+                                key: format!("cm:{}", cm.name),
+                                name: cm.name.clone(),
+                                cols: vec![
+                                    format!("{} keys", cm.data_keys),
+                                    "ConfigMap".into(),
+                                    cm.age.clone(),
+                                ],
+                                kind: ItemKind::Dim,
+                            });
+                            rows.push(Row::ConfigMap(cm));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        View::Pods {
+            context,
+            namespace,
+            selector,
+            ..
+        } => {
+            rows.push(Row::Up);
+            items.push(up_item("workloads"));
+            let raw = if selector.is_empty() {
+                kubectl_api(&[
+                    "--context",
+                    context,
+                    "-n",
+                    namespace,
+                    "get",
+                    "pods",
+                    "-o",
+                    "json",
+                ])?
+            } else {
+                kubectl_api(&[
+                    "--context",
+                    context,
+                    "-n",
+                    namespace,
+                    "get",
+                    "pods",
+                    "-l",
+                    selector,
+                    "-o",
+                    "json",
+                ])?
+            };
+            KubeProvider::push_pod_rows(&mut rows, &mut items, parse_pods_json(&raw)?);
+            Ok(())
+        }
+    })();
+
+    let err = res.err().map(|e| e.to_string());
+    (rows, items, err)
+}
+
 impl KubeProvider {
     pub fn new() -> Result<Self> {
-        let initial_view = match kubectl(&["config", "current-context"]) {
-            Ok(cur) if !cur.trim().is_empty() => View::Namespaces {
-                context: sanitize(cur.trim()),
-            },
-            _ => View::Contexts,
-        };
         let mut p = Self {
-            view: initial_view,
-            rows: Vec::new(),
-            items: Vec::new(),
+            view: View::Contexts,
+            booting: true,
+            rows: vec![Row::Loading],
+            items: vec![loading_item("Loading Kubernetes…")],
             last_error: None,
+            generation: 1,
+            pending: None,
         };
-        let _ = p.refresh();
+        p.spawn_fetch(true);
         Ok(p)
     }
 
@@ -661,10 +925,89 @@ impl KubeProvider {
     fn from_mock(view: View, rows: Vec<Row>, items: Vec<Item>) -> Self {
         Self {
             view,
+            booting: false,
             rows,
             items,
             last_error: None,
+            generation: 1,
+            pending: None,
         }
+    }
+
+    fn skeleton_for_view(view: &View) -> (Vec<Row>, Vec<Item>) {
+        match view {
+            View::Contexts => (
+                vec![Row::Loading],
+                vec![loading_item("Loading contexts…")],
+            ),
+            View::Namespaces { context } => (
+                vec![Row::Up, Row::Loading],
+                vec![
+                    up_item("contexts"),
+                    loading_item(&format!("Loading namespaces ({context})…")),
+                ],
+            ),
+            View::Workloads {
+                namespace,
+                all_pods,
+                ..
+            } => (
+                vec![Row::Up, Row::Loading],
+                vec![
+                    up_item("namespaces"),
+                    loading_item(&format!(
+                        "Loading {} ({namespace})…",
+                        if *all_pods { "pods" } else { "workloads" }
+                    )),
+                ],
+            ),
+            View::Pods { owner_name, .. } => (
+                vec![Row::Up, Row::Loading],
+                vec![
+                    up_item("workloads"),
+                    loading_item(&format!("Loading pods ({owner_name})…")),
+                ],
+            ),
+        }
+    }
+
+    fn spawn_fetch(&mut self, resolve_initial: bool) {
+        let generation = self.generation;
+        let view = self.view.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some((generation, rx));
+        std::thread::spawn(move || {
+            let (target_view, resolved_view) = if resolve_initial {
+                let v = match kubectl(&["config", "current-context"]) {
+                    Ok(cur) if !cur.trim().is_empty() => View::Namespaces {
+                        context: sanitize(cur.trim()),
+                    },
+                    _ => View::Contexts,
+                };
+                (v.clone(), Some(v))
+            } else {
+                (view, None)
+            };
+            let (rows, items, error) = fetch_view_data(&target_view);
+            let _ = tx.send(FetchResult {
+                generation,
+                resolved_view,
+                rows,
+                items,
+                error,
+            });
+        });
+    }
+
+    fn begin_view_change(&mut self, next: View) {
+        self.view = next;
+        self.booting = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.last_error = None;
+        let (rows, items) = Self::skeleton_for_view(&self.view);
+        self.rows = rows;
+        self.items = items;
+        self.spawn_fetch(false);
     }
 
     fn current_context(&self) -> Option<&str> {
@@ -777,6 +1120,9 @@ impl Provider for KubeProvider {
     }
 
     fn title(&self) -> String {
+        if self.booting {
+            return "Kubernetes · loading…".into();
+        }
         match &self.view {
             View::Contexts => "Kubernetes · contexts".into(),
             View::Namespaces { context } => format!("K8s · {context} · namespaces"),
@@ -833,229 +1179,48 @@ impl Provider for KubeProvider {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        self.last_error = None;
-        let mut rows = Vec::new();
-        let mut items = Vec::new();
-
-        let res: Result<()> = (|| match &self.view {
-            View::Contexts => {
-                let raw = kubectl(&["config", "view", "-o", "json"])?;
-                let (ctxs, _) = parse_contexts_json(&raw)?;
-                for c in ctxs {
-                    let state = if c.is_current { "current" } else { "" };
-                    let kind = if c.is_current {
-                        ItemKind::Ok
-                    } else {
-                        ItemKind::Dir
-                    };
-                    items.push(Item {
-                        key: format!("ctx:{}", c.name),
-                        name: c.name.clone(),
-                        cols: vec![c.cluster.clone(), c.namespace.clone(), state.into()],
-                        kind,
-                    });
-                    rows.push(Row::Context(c));
-                }
-                Ok(())
-            }
-            View::Namespaces { context } => {
-                rows.push(Row::Up);
-                items.push(up_item("contexts"));
-                let raw = kubectl(&["--context", context, "get", "namespaces", "-o", "json"])?;
-                for ns in parse_namespaces_json(&raw)? {
-                    let kind = if ns.status == "Active" {
-                        ItemKind::Dir
-                    } else {
-                        ItemKind::Warn
-                    };
-                    items.push(Item {
-                        key: format!("ns:{}", ns.name),
-                        name: ns.name.clone(),
-                        cols: vec![ns.status.clone(), ns.age.clone(), String::new()],
-                        kind,
-                    });
-                    rows.push(Row::Namespace(ns));
-                }
-                Ok(())
-            }
-            View::Workloads {
-                context,
-                namespace,
-                all_pods,
-            } => {
-                rows.push(Row::Up);
-                items.push(up_item("namespaces"));
-                if *all_pods {
-                    let raw = kubectl(&[
-                        "--context",
-                        context,
-                        "-n",
-                        namespace,
-                        "get",
-                        "pods",
-                        "-o",
-                        "json",
-                    ])?;
-                    let pods = parse_pods_json(&raw)?;
-                    if !pods.is_empty() {
-                        rows.push(Row::Header);
-                        items.push(header_item("pods", "Pods"));
-                        Self::push_pod_rows(&mut rows, &mut items, pods);
-                    }
-                } else {
-                    let raw = kubectl(&[
-                        "--context",
-                        context,
-                        "-n",
-                        namespace,
-                        "get",
-                        "deployments,statefulsets,daemonsets",
-                        "-o",
-                        "json",
-                    ])?;
-                    let (deps, sts, ds) = parse_mixed_workloads_json(&raw)?;
-                    Self::push_workload_section(
-                        &mut rows,
-                        &mut items,
-                        "deploy",
-                        "Deployments",
-                        deps,
-                    );
-                    Self::push_workload_section(&mut rows, &mut items, "sts", "StatefulSets", sts);
-                    Self::push_workload_section(&mut rows, &mut items, "ds", "DaemonSets", ds);
-                    // Best-effort secondary namespace resources (RBAC-tolerant).
-                    if let Ok(extra_raw) = kubectl(&[
-                        "--context",
-                        context,
-                        "-n",
-                        namespace,
-                        "get",
-                        "cronjobs,services,ingresses,configmaps",
-                        "-o",
-                        "json",
-                    ]) {
-                        let (cjs, svcs, ings, cms) = parse_secondary_resources_json(&extra_raw);
-                        if !cjs.is_empty() {
-                            rows.push(Row::Header);
-                            items.push(header_item("cronjobs", "CronJobs"));
-                            for cj in cjs {
-                                let state = if cj.suspend {
-                                    "suspended".into()
-                                } else {
-                                    format!("{} act", cj.active)
-                                };
-                                items.push(Item {
-                                    key: format!("cj:{}", cj.name),
-                                    name: cj.name.clone(),
-                                    cols: vec![state, cj.schedule.clone(), cj.age.clone()],
-                                    kind: if cj.suspend {
-                                        ItemKind::Dim
-                                    } else {
-                                        ItemKind::File
-                                    },
-                                });
-                                rows.push(Row::CronJob(cj));
-                            }
-                        }
-                        if !svcs.is_empty() {
-                            rows.push(Row::Header);
-                            items.push(header_item("services", "Services"));
-                            for s in svcs {
-                                items.push(Item {
-                                    key: format!("svc:{}", s.name),
-                                    name: s.name.clone(),
-                                    cols: vec![s.svc_type.clone(), s.ports.clone(), s.age.clone()],
-                                    kind: ItemKind::File,
-                                });
-                                rows.push(Row::Service(s));
-                            }
-                        }
-                        if !ings.is_empty() {
-                            rows.push(Row::Header);
-                            items.push(header_item("ingresses", "Ingresses"));
-                            for ing in ings {
-                                items.push(Item {
-                                    key: format!("ing:{}", ing.name),
-                                    name: ing.name.clone(),
-                                    cols: vec![
-                                        ing.class_name.clone(),
-                                        ing.hosts.clone(),
-                                        ing.age.clone(),
-                                    ],
-                                    kind: ItemKind::Link,
-                                });
-                                rows.push(Row::Ingress(ing));
-                            }
-                        }
-                        if !cms.is_empty() {
-                            rows.push(Row::Header);
-                            items.push(header_item("configmaps", "ConfigMaps"));
-                            for cm in cms {
-                                items.push(Item {
-                                    key: format!("cm:{}", cm.name),
-                                    name: cm.name.clone(),
-                                    cols: vec![
-                                        format!("{} keys", cm.data_keys),
-                                        "ConfigMap".into(),
-                                        cm.age.clone(),
-                                    ],
-                                    kind: ItemKind::Dim,
-                                });
-                                rows.push(Row::ConfigMap(cm));
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            View::Pods {
-                context,
-                namespace,
-                selector,
-                ..
-            } => {
-                rows.push(Row::Up);
-                items.push(up_item("workloads"));
-                let raw = if selector.is_empty() {
-                    kubectl(&[
-                        "--context",
-                        context,
-                        "-n",
-                        namespace,
-                        "get",
-                        "pods",
-                        "-o",
-                        "json",
-                    ])?
-                } else {
-                    kubectl(&[
-                        "--context",
-                        context,
-                        "-n",
-                        namespace,
-                        "get",
-                        "pods",
-                        "-l",
-                        selector,
-                        "-o",
-                        "json",
-                    ])?
-                };
-                Self::push_pod_rows(&mut rows, &mut items, parse_pods_json(&raw)?);
-                Ok(())
-            }
-        })();
-
-        if let Err(e) = res {
-            self.last_error = Some(e.to_string());
-            self.rows = rows;
-            self.items = items;
-            return Err(e);
+        // Non-blocking: never stall the TUI thread waiting on kubectl. If a fetch for the
+        // current view is already running, let it finish instead of stacking subprocesses.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            return Ok(());
         }
-
-        self.rows = rows;
-        self.items = items;
+        self.spawn_fetch(self.booting);
         Ok(())
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some((_, rx)) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.pending = None;
+                if res.generation != self.generation {
+                    return false;
+                }
+                self.booting = false;
+                if let Some(v) = res.resolved_view {
+                    self.view = v;
+                }
+                self.rows = res.rows;
+                self.items = res.items;
+                self.last_error = res.error;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.pending.is_some()
     }
 
     fn status(&self, idx: usize) -> String {
@@ -1063,6 +1228,9 @@ impl Provider for KubeProvider {
             return format!("error: {}", sanitize(err));
         }
         match self.rows.get(idx) {
+            Some(Row::Loading) => {
+                "Loading from kubectl in background… (Tab / Backspace still responsive)".into()
+            }
             Some(Row::Up) => "Enter / Backspace goes up one level".into(),
             Some(Row::Context(c)) => format!(
                 "context {} (cluster {}, default ns {}) · Enter opens namespaces",
@@ -1107,20 +1275,18 @@ impl Provider for KubeProvider {
         match self.rows.get(idx) {
             Some(Row::Up) => self.back(),
             Some(Row::Context(c)) => {
-                self.view = View::Namespaces {
+                self.begin_view_change(View::Namespaces {
                     context: c.name.clone(),
-                };
-                self.refresh()?;
+                });
                 Ok(Nav::Moved(0))
             }
             Some(Row::Namespace(ns)) => {
                 if let Some(ctx) = self.current_context().map(str::to_string) {
-                    self.view = View::Workloads {
+                    self.begin_view_change(View::Workloads {
                         context: ctx,
                         namespace: ns.name.clone(),
                         all_pods: false,
-                    };
-                    self.refresh()?;
+                    });
                     Ok(Nav::Moved(0))
                 } else {
                     Ok(Nav::Stay)
@@ -1131,14 +1297,13 @@ impl Provider for KubeProvider {
                     self.current_context().map(str::to_string),
                     self.current_namespace().map(str::to_string),
                 ) {
-                    self.view = View::Pods {
+                    self.begin_view_change(View::Pods {
                         context: ctx,
                         namespace: ns,
                         owner_kind: w.kind,
                         owner_name: w.name.clone(),
                         selector: w.selector.clone(),
-                    };
-                    self.refresh()?;
+                    });
                     Ok(Nav::Moved(0))
                 } else {
                     Ok(Nav::Stay)
@@ -1158,25 +1323,21 @@ impl Provider for KubeProvider {
     }
 
     fn back(&mut self) -> Result<Nav> {
-        match &self.view {
-            View::Contexts => return Ok(Nav::Stay),
-            View::Namespaces { .. } => self.view = View::Contexts,
-            View::Workloads { context, .. } => {
-                self.view = View::Namespaces {
-                    context: context.clone(),
-                };
-            }
+        let next = match &self.view {
+            View::Contexts if !self.booting => return Ok(Nav::Stay),
+            View::Contexts | View::Namespaces { .. } => View::Contexts,
+            View::Workloads { context, .. } => View::Namespaces {
+                context: context.clone(),
+            },
             View::Pods {
                 context, namespace, ..
-            } => {
-                self.view = View::Workloads {
-                    context: context.clone(),
-                    namespace: namespace.clone(),
-                    all_pods: false,
-                };
-            }
-        }
-        self.refresh()?;
+            } => View::Workloads {
+                context: context.clone(),
+                namespace: namespace.clone(),
+                all_pods: false,
+            },
+        };
+        self.begin_view_change(next);
         Ok(Nav::Moved(0))
     }
 
@@ -1253,9 +1414,22 @@ impl Provider for KubeProvider {
                         TerminalRun::new(cmd, "/").full_screen(),
                     ))
                 }
-                (View::Workloads { all_pods, .. }, _) => {
-                    *all_pods = !*all_pods;
-                    let msg = if *all_pods {
+                (
+                    View::Workloads {
+                        context,
+                        namespace,
+                        all_pods,
+                    },
+                    _,
+                ) => {
+                    let next_all = !*all_pods;
+                    let next = View::Workloads {
+                        context: context.clone(),
+                        namespace: namespace.clone(),
+                        all_pods: next_all,
+                    };
+                    self.begin_view_change(next);
+                    let msg = if next_all {
                         "Showing all pods in namespace"
                     } else {
                         "Showing workloads in namespace"
@@ -1633,7 +1807,8 @@ impl Provider for KubeProvider {
             Some(Row::ConfigMap(cm)) => format!("configmap/{}", cm.name),
             _ => return Vec::new(),
         };
-        let Ok(yaml) = kubectl(&["--context", kctx, "-n", ns, "get", &target, "-o", "yaml"]) else {
+        let Ok(yaml) = kubectl_api(&["--context", kctx, "-n", ns, "get", &target, "-o", "yaml"])
+        else {
             return Vec::new();
         };
         let mut out = vec![("YAML".into(), format!("{target} (first 70 lines)"))];
@@ -1960,9 +2135,64 @@ mod tests {
     }
 
     #[test]
+    fn kube_provider_new_is_non_blocking_and_poll_discards_stale_generations() {
+        let start = std::time::Instant::now();
+        let p = KubeProvider::new().expect("KubeProvider::new");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "KubeProvider::new() must never block the UI thread"
+        );
+        assert!(p.loading());
+        assert_eq!(p.items()[0].key, "loading");
+
+        // Verify stale-generation FetchResult is ignored and matching generation lands cleanly.
+        let mut mock = KubeProvider::from_mock(View::Contexts, vec![Row::Loading], vec![loading_item("Loading…")]);
+        mock.generation = 5;
+        let (tx, rx) = mpsc::channel();
+        mock.pending = Some((5, rx));
+        tx.send(FetchResult {
+            generation: 4, // stale!
+            resolved_view: None,
+            rows: vec![],
+            items: vec![],
+            error: Some("stale timeout".into()),
+        })
+        .unwrap();
+        assert!(!mock.poll(), "stale generation must be ignored");
+        assert!(mock.last_error.is_none());
+
+        let (tx2, rx2) = mpsc::channel();
+        mock.pending = Some((5, rx2));
+        tx2.send(FetchResult {
+            generation: 5,
+            resolved_view: Some(View::Namespaces {
+                context: "wsl-dev".into(),
+            }),
+            rows: vec![Row::Up],
+            items: vec![up_item("contexts")],
+            error: None,
+        })
+        .unwrap();
+        assert!(mock.poll(), "matching generation should update panel");
+        assert!(!mock.loading());
+        assert_eq!(mock.current_context(), Some("wsl-dev"));
+        assert_eq!(mock.items()[0].key, "..");
+    }
+
+    fn wait_loaded(p: &mut KubeProvider) {
+        for _ in 0..200 {
+            if p.poll() || !p.loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
     #[ignore = "requires live local k3s/k8s cluster with demo/web deployment"]
     fn live_smoke_against_k3s_cluster() {
         let mut p = KubeProvider::new().expect("KubeProvider::new");
+        wait_loaded(&mut p);
         // Starts in Namespaces of current context; confirm `demo` is listed.
         let demo_idx = p
             .items()
@@ -1971,13 +2201,16 @@ mod tests {
             .expect("demo namespace listed");
         // Go up to Contexts and back into Namespaces.
         p.back().unwrap();
+        wait_loaded(&mut p);
         assert!(p.items().iter().any(|i| i.name == "k3s-dev"));
         let ctx_idx = p.items().iter().position(|i| i.name == "k3s-dev").unwrap();
         p.activate(ctx_idx).unwrap();
+        wait_loaded(&mut p);
         assert_eq!(p.items()[demo_idx].name, "demo");
 
         // Enter `demo` -> Workloads -> confirm `web` Deployment.
         p.activate(demo_idx).unwrap();
+        wait_loaded(&mut p);
         let web_idx = p
             .items()
             .iter()
@@ -2026,6 +2259,7 @@ mod tests {
 
         // Refresh and F6 Restart deployment/web -> generation must advance.
         p.refresh().unwrap();
+        wait_loaded(&mut p);
         let web_idx = p.items().iter().position(|i| i.name == "web").unwrap();
         let rst_out = p
             .perform(
@@ -2049,6 +2283,7 @@ mod tests {
 
         // Drill into Pods for deployment/web and delete one pod via F8.
         p.activate(web_idx).unwrap();
+        wait_loaded(&mut p);
         let pod_idx = p
             .items()
             .iter()
@@ -2079,6 +2314,7 @@ mod tests {
 
         // Scale back down cleanly to 2 so demo stays tidy.
         p.back().unwrap();
+        wait_loaded(&mut p);
         let web_idx = p.items().iter().position(|i| i.name == "web").unwrap();
         if let Outcome::Job(spec) = p
             .perform(
