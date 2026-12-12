@@ -65,6 +65,7 @@ pub struct FilesProvider {
     items: Vec<Item>,
     truncated: bool,
     show_hidden: bool,
+    sort: crate::config::FileSort,
     editor: String,
     /// The folder is on a network or WSL drive mount: every stat is a round trip, so details
     /// load in the background and there is no timed auto-refresh.
@@ -104,6 +105,7 @@ impl FilesProvider {
             items: vec![],
             truncated: false,
             show_hidden: true,
+            sort: crate::config::FileSort::Name,
             editor: super::default_editor(),
             slow: false,
             slow_override: None,
@@ -488,10 +490,15 @@ impl Provider for FilesProvider {
 
     fn title(&self) -> String {
         let here = sanitize(&self.cwd.display().to_string());
+        let sort_tag = if self.sort == crate::config::FileSort::Name {
+            String::new()
+        } else {
+            format!("  [sort: {}]", self.sort.short())
+        };
         match (&self.loader, self.slow) {
-            (Some(l), _) => format!("{here}  [reading details {}/{}]", l.done, l.total),
-            (None, true) => format!("{here}  [slow mount: Ctrl+R refreshes]"),
-            (None, false) => here,
+            (Some(l), _) => format!("{here}{sort_tag}  [reading details {}/{}]", l.done, l.total),
+            (None, true) => format!("{here}{sort_tag}  [slow mount: Ctrl+R refreshes]"),
+            (None, false) => format!("{here}{sort_tag}"),
         }
     }
 
@@ -530,11 +537,28 @@ impl Provider for FilesProvider {
                 read_entry(de.path(), name)
             });
         }
-        // Folders first, then by name, case-insensitive (NC order).
+        // Folders always first, then apply the configured sort order.
+        let sort = self.sort;
         entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let name_cmp = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+                match sort {
+                    crate::config::FileSort::Name => name_cmp(),
+                    crate::config::FileSort::NameDesc => name_cmp().reverse(),
+                    crate::config::FileSort::Size => b.size.cmp(&a.size).then_with(name_cmp),
+                    crate::config::FileSort::Modified => b.mtime.cmp(&a.mtime).then_with(name_cmp),
+                    crate::config::FileSort::Extension => {
+                        let ext = |n: &str| {
+                            Path::new(n)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                        };
+                        ext(&a.name).cmp(&ext(&b.name)).then_with(name_cmp)
+                    }
+                }
+            })
         });
         if let Some(parent) = self.cwd.parent() {
             let mut up = read_entry(parent.to_path_buf(), "..".into());
@@ -914,8 +938,9 @@ impl Provider for FilesProvider {
     }
 
     fn configure(&mut self, config: &crate::config::Config) -> bool {
-        let changed = self.show_hidden != config.show_hidden;
+        let changed = self.show_hidden != config.show_hidden || self.sort != config.file_sort;
         self.show_hidden = config.show_hidden;
+        self.sort = config.file_sort;
         self.editor = config.resolved_editor().0;
         changed
     }

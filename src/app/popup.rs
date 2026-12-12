@@ -37,6 +37,10 @@ pub enum Popup {
         models: Vec<String>,
         selected: usize,
     },
+    /// Ctrl+B: saved folder bookmarks (Enter jumps, a/+ adds active folder, d/Del removes).
+    Bookmarks {
+        selected: usize,
+    },
     /// Chunk 4 ephemeral approval gate for a `Gated` tool proposed by the Agent.
     /// Deliberately requires `A` to approve (never Enter reflex); `D`/`N`/`Esc` denies.
     Approve {
@@ -111,7 +115,74 @@ impl App {
             }
             return;
         }
+        if let Some(Popup::Bookmarks { selected }) = &mut self.popup {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(self.config.bookmarks.len().saturating_sub(1));
+                }
+                KeyCode::Char('a' | 'A' | '+') => {
+                    if let Some(dir) = self.panels[self.active].provider.current_dir() {
+                        let s = dir.display().to_string();
+                        if !self.config.bookmarks.contains(&s) {
+                            self.config.bookmarks.push(s.clone());
+                            *selected = self.config.bookmarks.len().saturating_sub(1);
+                            self.save_config();
+                            self.verdict(format!("Bookmarked {s}"), false);
+                        } else {
+                            self.info("Folder is already bookmarked");
+                        }
+                    } else {
+                        self.message_error("Open a Files panel to bookmark a folder".into());
+                    }
+                }
+                KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                    if *selected < self.config.bookmarks.len() {
+                        let removed = self.config.bookmarks.remove(*selected);
+                        *selected = (*selected).min(self.config.bookmarks.len().saturating_sub(1));
+                        self.save_config();
+                        self.verdict(format!("Removed bookmark {removed}"), false);
+                    }
+                }
+                KeyCode::Enter => {
+                    let target = self
+                        .config
+                        .bookmarks
+                        .get(*selected)
+                        .map(std::path::PathBuf::from);
+                    self.popup = None;
+                    if let Some(dir) = target
+                        && let Err(e) = self.open_files(self.active, dir, None)
+                    {
+                        self.error(e);
+                    }
+                }
+                KeyCode::Esc | KeyCode::F(10) | KeyCode::Char('q' | 'Q') => self.popup = None,
+                _ => {}
+            }
+            return;
+        }
         if let Some(Popup::FileView(fv)) = &mut self.popup {
+            if fv.searching {
+                match key.code {
+                    KeyCode::Esc => {
+                        fv.clear_search();
+                    }
+                    KeyCode::Enter => {
+                        fv.searching = false;
+                    }
+                    KeyCode::Backspace => {
+                        fv.search.pop();
+                        fv.update_search();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        fv.search.push(c);
+                        fv.update_search();
+                    }
+                    _ => {}
+                }
+                return;
+            }
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => fv.scroll = fv.scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -121,8 +192,16 @@ impl App {
                 KeyCode::PageDown | KeyCode::Char(' ') => {
                     fv.scroll = fv.scroll.saturating_add(16).min(self.hit.help_max)
                 }
-                KeyCode::Home => fv.scroll = 0,
-                KeyCode::End => fv.scroll = self.hit.help_max,
+                KeyCode::Home | KeyCode::Char('g') => fv.scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => fv.scroll = self.hit.help_max,
+                KeyCode::Char('/') => {
+                    fv.searching = true;
+                    fv.search.clear();
+                    fv.matches.clear();
+                    fv.match_idx = 0;
+                }
+                KeyCode::Char('n') => fv.next_match(true),
+                KeyCode::Char('N') => fv.next_match(false),
                 KeyCode::Char('w' | 'W') => {
                     fv.wrap = !fv.wrap;
                     fv.scroll = 0;
@@ -134,6 +213,9 @@ impl App {
                 KeyCode::F(4) => {
                     self.popup = None;
                     self.fkey(4, None);
+                }
+                KeyCode::Esc if !fv.search.is_empty() => {
+                    fv.clear_search();
                 }
                 KeyCode::Esc
                 | KeyCode::Enter

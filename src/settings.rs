@@ -4,7 +4,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{App, Layout, Popup};
-use crate::config::{DisplayMode, Headline, LayoutPref, Refresh};
+use crate::config::{DisplayMode, FileSort, Headline, LayoutPref, Refresh};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub enum Setting {
     Editor,
     Skin,
     Display,
+    FileSort,
+    VimKeys,
     Layout,
     Refresh,
     Hidden,
@@ -23,10 +25,12 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 11] = [
+    pub const ALL: [Setting; 13] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
+        Setting::FileSort,
+        Setting::VimKeys,
         Setting::Layout,
         Setting::Refresh,
         Setting::Hidden,
@@ -46,6 +50,8 @@ impl Setting {
             Setting::Editor => "Editor",
             Setting::Skin => "Skin",
             Setting::Display => "Display mode",
+            Setting::FileSort => "File sort",
+            Setting::VimKeys => "Vim navigation",
             Setting::Layout => "Layout at start",
             Setting::Refresh => "Auto-refresh",
             Setting::Hidden => "Hidden files",
@@ -66,6 +72,8 @@ impl Setting {
             Setting::Display => {
                 "auto / truecolor / 256 / 16-color / ASCII (fix tmux or serial console live)"
             }
+            Setting::FileSort => "Files panel order: name, size, modified, or extension (also Alt+S)",
+            Setting::VimKeys => "on: j/k/h/l/g/G and / navigate panels when command line is empty",
             Setting::Layout => "F9 changes it for this session",
             Setting::Refresh => "how often panels re-read on their own",
             Setting::Hidden => "dot-files in Files panels",
@@ -130,6 +138,8 @@ impl App {
                     c.display.label().to_string()
                 }
             }
+            Setting::FileSort => c.file_sort.label().to_string(),
+            Setting::VimKeys => on_off(c.vim_keys),
             Setting::Layout => layout_from(c.layout).label().to_string(),
             Setting::Refresh => c.refresh.label().to_string(),
             Setting::Hidden => if c.show_hidden { "shown" } else { "hidden" }.to_string(),
@@ -192,6 +202,8 @@ impl App {
                 let cur = self.display_override.take().unwrap_or(c.display);
                 c.display = cycle(&DisplayMode::ALL, cur, dir);
             }
+            Setting::FileSort => c.file_sort = cycle(&FileSort::ALL, c.file_sort, dir),
+            Setting::VimKeys => c.vim_keys = !c.vim_keys,
             Setting::Layout => {
                 use LayoutPref::*;
                 c.layout = cycle(&[Split, Detail, Full], c.layout, dir);
@@ -259,7 +271,7 @@ impl App {
         self.save_config();
     }
 
-    fn save_config(&mut self) {
+    pub(crate) fn save_config(&mut self) {
         let status = match self.store.save(&self.config) {
             Ok(()) => (format!("saved to {}", self.store.path.display()), false),
             Err(e) => (format!("{e:#}"), true),

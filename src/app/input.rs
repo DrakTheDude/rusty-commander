@@ -138,6 +138,16 @@ impl App {
                 }
             }
             KeyCode::Char('s') if ctrl => self.open_settings(),
+            KeyCode::Char('s' | 'S')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && self.panels[self.active].provider.source() == Source::Files =>
+            {
+                self.change_setting(crate::settings::Setting::FileSort, 1);
+                self.info(format!("File sort: {}", self.config.file_sort.label()));
+            }
+            KeyCode::Char('b' | 'B') if ctrl => {
+                self.popup = Some(Popup::Bookmarks { selected: 0 });
+            }
             KeyCode::Char('a') if ctrl => self.ask_rusty(),
             KeyCode::Char('k') if ctrl && self.is_agent_active() => {
                 if let Some(msg) = self.panels[self.active].provider.chat_compact() {
@@ -252,6 +262,43 @@ impl App {
                 self.panels[self.active].invert_marks();
                 let n = self.panels[self.active].marks.len();
                 self.info(format!("{n} marked"));
+            }
+            // Optional Vim navigation when enabled in Settings and command line is empty.
+            KeyCode::Char(c @ ('j' | 'k' | 'h' | 'l' | 'g' | 'G' | '/'))
+                if self.config.vim_keys
+                    && !ctrl
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && !self.is_agent_active()
+                    && self.cmdline.is_empty()
+                    && self.prompt.is_none() =>
+            {
+                match c {
+                    'j' => self.move_cursor(1),
+                    'k' => self.move_cursor(-1),
+                    'h' => {
+                        let r = self.panels[self.active].provider.back();
+                        self.apply_nav(r);
+                    }
+                    'l' => self.activate_cursor(),
+                    'g' => {
+                        let p = &mut self.panels[self.active];
+                        if let Some(&first) = p.selectable().first() {
+                            p.cursor = first;
+                        }
+                    }
+                    'G' => {
+                        let p = &mut self.panels[self.active];
+                        if let Some(&last) = p.selectable().last() {
+                            p.cursor = last;
+                        }
+                    }
+                    '/' => {
+                        let p = &mut self.panels[self.active];
+                        p.searching = true;
+                        p.filter.clear();
+                    }
+                    _ => {}
+                }
             }
             KeyCode::Up => self.move_cursor(-1),
             KeyCode::Down => self.move_cursor(1),

@@ -100,6 +100,47 @@ impl DisplayMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileSort {
+    #[default]
+    Name,
+    NameDesc,
+    Size,
+    Modified,
+    Extension,
+}
+
+impl FileSort {
+    pub const ALL: [FileSort; 5] = [
+        FileSort::Name,
+        FileSort::NameDesc,
+        FileSort::Size,
+        FileSort::Modified,
+        FileSort::Extension,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileSort::Name => "name (A→Z)",
+            FileSort::NameDesc => "name (Z→A)",
+            FileSort::Size => "size (largest)",
+            FileSort::Modified => "modified (newest)",
+            FileSort::Extension => "extension",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            FileSort::Name => "name",
+            FileSort::NameDesc => "name↓",
+            FileSort::Size => "size",
+            FileSort::Modified => "date",
+            FileSort::Extension => "ext",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -109,6 +150,10 @@ pub struct Config {
     pub skin: String,
     /// Terminal color & glyph mode (auto, truecolor, color256, ansi16, ascii).
     pub display: DisplayMode,
+    /// Sort order for Files panels (Alt+S cycles live).
+    pub file_sort: FileSort,
+    /// Optional Vim navigation keys (`j/k/h/l/g/G/`) when the command line is empty.
+    pub vim_keys: bool,
     pub layout: LayoutPref,
     pub refresh: Refresh,
     pub show_hidden: bool,
@@ -122,6 +167,8 @@ pub struct Config {
     pub llm_url: String,
     /// Model ID sent to the LLM endpoint (e.g. "qwen3.6-35b-a3b-nothink").
     pub llm_model: String,
+    /// Saved folder bookmarks (`Ctrl+B`).
+    pub bookmarks: Vec<String>,
     /// Keys this version does not know, kept so a save does not delete them.
     #[serde(flatten)]
     pub other: toml::Table,
@@ -133,6 +180,8 @@ impl Default for Config {
             editor: String::new(),
             skin: "ubuntu".into(),
             display: DisplayMode::Auto,
+            file_sort: FileSort::Name,
+            vim_keys: false,
             layout: LayoutPref::Split,
             refresh: Refresh::Normal,
             show_hidden: true,
@@ -141,6 +190,7 @@ impl Default for Config {
             confirm_transfer: true,
             llm_url: crate::llm::DEFAULT_LLM_URL.into(),
             llm_model: crate::llm::DEFAULT_LLM_MODEL.into(),
+            bookmarks: Vec::new(),
             other: toml::Table::new(),
         }
     }

@@ -3425,3 +3425,83 @@ fn ascii_display_mode_emits_pure_ascii_and_runtime_settings_override_works() {
     assert_eq!(app.config.display, crate::config::DisplayMode::Auto);
     assert!(!app.theme.ascii);
 }
+
+#[test]
+fn file_sort_f3_search_bookmarks_and_vim_navigation_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("alpha_dir");
+    fs::create_dir(&sub).unwrap();
+    fs::write(
+        dir.path().join("a.txt"),
+        "first line\nneedle one\nthird\nneedle two\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("b.rs"), "x".repeat(500)).unwrap();
+
+    let cfg_path = dir.path().join("cfg.toml");
+    let mut app = App::new(dir.path().to_path_buf(), cfg_path).unwrap();
+
+    // 1. Alt+S cycles Files sort order: Name -> NameDesc -> Size (b.rs before a.txt).
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+    assert_eq!(app.config.file_sort, crate::config::FileSort::NameDesc);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+    assert_eq!(app.config.file_sort, crate::config::FileSort::Size);
+    let names: Vec<String> = app.panels[0]
+        .provider
+        .items()
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    let b_pos = names.iter().position(|n| n == "b.rs").unwrap();
+    let a_pos = names.iter().position(|n| n == "a.txt").unwrap();
+    assert!(
+        b_pos < a_pos,
+        "Size sort must put 500-byte b.rs ahead of a.txt: {names:?}"
+    );
+
+    // 2. F3 View live `/` search finds both `needle` hits and steps with `n`/`N`.
+    select(&mut app, "a.txt");
+    app.handle_key(key(KeyCode::F(3)));
+    assert!(matches!(app.popup, Some(Popup::FileView(_))));
+    app.handle_key(key(KeyCode::Char('/')));
+    for ch in "needle".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let Some(Popup::FileView(fv)) = &app.popup else {
+        panic!("expected FileView");
+    };
+    assert_eq!(fv.matches, vec![1, 3]);
+    assert_eq!(fv.match_idx, 0);
+    app.handle_key(key(KeyCode::Char('n')));
+    let Some(Popup::FileView(fv)) = &app.popup else {
+        panic!("expected FileView");
+    };
+    assert_eq!(fv.match_idx, 1);
+    app.handle_key(key(KeyCode::Esc)); // clears search
+    app.handle_key(key(KeyCode::Esc)); // closes viewer
+    assert!(app.popup.is_none());
+
+    // 3. Ctrl+B bookmarks active folder and jumps back to it.
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    assert!(matches!(app.popup, Some(Popup::Bookmarks { .. })));
+    app.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(app.config.bookmarks.len(), 1);
+    app.handle_key(key(KeyCode::Esc));
+    app.open_files(0, sub.clone(), None).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.panels[0].provider.current_dir(), Some(dir.path()));
+
+    // 4. Vim navigation (`j/k/G/g//`) works when enabled and cmdline is empty.
+    app.config.vim_keys = true;
+    app.handle_key(key(KeyCode::Char('G')));
+    let last = *app.panels[0].selectable().last().unwrap();
+    assert_eq!(app.panels[0].cursor, last);
+    app.handle_key(key(KeyCode::Char('g')));
+    assert_eq!(app.panels[0].cursor, 0);
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.panels[0].cursor, 1);
+    app.handle_key(key(KeyCode::Char('/')));
+    assert!(app.panels[0].searching);
+}

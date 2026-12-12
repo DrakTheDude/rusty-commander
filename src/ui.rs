@@ -149,6 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 &theme,
                 app.panels[app.active].provider.source(),
                 &unavailable,
+                &app.config.bookmarks,
                 &mut help_max,
             );
             app.hit.help_max = help_max;
@@ -2315,10 +2316,27 @@ fn draw_file_view(f: &mut Frame, fv: &crate::viewer::FileView, t: &Theme, max_ou
     let scroll = fv.scroll.min(max_scroll);
 
     let title = format!(" F3 View · {} [{}] ", fv.title, fv.mode_badge());
-    let footer = if fv.is_markdown() {
-        " ↑↓/PgUp/PgDn scroll · M raw/md · W wrap · F4 edit · Esc close "
+    let footer = if fv.searching {
+        format!(
+            " /{}█  ({} match{}) · Enter lock · Esc clear ",
+            crate::provider::sanitize(&fv.search),
+            fv.matches.len(),
+            if fv.matches.len() == 1 { "" } else { "es" }
+        )
+    } else if !fv.search.is_empty() {
+        let pos = if fv.matches.is_empty() {
+            "0/0".into()
+        } else {
+            format!("{}/{}", fv.match_idx + 1, fv.matches.len())
+        };
+        format!(
+            " Search: /{} ({pos}) · n/N next/prev · / new · Esc clear ",
+            crate::provider::sanitize(&fv.search)
+        )
+    } else if fv.is_markdown() {
+        " ↑↓/PgUp/PgDn scroll · / search · M raw/md · W wrap · F4 edit · Esc close ".into()
     } else {
-        " ↑↓/PgUp/PgDn scroll · W wrap · F4 edit · Esc close "
+        " ↑↓/PgUp/PgDn scroll · / search · W wrap · F4 edit · Esc close ".into()
     };
 
     let mut block = bordered(t, true)
@@ -2360,6 +2378,7 @@ fn draw_popup(
     t: &Theme,
     current: Source,
     unavailable: &[Option<String>],
+    bookmarks: &[String],
     help_max: &mut u16,
 ) -> Option<(Rect, usize)> {
     let mut first_row: Option<usize> = None;
@@ -2552,6 +2571,8 @@ fn draw_popup(
                     "Ctrl+T        switch skin",
                     "Ctrl+F        find by name below this folder (*.rs works);",
                     "              results stream in; Enter shows one in Files",
+                    "Ctrl+B        folder bookmarks (a adds current folder, d removes)",
+                    "Alt+S         cycle Files sort order (name / size / modified / extension)",
                     "Ctrl+O        hide the panels: your shell; exit or Ctrl+D returns",
                     "← → / Del     move cursor & edit text in input line (Ctrl+←/→ word, Home/End)",
                     "Ctrl+V / Y    paste clipboard (or terminal Ctrl+Shift+V); copy input / Agent reply",
@@ -2630,6 +2651,35 @@ fn draw_popup(
                     })
                     .collect(),
             )
+        }
+        Popup::Bookmarks { selected } => {
+            first_row = Some(0);
+            let mut lines: Vec<Line> = if bookmarks.is_empty() {
+                vec![Line::styled(
+                    " No bookmarks yet — press `a` in a Files folder to add one ",
+                    t.popup_dim,
+                )]
+            } else {
+                bookmarks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let shown: String = crate::provider::sanitize(b).chars().take(68).collect();
+                        let line = Line::from(format!(" {shown:<44} "));
+                        if i == *selected {
+                            line.style(t.cursor)
+                        } else {
+                            line
+                        }
+                    })
+                    .collect()
+            };
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                " Enter open · a add current folder · d remove · Esc close ",
+                t.popup_dim,
+            ));
+            ("Bookmarks (Ctrl+B)".into(), lines)
         }
         Popup::Source { selected } => {
             first_row = Some(0);

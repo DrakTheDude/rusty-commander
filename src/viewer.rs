@@ -47,6 +47,12 @@ pub struct FileView {
     pub scroll: u16,
     pub wrap: bool,
     pub render_markdown: bool,
+    /// Live in-viewer search query (`/`), case-insensitive.
+    pub search: String,
+    pub searching: bool,
+    /// Line indices (0-based in `body` lines) matching `search`.
+    pub matches: Vec<usize>,
+    pub match_idx: usize,
 }
 
 impl FileView {
@@ -125,7 +131,74 @@ impl FileView {
             scroll: 0,
             wrap: true,
             render_markdown: is_markdown,
+            search: String::new(),
+            searching: false,
+            matches: Vec::new(),
+            match_idx: 0,
         }
+    }
+
+    /// Recompute case-insensitive matches for `self.search` and jump to the first hit.
+    pub fn update_search(&mut self) {
+        self.matches.clear();
+        self.match_idx = 0;
+        let q = self.search.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        match &self.body {
+            ViewBody::Text { lines, .. } => {
+                // Switch markdown to raw mode when searching so line numbers match exact hits.
+                if self.render_markdown {
+                    self.render_markdown = false;
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q) {
+                        self.matches.push(i);
+                    }
+                }
+            }
+            ViewBody::Binary { hex_lines, .. } => {
+                for (i, (off, hex, ascii)) in hex_lines.iter().enumerate() {
+                    if off.to_ascii_lowercase().contains(&q)
+                        || hex.to_ascii_lowercase().contains(&q)
+                        || ascii.to_ascii_lowercase().contains(&q)
+                    {
+                        self.matches.push(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.jump_to_current_match();
+    }
+
+    pub fn next_match(&mut self, forward: bool) {
+        if self.matches.is_empty() {
+            return;
+        }
+        if forward {
+            self.match_idx = (self.match_idx + 1) % self.matches.len();
+        } else if self.match_idx == 0 {
+            self.match_idx = self.matches.len() - 1;
+        } else {
+            self.match_idx -= 1;
+        }
+        self.jump_to_current_match();
+    }
+
+    fn jump_to_current_match(&mut self) {
+        if let Some(&line_idx) = self.matches.get(self.match_idx) {
+            // Account for the 2-line metadata strip at the top of the viewer.
+            self.scroll = (line_idx as u16).saturating_add(2).saturating_sub(2);
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search.clear();
+        self.searching = false;
+        self.matches.clear();
+        self.match_idx = 0;
     }
 
     pub fn is_markdown(&self) -> bool {
@@ -275,7 +348,17 @@ impl FileView {
                     if lines.is_empty() {
                         out.push(Line::styled(" (empty file)", t.dim));
                     } else if self.wrap {
+                        let active_hit = self.matches.get(self.match_idx).copied();
                         for (idx, raw) in lines.iter().enumerate() {
+                            let is_hit = !self.search.trim().is_empty()
+                                && self.matches.binary_search(&idx).is_ok();
+                            let gutter_style = if active_hit == Some(idx) {
+                                t.title_active
+                            } else if is_hit {
+                                t.marked
+                            } else {
+                                t.dim
+                            };
                             let gutter_first = format!(" {:>w$} │ ", idx + 1, w = num_w);
                             let gutter_cont = format!(" {:>w$} · ", "", w = num_w);
                             let wrapped = crate::highlight::render_code_lines_with_lang(
@@ -283,7 +366,7 @@ impl FileView {
                                 lang,
                                 width,
                                 &gutter_first,
-                                t.dim,
+                                gutter_style,
                                 t.panel,
                                 t,
                             );
@@ -297,7 +380,17 @@ impl FileView {
                             }
                         }
                     } else {
+                        let active_hit = self.matches.get(self.match_idx).copied();
                         for (idx, raw) in lines.iter().enumerate() {
+                            let is_hit = !self.search.trim().is_empty()
+                                && self.matches.binary_search(&idx).is_ok();
+                            let gutter_style = if active_hit == Some(idx) {
+                                t.title_active
+                            } else if is_hit {
+                                t.marked
+                            } else {
+                                t.dim
+                            };
                             let clipped: String = if raw.chars().count() > code_w {
                                 raw.chars()
                                     .take(code_w.saturating_sub(1))
@@ -308,7 +401,7 @@ impl FileView {
                             };
                             let mut spans = vec![Span::styled(
                                 format!(" {:>w$} │ ", idx + 1, w = num_w),
-                                t.dim,
+                                gutter_style,
                             )];
                             spans.extend(highlight_line(&clipped, lang, t.panel, t));
                             out.push(Line::from(spans));
