@@ -1,189 +1,122 @@
 # rusty-commander
 
-A two-panel terminal workspace for Ubuntu and Debian, in the Norton Commander tradition: a clean
-top menu bar with live system badges, two flexible panels, a rolling headline & job bar right
-above a live command line, and an F-key bar.
+[![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander-releases)](https://github.com/DrakTheDude/rusty-commander-releases/releases/latest)
+[![CI](https://github.com/DrakTheDude/rusty-commander-releases/actions/workflows/ci.yml/badge.svg)](https://github.com/DrakTheDude/rusty-commander-releases/actions/workflows/ci.yml)
 
-The panels are not just files. Each one can show **Agent** (a local LLM assistant with gated
-system tools and a live telemetry cockpit), **Applications**, **Containers**, **Files**,
-**Jobs** (durable background transfers & shell jobs that survive `Ctrl+Q` and SSH drops),
-**Kubernetes**, **Network** (live interfaces, shares & mounts, SSH hosts, and listening ports),
-**Performance** (with live NVIDIA & native AMD GPU/APU telemetry and Windows host stats on WSL),
-**Processes**, or **Services** — and the F-keys change to match what is selected.
+A fast, open-source two-panel terminal workspace for Linux in the Norton Commander tradition — built in pure Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL/C dependencies, and zero desktop requirements.
 
-It runs in any terminal — including over SSH and bare Ubuntu Server consoles (`TERM=linux`),
-with automatic color & glyph adaptation and zero GNOME dependencies — works with the keyboard or
-the mouse, and ships in two skins (**Ubuntu** and **Classic** Norton Commander blue, `Ctrl+T`).
-See [CHANGELOG.md](CHANGELOG.md) for what's new in every release.
+Manage **files, durable background jobs, systemd services, Docker containers, Kubernetes clusters, network interfaces & SSH hosts, processes, AMD/NVIDIA GPU & system telemetry, and a safety-gated local LLM agent** from a single keyboard- and mouse-driven TUI.
 
-![Agent panel with live F9 Telemetry & Braille decode-speed graph](screenshots/agent-detail-cockpit.png)
+![Agent Detail cockpit in Ubuntu skin with live tool calls, GPU/VRAM/context gauges, decode-speed graph, and F7 benchmark leaderboard](screenshots/agent-detail-ubuntu.jpg)
+
+---
+
+## Highlights
+
+- **Pure Rust, single binary:** No Tokio/async runtime or external TLS/C libraries. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
+- **Works on every terminal:** Automatically adapts between 24-bit Truecolor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling).
+- **Safety-first & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive folder deletes measure file/byte cost first and require `D`; every mutating action verifies real system state afterwards instead of trusting exit codes.
+- **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects.
+- **Local-first AI Agent (`Rusty`):** Talks directly to any local OpenAI-compatible `/v1` server (`llama-swap` / `llama.cpp`, Ollama, vLLM) with **30 Rust-enforced tools**, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
+
+---
+
+## The 10 Panels (`F2 Source`)
+
+Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar adapts per panel and per selected item:
+
+| Panel | What it shows | Key actions |
+|---|---|---|
+| **Agent** | Local LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
+| **Applications** | Installed `.desktop` launchers across system & user dirs | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
+| **Containers** | Docker containers grouped by Compose project with live `docker stats` | `Enter` open project / logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop, `F8` Remove |
+| **Files** | Classic dual-pane file manager with built-in **`F3 View`** (syntax/Markdown/image/hex viewer) | `F3` View, `F4` Edit, `F5` Copy, `F6` Move, `F7` Mkdir, `F8` Delete, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
+| **Jobs** | Detached durable background jobs with live progress, MB/s, and ETA | `Enter` jump to destination / inspect, `F3` view shell log, `F7` Clear done, `F8` Cancel / Remove |
+| **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads → Pods** via `kubectl` | `Enter` drill / pod logs, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
+| **Network** | Live **Interfaces** (2-min RX/TX graphs), SMB/NFS **Shares**, `~/.ssh/config` **SSH Hosts**, and listening **Ports** | `Enter` open share / launch `ssh`, `F4` Active/All, `F5` Mount, `F6` Probe, `F7` Ping, `F8` Unmount / Forget |
+| **Performance** | Per-core CPU, memory, swap, **NVIDIA** (`nvidia-smi`) & native **AMD** (`amdgpu` sysfs/hwmon — APU GTT + VRAM carve-out & discrete VRAM), disk space/I/O, NICs, and WSL2 Windows host stats | `F4` Storage space vs I/O, `F9` live 2-minute Detail graphs |
+| **Processes** | Direct `/proc` viewer (identity-bound by PID + start time; protects init, `sshd`, `dbus`, and self) | `F4` Mine/All, `F6` Sort (CPU/Mem/PID/Name), `F7` Force Kill (`SIGKILL`), `F8` Term (`SIGTERM`) |
+| **Services** | `systemd` units with live post-action state verification | `Enter` journal logs, `F4` `systemctl edit` override, `F5`–`F8` Start / Restart / Stop / Enable-Disable |
+
+> **Tip:** Press **`Ctrl+A`** from any non-Agent panel to open Rusty in the opposite panel with the selected item's path and context pre-filled.
+
+---
+
+## Screenshots
+
+### Dual-Pane Files & Rolling Headline Bar
+Two-pane navigation with `F3 View` (syntax-highlighted code, rendered Markdown, image dimensions, hex dump), non-clobbering copy/move, recursive `Ctrl+F` find, and a bottom headline ticker that turns into live job progress bars and verdicts without jumping the layout.
+
+![Dual-pane Files panel in Ubuntu skin](screenshots/files-dual-pane.jpg)
+
+### Agent (`Rusty`) + Systemd Services
+Streaming Markdown tables and multi-tool diagnostics side-by-side with live `systemd` units.
+
+![Agent panel with Markdown table beside systemd Services panel](screenshots/agent-services.jpg)
+
+### Safety-Gated Agent Actions (Inline Pause → Ephemeral Modal → Verified Result)
+Mutating tools never execute silently. Rusty pauses inline with a hazard-stripe banner and preview, then opens a single-use 60-second approval modal where **`Enter` is deliberately ignored** — only **`A`** approves.
+
+![Agent paused inline before delete_path approval gate with hazard-stripe banner](screenshots/agent-gate-paused.jpg)
+
+![Ephemeral single-use approval modal showing measured scope and preconditions](screenshots/agent-approval-modal.jpg)
+
+Toggle anytime with **`Ctrl+T`** between the **Ubuntu** and **Classic Norton Commander** skins — here showing the verified postcondition result alongside live `F9` telemetry and the persistent `F7` benchmark leaderboard:
+
+![Agent Detail cockpit in Classic Norton Commander skin with verified tool result](screenshots/agent-detail-classic.jpg)
+
+### Kubernetes + Docker Containers
+Drill from contexts down to pods on the left while managing Compose stacks and containers on the right.
+
+![Kubernetes contexts panel beside Docker Containers grouped by Compose project](screenshots/kubernetes-containers.png)
+
+### Network + Processes
+Live interfaces, listening sockets, SMB/NFS shares, and SSH hosts next to a direct `/proc` process manager.
+
+![Network interfaces and listening ports beside Processes sorted by CPU](screenshots/network-processes.jpg)
+
+### Durable Background Jobs + Applications
+Long copies, cross-filesystem moves, recursive deletes, and `bg <cmd>` shell tasks continue running even after you quit `rusty-commander` or drop SSH.
+
+![Durable Jobs panel beside installed Applications panel](screenshots/jobs-applications.png)
+
+---
+
+## Local LLM Agent & Safety Architecture
+
+All **30 MCP-shaped tools** are parsed, validated, and enforced in Rust outside the model:
+
+- **17 read-only tools** run automatically: workspace context, file listing, recursive `find_files`, file reading, system summary, processes, systemd status/logs, Docker containers/logs, disk usage, AMD/NVIDIA GPU status, LLM/benchmark status, network interfaces, listening ports, and Kubernetes workloads/pod logs.
+- **13 gated mutating tools** require explicit human approval (`A` in the ephemeral 60 s modal) and run TOCTOU + postcondition checks: `write_text_file`, `edit_text_file` (unified diff preview), `copy_file`, `copy_directory`, `move_file` (cross-filesystem), `delete_path` (measured scope), `mkdir`, `diagnostic_snapshot`, `signal_process`, `restart_service`, `restart_container`, `scale_k8s_workload`, and `rollout_restart_k8s`.
+- **Fail-closed protections:** Unknown tools and critical targets (PID 1/2, kernel threads, this app & ancestors, `sshd`/`dbus`, `/`, `$HOME`, mount points, scaling `kube-system` to 0) are hard-denied before any gate opens. All actions log redacted JSONL to `~/.local/state/rusty-commander/agent.jsonl`.
+- **Companion docs & stack:** See [docs/local-llm.md](docs/local-llm.md) for measured 8 GB–24 GB GPU model benchmarks and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose stack + optional Windows WSL2 tray monitor.
+
+---
 
 ## Install
 
-Download the `.deb` for your machine from [Releases](../../releases/latest) (`amd64` for most
-PCs and servers, `arm64` for ARM boards and servers), verify `SHA256SUMS`, and install:
+### Ubuntu 22.04+ / Debian 12+ (`.deb`)
+
+Download the `.deb` (`amd64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/DrakTheDude/rusty-commander-releases/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 sudo apt install ./rusty-commander_<version>-1_amd64.deb
 ```
 
-On non-Debian distros (RHEL, Rocky, Alma, Alpine, rescue ISOs), grab the zero-dependency static
-`musl` tarball (`rusty-commander-<version>-x86_64-linux-musl.tar.gz` or `aarch64-linux-musl.tar.gz`)
-from [Releases](../../releases/latest) and copy `rusty-commander` into `/usr/local/bin/`.
+### Static Linux Binary (RHEL / Rocky / Alma / Alpine / Rescue ISOs)
 
-Start it with `rusty-commander` (optional flags: `--color auto|truecolor|256|16|ascii`, `--ascii`,
-`--version`), or from your desktop's app menu.
+Zero dynamic dependencies (`musl` static binary for `x86_64` and `aarch64`):
 
-- **Upgrade:** install the newer `.deb` the same way.
-- **Had `drax-commander`?** That was this app's old name. Installing `rusty-commander` replaces
-  it and migrates your settings, history, and recent shares automatically on first start.
-- **Remove:** `sudo apt remove rusty-commander`
-- **Requirements:** Ubuntu 22.04+ or Debian 12+ (`glibc >= 2.35`).
+```bash
+tar -xzf rusty-commander-<version>-x86_64-linux-musl.tar.gz
+sudo install -m 755 rusty-commander-<version>-x86_64-linux-musl/rusty-commander /usr/local/bin/
+```
 
-## Panels (`F2 Source`, alphabetical)
+### Build from Source
 
-- **Agent (Rusty):** Talk to any local OpenAI-compatible LLM (`llama-swap` / `llama.cpp`,
-  Ollama, vLLM) right beside your panels — zero cloud keys, Unicode-aligned Markdown tables, and
-  IDE-style syntax & red/green unified-diff highlighting across both skins. Chat and `F7 Bench`
-  leaderboards persist across restarts (`F4 New` clears the saved chat while keeping your saved
-  benchmarks, `F5 Model` switches models, `F7 Bench` benchmarks the active model, `F8`/`Ctrl+C`
-  stops a reply or benchmark). Press **`Ctrl+A`** from any panel to hand off the selected item to
-  Rusty in the opposite panel. LLM-dependent controls automatically grey out when no local LLM is
-  reachable.
-  - **30 built-in tools, enforced in Rust outside the model:** 17 read-only inspections (files,
-    recursive `find_files`, processes, services & logs, Docker containers & logs, live network
-    interfaces & listening ports, Kubernetes workloads & pod logs, disk, GPU, and `get_llm_status`
-    including saved cross-session `F7 Bench` results) run automatically. 13 mutating tools
-    (creating text files or executable scripts, surgical `edit_text_file` with unified diff
-    preview, `copy_file`/`copy_directory`, cross-filesystem `move_file`, measured `delete_path`,
-    `mkdir -p`, diagnostic snapshots, signalling processes, restarting services or containers,
-    scaling or rollout-restarting Kubernetes workloads) pause inline with a preview first, then
-    require explicit confirmation (`Enter`/`F6` → `A`; `Enter` inside the modal is ignored;
-    single-use 60 s token; verified afterwards). Protected targets (PID 1/2, kernel threads, this
-    app, `sshd`/`dbus`, `/`, `$HOME`, system dirs, mount points, scaling `kube-system` to 0) fail
-    closed automatically.
-  - **`F9` Detail & Full Screen:** Press `F9` once for **`Agent · Telemetry & Bench`** (live
-    `tok/s`, TTFT, GPU/VRAM & dynamic auto-detected context gauges, live Braille decode-speed
-    graph, and score-ranked persistent `F7 Bench` leaderboard). `F7` arms with a warning, warms up
-    the model, and runs a 6-step speed + tool/safety + ops-reasoning benchmark with a live progress
-    bar in the headline bar. Press `F9` again for a centered Full-Screen chat with a live HUD bar
-    and rotating ASCII Rusty gear.
-  - **Smart Context & QoL:** Auto-compacts bulky older tool outputs before hitting context limits
-    (plus automatic HTTP 400 recovery retry), with `Ctrl+K` manual compact, `Ctrl+E`/`Ctrl+X`
-    prompt history recall, and `Ctrl+Y` OSC 52 clipboard copy of the last code block or reply.
-  - See [docs/local-llm.md](docs/local-llm.md) for measured model benchmarks (8 GB to 24 GB GPUs)
-    and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose
-    stack and optional Windows WSL2 system tray.
-- **Applications:** Launch (`F5`), edit a user launcher copy (`F4`), or uninstall (`F8`).
-- **Containers:** Docker containers grouped by Compose project; logs (`Enter`), shell (`F4`),
-  start (`F5`), restart (`F6`), stop (`F7`), remove (`F8`).
-- **Files:** Built-in **`F3 View`** read-only file viewer (line-numbered syntax highlighting with
-  wrap toggle, rendered Markdown with `M` raw toggle, PNG/JPEG/GIF/WebP/BMP dimension header
-  inspection, and hex dump for binaries); durable background copy (`F5`), move (`F6`), and
-  measured recursive delete (`F8`) through safe dialogs that never overwrite without asking;
-  new folder (`F7`); edit (`F4`); recursive find (`Ctrl+F`). Mark multiple items with `Insert`
-  (or `+` / `-` by glob such as `*.log`, `*` to invert) to act on them together.
-- **Jobs:** Live monitor for **durable background jobs** that run in detached worker processes
-  (`rusty-commander --run-job`) and survive `Ctrl+Q`, terminal closes, and SSH disconnects.
-  Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks from the command line, and large
-  (`≥ 64 MiB`) Agent transfers detach automatically with live MB/s and ETA in the headline bar
-  (`F3` views shell logs, `Enter` jumps to transfer destinations, `F8` cancels or removes, `F7`
-  clears finished jobs).
-- **Kubernetes:** Drill through **Contexts → Namespaces → Workloads** (`F4` toggles `AllPods`)
-  **→ Pods** via `kubectl`; pod logs (`Enter`), shell (`F4`), verified Scale (`F5`), verified
-  Rollout Restart (`F6`), Events / Previous logs (`F7`), armed Delete / Scale 0 (`F8`). Greyed out
-  in `F2` with the reason when `kubectl` or kubeconfig contexts are absent.
-- **Network:** Four live sections (**Interfaces**, **Shares**, **SSH Hosts**, **Ports**): live NICs
-  with `F4 All/Active` and 2-minute dual-series RX/TX Braille graphs in `F9` Detail; SMB/NFS shares
-  (`F5 Mount`, `F6 Probe`, `F7 Ping`, `F8 Unmount/Forget`, `Enter` opens in Files); **SSH Hosts**
-  parsed from `~/.ssh/config` (`Enter` launches `ssh`, `F6` probes port RTT, `F7` pings); and local
-  TCP/UDP listening sockets with owning PID/process and peer counts.
-- **Performance:** Live CPU per core, memory, swap, NVIDIA (`nvidia-smi`) and native AMD
-  (`amdgpu` sysfs/hwmon, including unified-memory APUs with GTT + VRAM carve-out) **GPU**
-  utilization / temperature / power / clock and **VRAM / GTT** (when present), disks with space
-  and read/write (`F4`), and active network links. `F9` Detail draws a live 2-minute graph for
-  the highlighted resource. On WSL2, shows the **Windows host** CPU, RAM, and drives first.
-- **Processes:** Sort by CPU, memory, PID, or name (`F6`); `F8` sends `SIGTERM` and verifies
-  exit, `F7` forces `SIGKILL` as a separate armed step. Identity-bound by PID + start time.
-- **Services:** Inspect systemd units, tail journal logs (`Enter`), edit via override (`F4`),
-  start/restart/stop/enable/disable — verified by live unit state afterwards.
-
-Every mutating action verifies what is actually true afterwards instead of blindly trusting an
-exit code.
-
-## Screenshots
-
-**Gated approval flow (`F9` Detail):** Rusty explains what it's about to write, pauses inline
-with a syntax-highlighted preview, and opens an ephemeral single-use approval modal (`A` approves,
-`Enter` is ignored) beside live GPU/VRAM and speed telemetry.
-
-![Agent inline pause and ephemeral approval modal with syntax-highlighted preview](screenshots/agent-approval-gate.png)
-
-**Centered Full-Screen Agent (`F9` Full) in Classic Norton Commander skin (`Ctrl+T`):** Clean
-106-column reading frame with a live Rusty HUD bar (`tok/s`, VRAM, GPU %, context %) and bottom
-headline bar.
-
-![Full-screen Agent panel in Classic Norton Commander skin](screenshots/agent-fullscreen-classic.png)
-
-**Performance (with live NVIDIA GPU & VRAM) + `F2` Source picker:** Alphabetical panel switcher
-over the live Performance monitor (Windows host + RTX 4090 GPU/VRAM + 32-core WSL VM) and Files.
-
-![Performance panel with GPU and VRAM rows and alphabetical F2 panel picker](screenshots/performance-f2-picker.png)
-
-**Agent + `Ctrl+S` Settings:** Switch skins, choose local LLM endpoints (`llama-swap` on `:9292`
-or Ollama on `:11434`), and rotate live models with arrow keys.
-
-![Agent panel with Ctrl+S settings open](screenshots/agent-settings.png)
-
-**Agent + Files + optional Windows WSL2 GPU Tray:** After approval, `check_and_install_python.sh`
-is written as executable (`0755`), verified, and reflected immediately in Files; the companion
-tray in [`examples/llm-stack/tray/`](examples/llm-stack/tray/) monitors VRAM and unloads models
-in one click.
-
-![Agent creating an executable script beside Files with the Windows WSL2 LLM tray](screenshots/agent-files-tray.png)
-
-**Containers** in the Classic skin: a Compose project opened, with `F3` showing image, restart
-policy, and mounts.
-
-![Containers in the Classic Norton Commander skin](screenshots/containers-classic.png)
-
-## Keys at a glance
-
-| key | does |
-|---|---|
-| `Tab` | switch between panels |
-| `Enter` | open folder / run app / service or container logs / submit Agent chat or open paused gate |
-| `Backspace` | up one folder |
-| `F1` | help: full key reference in the app |
-| `F2` | choose what this panel shows (alphabetical) |
-| `F3` | **View** regular files (syntax/Markdown/image/hex) or **Info** for other items |
-| `F4`–`F8` | context actions for the active panel (Agent: `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8` Stop) |
-| `F9` | layout: **Split** (two panels) → **Detail** (wide panel + live telemetry/graphs) → **Full** |
-| `F10` | filter this panel (`Enter` keeps, `Esc` clears) |
-| `Ctrl+F` | recursive find by name below this folder (`*.rs`, etc.) |
-| `Ctrl+A` | **Ask Rusty** — open Agent opposite with the selected item's context pre-filled |
-| `Ctrl+K` / `Ctrl+Y` | Agent: compact older context / copy last code block or reply (OSC 52) |
-| `Ctrl+O` | drop into your shell in this folder (`Ctrl+D` or `exit` returns) |
-| `bg <cmd>` | run `<cmd>` as a durable background shell job (survives `Ctrl+Q`; `F2 → Jobs`) |
-| `Ctrl+T` | toggle skin (Ubuntu / Classic) |
-| `Ctrl+S` | settings (or click **≡ Settings**) |
-| `Ctrl+Q` / `×` | quit |
-
-**Two presses for anything destructive.** Delete, stop, kill, unmount: the first press arms it
-(red), the same key again acts, any other key cancels. Folder deletion measures files, folders,
-size, and largest items first, and only **`D`** deletes.
-
-## Settings (`Ctrl+S`)
-
-Saved atomically to `~/.config/rusty-commander/config.toml`: editor, skin (Ubuntu / Classic),
-display mode (auto / truecolor / 256-color / 16-color / ASCII), startup layout, auto-refresh
-pace, hidden files, mouse support, headline ticker mode, copy/move confirmation, **LLM endpoint**,
-and **LLM model** (live arrow rotation across `/v1/models`).
-
-## Build from source
-
-Requires Rust stable (`edition = "2024"`, zero external C/OpenSSL dependencies):
+Requires Rust stable (`edition = "2024"`):
 
 ```bash
 git clone https://github.com/DrakTheDude/rusty-commander-releases.git
@@ -192,20 +125,50 @@ cargo build --release
 ./target/release/rusty-commander
 ```
 
-Run the test & lint suite:
+Run lints and tests:
 
 ```bash
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-## Feedback & Contributing
+---
 
-Built by **Petr Draxler**. Bug reports, feature ideas, and pull requests are welcome via
-[GitHub Issues](https://github.com/DrakTheDude/rusty-commander-releases/issues).
+## CLI Options & Key Reference
 
-## License
+```text
+rusty-commander [OPTIONS]
+  --color <MODE>      Override color/display mode: auto, truecolor, 256, 16, ascii
+  --ascii             Force 16-color pure 7-bit ASCII mode (serial / IPMI / minimal TTY)
+  -V, --version       Print version and exit
+  -h, --help          Print help and exit
+  --dump-tool-schemas Print Agent tool JSON schemas and exit
+```
 
-MIT License — copyright (c) 2026 Petr Draxler. See [LICENSE](LICENSE). Bundled open-source
-dependencies keep their own licenses in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) (also
-installed under `/usr/share/doc/rusty-commander/`).
+| Key / Command | Action |
+|---|---|
+| `Tab` | Switch active panel |
+| `Enter` | Open folder / launch app / view logs / run command line / submit chat or open approval gate |
+| `Backspace` | Go up one level |
+| `F1` | Built-in scrollable help |
+| `F2` | Switch panel source (alphabetical) |
+| `F3` | **View** regular files (syntax, Markdown, image, hex) or show item **Info** |
+| `F4`–`F8` | Context-sensitive actions for the active panel and item |
+| `F9` | Cycle layout: **Split** → **Detail** (live telemetry/graphs) → **Full** |
+| `F10` | Live filter current panel (`Enter` keeps, `Esc` clears) |
+| `Ctrl+F` | Recursive file search below current folder (`*.rs`, etc.) |
+| `Ctrl+A` | **Ask Rusty** — open Agent opposite with selected item's context pre-filled |
+| `Ctrl+K` / `Ctrl+Y` | Agent: compact older tool outputs / copy last code block or reply |
+| `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
+| `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
+| `Ctrl+T` | Toggle skin (**Ubuntu** / **Classic**) |
+| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, layout, refresh, editor, LLM URL/model) |
+| `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
+
+---
+
+## Changelog, Contributing & License
+
+- **Release history:** See [CHANGELOG.md](CHANGELOG.md).
+- **Feedback & PRs:** Built by **Petr Draxler**. Issues and pull requests are welcome via [GitHub Issues](https://github.com/DrakTheDude/rusty-commander-releases/issues).
+- **License:** [MIT License](LICENSE) — copyright (c) 2026 Petr Draxler. Third-party crate notices are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
