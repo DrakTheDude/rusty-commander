@@ -4509,7 +4509,7 @@ mod tests {
         };
         let text = shot(&mut app);
         let about = format!(
-            "rusty-commander {} · Petr Draxler · github.com/DrakTheDude/rusty-commander-releases",
+            "rusty-commander {} · Petr Draxler · github.com/DrakTheDude/rusty-commander",
             env!("CARGO_PKG_VERSION")
         );
         assert!(text.contains(&about), "about line on screen");

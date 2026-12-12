@@ -184,7 +184,7 @@ jobs:
           sudo install -m 755 rusty-commander-${ver}-x86_64-linux-musl/rusty-commander /usr/local/bin/
           \`\`\`
 
-          See [README.md](https://github.com/DrakTheDude/rusty-commander-releases/blob/main/README.md) for keys and panels, and [CHANGELOG.md](https://github.com/DrakTheDude/rusty-commander-releases/blob/main/CHANGELOG.md) for the full release history.
+          See [README.md](https://github.com/DrakTheDude/rusty-commander/blob/main/README.md) for keys and panels, and [CHANGELOG.md](https://github.com/DrakTheDude/rusty-commander/blob/main/CHANGELOG.md) for the full release history.
           EOF
           } > /tmp/release-notes.md
       - uses: softprops/action-gh-release@v3

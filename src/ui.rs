@@ -2213,7 +2213,7 @@ fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) {
 
 /// Shown at the bottom of F1 Help.
 const AUTHOR: &str = "Petr Draxler";
-const REPO: &str = "github.com/DrakTheDude/rusty-commander-releases";
+const REPO: &str = "github.com/DrakTheDude/rusty-commander";
 
 /// Paths under the home folder read better as `~/…`.
 fn tilde(s: &str) -> String {

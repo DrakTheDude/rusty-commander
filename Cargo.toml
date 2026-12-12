@@ -3,7 +3,7 @@ name = "rusty-commander"
 version = "1.7.2"
 edition = "2024"
 description = "Two-panel terminal workspace: files, durable jobs, apps, services, containers, kubernetes, network, processes, performance, local LLM agent"
-repository = "https://github.com/DrakTheDude/rusty-commander-releases"
+repository = "https://github.com/DrakTheDude/rusty-commander"
 license = "MIT"
 publish = false
 

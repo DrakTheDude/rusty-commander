@@ -1,8 +1,8 @@
 # rusty-commander
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander-releases)](https://github.com/DrakTheDude/rusty-commander-releases/releases/latest)
-[![CI](https://github.com/DrakTheDude/rusty-commander-releases/actions/workflows/ci.yml/badge.svg)](https://github.com/DrakTheDude/rusty-commander-releases/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander)](https://github.com/DrakTheDude/rusty-commander/releases/latest)
+[![CI](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml/badge.svg)](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml)
 
 A fast, open-source two-panel terminal workspace for Linux in the Norton Commander tradition — built in pure Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL/C dependencies, and zero desktop requirements.
 
@@ -98,7 +98,7 @@ All **30 MCP-shaped tools** are parsed, validated, and enforced in Rust outside 
 
 ### Ubuntu 22.04+ / Debian 12+ (`.deb`)
 
-Download the `.deb` (`amd64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/DrakTheDude/rusty-commander-releases/releases/latest):
+Download the `.deb` (`amd64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/DrakTheDude/rusty-commander/releases/latest):
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
@@ -119,8 +119,8 @@ sudo install -m 755 rusty-commander-<version>-x86_64-linux-musl/rusty-commander 
 Requires Rust stable (`edition = "2024"`):
 
 ```bash
-git clone https://github.com/DrakTheDude/rusty-commander-releases.git
-cd rusty-commander-releases
+git clone https://github.com/DrakTheDude/rusty-commander.git
+cd rusty-commander
 cargo build --release
 ./target/release/rusty-commander
 ```
@@ -170,5 +170,5 @@ rusty-commander [OPTIONS]
 ## Changelog, Contributing & License
 
 - **Release history:** See [CHANGELOG.md](CHANGELOG.md).
-- **Feedback & PRs:** Built by **Petr Draxler**. Issues and pull requests are welcome via [GitHub Issues](https://github.com/DrakTheDude/rusty-commander-releases/issues).
+- **Feedback & PRs:** Built by **Petr Draxler**. Issues and pull requests are welcome via [GitHub Issues](https://github.com/DrakTheDude/rusty-commander/issues).
 - **License:** [MIT License](LICENSE) — copyright (c) 2026 Petr Draxler. Third-party crate notices are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).
