@@ -3,6 +3,25 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.10.0] - 2026-12-12
+
+### Added
+- **Expanded Agent to 35 Built-In Tools (20 Read-Only + 15 Gated, strictly schema-typed):**
+  - **New Read-Only Tools (also exposed via `--mcp-server`):**
+    - `search_file_content` — bounded pure-Rust recursive text/grep search inside UTF-8 files (optional `glob` and `case_sensitive`, skips binaries, symlinks, and `.git`/`target`/`node_modules`, capped at 50 matches).
+    - `list_durable_jobs` — inspects `F2 → Jobs` durable transfers and `bg` shell tasks, plus optional `job_id` + `log_lines` to tail shell logs.
+    - `inspect_archive` — lists members (flat listing in 1 call for archives ≤ 100 members, directory drill-down for larger archives) or previews text files inside `.tar*`/`.zip`/`.deb` archives without unpacking.
+  - **New Gated Tools (behind the ephemeral 60 s `A`-only approval modal + post-verification):**
+    - `chmod_path` — octal (`0755`) or symbolic (`+x`, `go-rwx`) permission changes with protected-path/symlink guards and on-disk mode verification.
+    - `extract_archive` — flattened file/folder extraction from `.tar*`/`.zip`/`.deb` archives with Zip-Slip path-traversal protection and output verification.
+  - **Zero-Slot Upgrades to Existing Tools:**
+    - `list_containers` now supports `view: "containers" | "images" | "volumes"`.
+    - `list_k8s_workloads` now supports `cronjobs`, `services`, `ingresses`, and `configmaps` (also included in `all`).
+    - `delete_path` now supports optional `use_trash: bool` (defaults to your `Delete to Trash` setting).
+
+### Improved
+- **Smarter Agent Tool Loop & Graceful Cap Summary:** Raised `MAX_TOOL_ITERATIONS` from `6` to `12`, updated the system prompt to encourage batching read-only tool calls, and replaced the hard error on hitting the iteration cap with a graceful tool-free final synthesis turn (`tools: None`) so Rusty always summarizes everything gathered.
+
 ## [1.9.1] - 2026-12-12
 
 ### Fixed
