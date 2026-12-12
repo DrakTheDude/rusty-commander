@@ -31,6 +31,36 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub const DEFAULT_LLM_URL: &str = "http://127.0.0.1:9292/v1";
 pub const DEFAULT_LLM_MODEL: &str = "qwen3.6-35b-a3b-nothink";
+pub const DEFAULT_API_KEY_ENV: &str = "RUSTY_LLM_API_KEY";
+
+static API_KEY_ENV: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Configure which environment variable supplies the `Authorization: Bearer <key>` token.
+/// Raw secrets are never persisted in `config.toml`.
+pub fn set_api_key_env(var_name: &str) {
+    if let Ok(mut guard) = API_KEY_ENV.write() {
+        let trimmed = var_name.trim();
+        *guard = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+}
+
+/// Resolve the active Bearer token from the configured env var, falling back to `RUSTY_LLM_API_KEY`,
+/// and finally `"local"` for unauthenticated local inference servers.
+pub fn resolve_api_key() -> String {
+    let configured = API_KEY_ENV.read().ok().and_then(|g| g.clone());
+    if let Some(var) = configured
+        && let Ok(val) = std::env::var(&var)
+        && !val.trim().is_empty()
+    {
+        return val.trim().to_string();
+    }
+    if let Ok(val) = std::env::var(DEFAULT_API_KEY_ENV)
+        && !val.trim().is_empty()
+    {
+        return val.trim().to_string();
+    }
+    "local".into()
+}
 
 /// Local presets offered when cycling `LLM endpoint` in Settings.
 pub const URL_PRESETS: [&str; 2] = ["http://127.0.0.1:9292/v1", "http://127.0.0.1:11434/v1"];
@@ -131,9 +161,80 @@ pub enum StreamEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HttpUrl {
+    tls: bool,
     host: String,
     port: u16,
     base_path: String,
+}
+
+enum HttpStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl HttpStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.sock.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_write_timeout(dur),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.sock.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    use std::sync::{Arc, OnceLock};
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("valid TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(client_cfg)
+    });
+    Ok(cfg.clone())
 }
 
 impl HttpUrl {
@@ -142,15 +243,17 @@ impl HttpUrl {
         if trimmed.is_empty() {
             bail!("LLM endpoint is empty (set it in Ctrl+S Settings)");
         }
-        let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-            r
-        } else if trimmed.starts_with("https://") {
-            bail!(
-                "https:// endpoints are not supported yet; use a local http:// URL (e.g. {DEFAULT_LLM_URL})"
-            );
+        let (tls, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(_r) = trimmed.strip_prefix("https://") {
+            #[cfg(not(feature = "tls"))]
+            bail!("https:// requires building with the `tls` feature enabled");
+            #[cfg(feature = "tls")]
+            (true, _r)
         } else {
-            bail!("LLM endpoint must start with http:// (got `{trimmed}`)");
+            bail!("LLM endpoint must start with http:// or https:// (got `{trimmed}`)");
         };
+        let default_port = if tls { 443 } else { 80 };
         let (authority, path_part) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, ""),
@@ -167,7 +270,7 @@ impl HttpUrl {
             let p = if let Some(ps) = tail.strip_prefix(':') {
                 ps.parse::<u16>().context("invalid port in LLM endpoint")?
             } else if tail.is_empty() {
-                80
+                default_port
             } else {
                 bail!("invalid authority `{authority}`");
             };
@@ -176,12 +279,13 @@ impl HttpUrl {
             let p = ps.parse::<u16>().context("invalid port in LLM endpoint")?;
             (h.to_string(), p)
         } else {
-            (authority.to_string(), 80)
+            (authority.to_string(), default_port)
         };
         if host.is_empty() {
             bail!("LLM endpoint is missing a host");
         }
         Ok(Self {
+            tls,
             host,
             port,
             base_path: path_part.trim_end_matches('/').to_string(),
@@ -189,8 +293,15 @@ impl HttpUrl {
     }
 
     fn host_header(&self) -> String {
+        let default_port = if self.tls { 443 } else { 80 };
         if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
+            if self.port == default_port {
+                format!("[{}]", self.host)
+            } else {
+                format!("[{}]:{}", self.host, self.port)
+            }
+        } else if self.port == default_port {
+            self.host.clone()
         } else {
             format!("{}:{}", self.host, self.port)
         }
@@ -205,7 +316,7 @@ impl HttpUrl {
         }
     }
 
-    fn connect(&self, timeout: Duration) -> Result<TcpStream> {
+    fn connect(&self, timeout: Duration) -> Result<HttpStream> {
         let addrs: Vec<_> = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .with_context(|| format!("cannot resolve {}:{}", self.host, self.port))?
@@ -213,17 +324,38 @@ impl HttpUrl {
         if addrs.is_empty() {
             bail!("no address for {}:{}", self.host, self.port);
         }
+        let mut tcp = None;
         let mut last_err = None;
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err
-            .map(anyhow::Error::from)
-            .unwrap_or_else(|| anyhow!("no address for {}:{}", self.host, self.port)))
-        .with_context(|| format!("cannot connect to {}:{}", self.host, self.port))
+        let sock = tcp.ok_or_else(|| {
+            last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow!("no address for {}:{}", self.host, self.port))
+        }).with_context(|| format!("cannot connect to {}:{}", self.host, self.port))?;
+        if !self.tls {
+            return Ok(HttpStream::Plain(sock));
+        }
+        #[cfg(feature = "tls")]
+        {
+            let cfg = tls_client_config()?;
+            let server_name = rustls::pki_types::ServerName::try_from(self.host.clone())
+                .map_err(|_| anyhow!("invalid TLS server name `{}`", self.host))?;
+            let conn = rustls::ClientConnection::new(cfg, server_name)
+                .with_context(|| format!("TLS setup failed for {}", self.host))?;
+            Ok(HttpStream::Tls(Box::new(rustls::StreamOwned::new(
+                conn, sock,
+            ))))
+        }
+        #[cfg(not(feature = "tls"))]
+        bail!("TLS support is not compiled in")
     }
 }
 
@@ -431,8 +563,9 @@ pub fn list_models(base_url: &str, timeout: Duration) -> Result<Vec<String>> {
     stream.set_write_timeout(Some(timeout))?;
 
     let path = url.path_for("/models");
+    let token = resolve_api_key();
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
         url.host_header()
     );
     stream.write_all(req.as_bytes())?;
@@ -478,8 +611,9 @@ pub fn loaded_models(base_url: &str, timeout: Duration) -> Vec<String> {
         {
             return Ok(None);
         }
+        let token = resolve_api_key();
         let req = format!(
-            "GET {raw_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "GET {raw_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
             url.host_header()
         );
         if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
@@ -562,8 +696,9 @@ pub fn model_context_limit(base_url: &str, model: &str, timeout: Duration) -> Op
     stream.set_write_timeout(Some(timeout)).ok()?;
 
     let path = url.path_for("/models");
+    let token = resolve_api_key();
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
         url.host_header()
     );
     stream.write_all(req.as_bytes()).ok()?;
@@ -699,12 +834,13 @@ fn stream_chat_inner(
     }
     let body = serde_json::to_vec(&payload)?;
     let path = url.path_for("/chat/completions");
+    let token = resolve_api_key();
     let header = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {}\r\n\
          Content-Type: application/json\r\n\
          Accept: text/event-stream\r\n\
-         Authorization: Bearer local\r\n\
+         Authorization: Bearer {token}\r\n\
          Connection: close\r\n\
          Content-Length: {}\r\n\r\n",
         url.host_header(),
@@ -1512,9 +1648,23 @@ mod tests {
         assert_eq!(u.host, "127.0.0.1");
         assert_eq!(u.port, 9292);
         assert_eq!(u.path_for("/models"), "/v1/models");
+        #[cfg(feature = "tls")]
+        {
+            let s = HttpUrl::parse("https://api.example.com/v1").unwrap();
+            assert!(s.tls);
+            assert_eq!(s.host, "api.example.com");
+            assert_eq!(s.port, 443);
+            assert_eq!(s.host_header(), "api.example.com");
+            assert_eq!(s.path_for("/chat/completions"), "/v1/chat/completions");
+            let custom = HttpUrl::parse("https://gw.internal:8443/openai/v1").unwrap();
+            assert_eq!(custom.port, 8443);
+            assert_eq!(custom.host_header(), "gw.internal:8443");
+        }
+        #[cfg(not(feature = "tls"))]
         assert!(HttpUrl::parse("https://example.com/v1").is_err());
         assert!(HttpUrl::parse("").is_err());
         assert!(HttpUrl::parse("not-a-url").is_err());
+        assert_eq!(resolve_api_key(), "local");
     }
 
     #[test]

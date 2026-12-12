@@ -5,10 +5,13 @@ accepted = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSL-1.0",
+    "ISC",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
     "Zlib",
     "Unicode-3.0",
 ]
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
-# rusty-commander itself is under LICENSE (freeware), not a third-party component.
+# rusty-commander itself is under MIT (LICENSE), not a third-party component.
 private = { ignore = true }

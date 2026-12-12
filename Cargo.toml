@@ -7,14 +7,22 @@ repository = "https://github.com/DrakTheDude/rusty-commander"
 license = "MIT"
 publish = false
 
+[features]
+default = ["tls"]
+# Pure-Rust HTTPS/TLS for remote/enterprise LLM gateways (zero OpenSSL/C code; keeps static musl builds intact).
+tls = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
+
 [dependencies]
 anyhow = "1.0.104"
 chrono = "0.4.45"
 libc = "0.2.191"
 ratatui = "0.30.2"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 toml = "1.2.1"
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

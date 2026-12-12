@@ -22,10 +22,11 @@ pub enum Setting {
     Confirm,
     LlmUrl,
     LlmModel,
+    LlmApiKeyEnv,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 13] = [
+    pub const ALL: [Setting; 14] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
@@ -39,10 +40,14 @@ impl Setting {
         Setting::Confirm,
         Setting::LlmUrl,
         Setting::LlmModel,
+        Setting::LlmApiKeyEnv,
     ];
 
     pub fn is_typed(self) -> bool {
-        matches!(self, Setting::Editor | Setting::LlmUrl)
+        matches!(
+            self,
+            Setting::Editor | Setting::LlmUrl | Setting::LlmApiKeyEnv
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -60,6 +65,7 @@ impl Setting {
             Setting::Confirm => "Confirm copy/move",
             Setting::LlmUrl => "LLM endpoint",
             Setting::LlmModel => "LLM model",
+            Setting::LlmApiKeyEnv => "LLM API key env",
         }
     }
 
@@ -83,6 +89,9 @@ impl Setting {
             Setting::LlmUrl => "Enter to type; ←→ cycles llama-swap (:9292) / Ollama (:11434)",
             Setting::LlmModel => {
                 "←→/Enter rotates live models from the LLM endpoint (also F5 in Agent)"
+            }
+            Setting::LlmApiKeyEnv => {
+                "Env var name for Bearer auth (never stores secrets in config.toml)"
             }
         }
     }
@@ -176,6 +185,19 @@ impl App {
                     m.to_string()
                 }
             }
+            Setting::LlmApiKeyEnv => {
+                let var = c.llm_api_key_env.trim();
+                let name = if var.is_empty() {
+                    crate::llm::DEFAULT_API_KEY_ENV
+                } else {
+                    var
+                };
+                if std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) {
+                    format!("${name} (set)")
+                } else {
+                    format!("${name} (unset → local)")
+                }
+            }
         }
     }
 
@@ -254,6 +276,7 @@ impl App {
                 let next = (cur as i32 + dir).rem_euclid(models.len() as i32) as usize;
                 c.llm_model = models[next].clone();
             }
+            Setting::LlmApiKeyEnv => return,
         }
         self.apply_config();
         self.save_config();
@@ -265,6 +288,7 @@ impl App {
             Setting::Editor => self.config.editor = trimmed,
             Setting::LlmUrl => self.config.llm_url = trimmed,
             Setting::LlmModel => self.config.llm_model = trimmed,
+            Setting::LlmApiKeyEnv => self.config.llm_api_key_env = trimmed,
             _ => return,
         }
         self.apply_config();

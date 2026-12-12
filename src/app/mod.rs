@@ -278,6 +278,7 @@ impl App {
             self.theme = t;
         }
         self.probe.set_llm_url(&self.config.llm_url);
+        crate::llm::set_api_key_env(&self.config.llm_api_key_env);
         for p in &mut self.panels {
             if p.provider.configure(&self.config) {
                 let _ = p.refresh();

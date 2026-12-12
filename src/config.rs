@@ -167,6 +167,8 @@ pub struct Config {
     pub llm_url: String,
     /// Model ID sent to the LLM endpoint (e.g. "qwen3.6-35b-a3b-nothink").
     pub llm_model: String,
+    /// Name of the environment variable holding the LLM Bearer API key (never store raw secrets here).
+    pub llm_api_key_env: String,
     /// Saved folder bookmarks (`Ctrl+B`).
     pub bookmarks: Vec<String>,
     /// Keys this version does not know, kept so a save does not delete them.
@@ -190,6 +192,7 @@ impl Default for Config {
             confirm_transfer: true,
             llm_url: crate::llm::DEFAULT_LLM_URL.into(),
             llm_model: crate::llm::DEFAULT_LLM_MODEL.into(),
+            llm_api_key_env: crate::llm::DEFAULT_API_KEY_ENV.into(),
             bookmarks: Vec::new(),
             other: toml::Table::new(),
         }
