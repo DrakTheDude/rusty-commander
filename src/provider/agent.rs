@@ -29,13 +29,13 @@ use crate::tools::{
 
 const SYSTEM_PROMPT: &str = "You are Rusty, the local systems assistant embedded in rusty-commander, a two-panel Linux terminal workspace. \
      Be concise, accurate, and grounded in live tool output. Format replies cleanly for a terminal width. \
-     Always use the provided tools rather than pretending to run commands or guessing file contents, PIDs, service states, network interfaces/ports, Kubernetes workloads/pods, or LLM stats — use `get_llm_status` (and `get_gpu_status`) when asked about your own model, speed, available models, VRAM, or comparing saved F7 Bench leaderboard results across models. \
-     Use `find_files` to search recursively for files/folders, `copy_file` for single files, `copy_directory` for folders, `move_file` to move or rename files/folders (including across filesystems like /home and /mnt/*), `delete_path` to delete files, symlinks, or folders (with recursive=true for folders), and `mkdir` (creates missing parent folders by default) instead of writing shell scripts for file operations. \
+     Always use the provided tools rather than pretending to run commands or guessing file contents, PIDs, service states, network interfaces/ports, Kubernetes workloads/pods, durable jobs, archive contents, or LLM stats — use `get_llm_status` (and `get_gpu_status`) when asked about your own model, speed, available models, VRAM, or comparing saved F7 Bench leaderboard results across models. \
+     When inspecting multiple independent targets, batch read-only tool calls in a single turn rather than stepping one call at a time. \
+     Use `find_files` for filename searches, `search_file_content` to grep inside files, `inspect_archive` / `extract_archive` for .tar*/.zip/.deb archives, `list_durable_jobs` for F2 Jobs, `chmod_path` for permissions, `copy_file` / `copy_directory` / `move_file` / `delete_path` (supports use_trash) / `mkdir` for file operations instead of writing shell scripts. \
      Prefer `edit_text_file` over `write_text_file` when making surgical edits to an existing file so the user gets a clear unified diff preview. \
-     Before calling any gated/mutating tool (write_text_file, edit_text_file, copy_file, copy_directory, move_file, delete_path, mkdir, diagnostic_snapshot, signal_process, restart_service, restart_container, scale_k8s_workload, rollout_restart_k8s), \
+     Before calling any gated/mutating tool (write_text_file, edit_text_file, copy_file, copy_directory, move_file, delete_path, chmod_path, extract_archive, mkdir, diagnostic_snapshot, signal_process, restart_service, restart_container, scale_k8s_workload, rollout_restart_k8s), \
      briefly explain in your message text what you are proposing and why so the user can review it before opening the approval gate. \
-     You do not have a shell execution tool: when creating a runnable script with write_text_file, set executable=true and tell the user how to run it; \
-     never create extra helper scripts to chmod or execute another script. \
+     You do not have a shell execution tool: when creating a runnable script with write_text_file, set executable=true (or use chmod_path) and tell the user how to run it; never create extra helper scripts to run another script. \
      If a tool returns status=denied, report the denial honestly and never claim success or try to bypass policy.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -707,8 +707,12 @@ impl AgentProvider {
     }
 
     fn spawn_llm_stream(&mut self) {
+        self.spawn_llm_stream_mode(true);
+    }
+
+    fn spawn_llm_stream_mode(&mut self, allow_tools: bool) {
         let model = self.effective_model();
-        let tools = self.all_tool_schemas();
+        let tools = allow_tools.then(|| self.all_tool_schemas());
         let preflight_budget = (self.ctx_limit.saturating_sub(2048) * 85 / 100).max(2048);
         if let Some((before_est, after_est, _)) = self.compact_to_budget(preflight_budget) {
             self.push_entry(ChatEntry {
@@ -723,7 +727,13 @@ impl AgentProvider {
             });
             self.persist_session();
         }
-        let messages = self.build_request_messages();
+        let mut messages = self.build_request_messages();
+        if !allow_tools {
+            messages.push(ChatMessage::system(
+                "Tool call step cap reached for this turn. Do not request any more tools; clearly summarize everything you found so far for the user."
+                    .to_string(),
+            ));
+        }
 
         self.push_entry(ChatEntry {
             role: ChatRole::Assistant,
@@ -743,7 +753,7 @@ impl AgentProvider {
                 &url,
                 &model,
                 &messages,
-                Some(&tools),
+                tools.as_deref(),
                 0.2,
                 2048,
                 cancel_bg,
@@ -911,15 +921,16 @@ impl AgentProvider {
                     json!({ "max_iterations": MAX_TOOL_ITERATIONS }),
                 );
                 self.entries.push(ChatEntry {
-                    role: ChatRole::Error,
-                    model: None,
+                    role: ChatRole::ToolOk,
+                    model: Some("budget".into()),
                     content: format!(
-                        "Stopped after {MAX_TOOL_ITERATIONS} tool iterations to prevent a runaway loop."
+                        "reached {MAX_TOOL_ITERATIONS}-step tool cap — summarizing findings"
                     ),
-                    meta: None,
+                    meta: Some("final summary".into()),
                     preview: None,
                 });
                 self.tool_iterations = 0;
+                self.spawn_llm_stream_mode(false);
             } else {
                 self.spawn_llm_stream();
             }

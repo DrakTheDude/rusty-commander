@@ -33,7 +33,7 @@ pub use schema::{
 #[cfg(test)]
 pub(crate) use schema::tier_of;
 
-pub const MAX_TOOL_ITERATIONS: usize = 6;
+pub const MAX_TOOL_ITERATIONS: usize = 12;
 pub const APPROVAL_TTL: Duration = Duration::from_secs(60);
 
 pub(super) const MAX_READ_BYTES: usize = 16_384;

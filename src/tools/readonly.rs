@@ -1623,20 +1623,39 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
             }
             match crate::archive::list_entries(&archive_path, kind) {
                 Ok(all) => {
-                    let children = crate::archive::children_of(&all, &subdir);
-                    let rows: Vec<Value> = children
-                        .iter()
-                        .take(100)
-                        .map(|c| {
-                            json!({
-                                "name": c.name,
-                                "path": c.full_path,
-                                "is_dir": c.is_dir,
-                                "size": c.size,
-                                "mode": c.mode_str,
+                    // For small/medium archives (<= 100 members) at root, return the full flat
+                    // listing in one shot so the model doesn't burn 5+ tool turns stepping down
+                    // single-child directories like usr/ -> usr/share/ -> usr/share/doc/.
+                    let (rows, mode) = if subdir.is_empty() && all.len() <= 100 {
+                        let rows: Vec<Value> = all
+                            .iter()
+                            .map(|e| {
+                                json!({
+                                    "path": e.path,
+                                    "is_dir": e.is_dir,
+                                    "size": e.size,
+                                    "mode": e.mode_str,
+                                })
                             })
-                        })
-                        .collect();
+                            .collect();
+                        (rows, "flat")
+                    } else {
+                        let children = crate::archive::children_of(&all, &subdir);
+                        let rows: Vec<Value> = children
+                            .iter()
+                            .take(100)
+                            .map(|c| {
+                                json!({
+                                    "name": c.name,
+                                    "path": c.full_path,
+                                    "is_dir": c.is_dir,
+                                    "size": c.size,
+                                    "mode": c.mode_str,
+                                })
+                            })
+                            .collect();
+                        (rows, "directory")
+                    };
                     let n = rows.len();
                     ToolExecution {
                         ok: true,
@@ -1652,6 +1671,7 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                             "archive": archive_path.display().to_string(),
                             "format": kind.label(),
                             "subdir": subdir,
+                            "listing_mode": mode,
                             "total_members": all.len(),
                             "entries": rows,
                         })
