@@ -115,6 +115,43 @@ pub struct KubeEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubeService {
+    pub name: String,
+    pub namespace: String,
+    pub svc_type: String,
+    pub cluster_ip: String,
+    pub ports: String,
+    pub age: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubeIngress {
+    pub name: String,
+    pub namespace: String,
+    pub hosts: String,
+    pub class_name: String,
+    pub age: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubeConfigMap {
+    pub name: String,
+    pub namespace: String,
+    pub data_keys: usize,
+    pub age: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubeCronJob {
+    pub name: String,
+    pub namespace: String,
+    pub schedule: String,
+    pub suspend: bool,
+    pub active: usize,
+    pub age: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum View {
     Contexts,
     Namespaces {
@@ -141,6 +178,10 @@ enum Row {
     Namespace(KubeNamespace),
     Workload(KubeWorkload),
     Pod(KubePod),
+    CronJob(KubeCronJob),
+    Service(KubeService),
+    Ingress(KubeIngress),
+    ConfigMap(KubeConfigMap),
 }
 
 pub struct KubeProvider {
@@ -882,6 +923,88 @@ impl Provider for KubeProvider {
                     );
                     Self::push_workload_section(&mut rows, &mut items, "sts", "StatefulSets", sts);
                     Self::push_workload_section(&mut rows, &mut items, "ds", "DaemonSets", ds);
+                    // Best-effort secondary namespace resources (RBAC-tolerant).
+                    if let Ok(extra_raw) = kubectl(&[
+                        "--context",
+                        context,
+                        "-n",
+                        namespace,
+                        "get",
+                        "cronjobs,services,ingresses,configmaps",
+                        "-o",
+                        "json",
+                    ]) {
+                        let (cjs, svcs, ings, cms) = parse_secondary_resources_json(&extra_raw);
+                        if !cjs.is_empty() {
+                            rows.push(Row::Header);
+                            items.push(header_item("cronjobs", "CronJobs"));
+                            for cj in cjs {
+                                let state = if cj.suspend {
+                                    "suspended".into()
+                                } else {
+                                    format!("{} act", cj.active)
+                                };
+                                items.push(Item {
+                                    key: format!("cj:{}", cj.name),
+                                    name: cj.name.clone(),
+                                    cols: vec![state, cj.schedule.clone(), cj.age.clone()],
+                                    kind: if cj.suspend {
+                                        ItemKind::Dim
+                                    } else {
+                                        ItemKind::File
+                                    },
+                                });
+                                rows.push(Row::CronJob(cj));
+                            }
+                        }
+                        if !svcs.is_empty() {
+                            rows.push(Row::Header);
+                            items.push(header_item("services", "Services"));
+                            for s in svcs {
+                                items.push(Item {
+                                    key: format!("svc:{}", s.name),
+                                    name: s.name.clone(),
+                                    cols: vec![s.svc_type.clone(), s.ports.clone(), s.age.clone()],
+                                    kind: ItemKind::File,
+                                });
+                                rows.push(Row::Service(s));
+                            }
+                        }
+                        if !ings.is_empty() {
+                            rows.push(Row::Header);
+                            items.push(header_item("ingresses", "Ingresses"));
+                            for ing in ings {
+                                items.push(Item {
+                                    key: format!("ing:{}", ing.name),
+                                    name: ing.name.clone(),
+                                    cols: vec![
+                                        ing.class_name.clone(),
+                                        ing.hosts.clone(),
+                                        ing.age.clone(),
+                                    ],
+                                    kind: ItemKind::Link,
+                                });
+                                rows.push(Row::Ingress(ing));
+                            }
+                        }
+                        if !cms.is_empty() {
+                            rows.push(Row::Header);
+                            items.push(header_item("configmaps", "ConfigMaps"));
+                            for cm in cms {
+                                items.push(Item {
+                                    key: format!("cm:{}", cm.name),
+                                    name: cm.name.clone(),
+                                    cols: vec![
+                                        format!("{} keys", cm.data_keys),
+                                        "ConfigMap".into(),
+                                        cm.age.clone(),
+                                    ],
+                                    kind: ItemKind::Dim,
+                                });
+                                rows.push(Row::ConfigMap(cm));
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -959,6 +1082,22 @@ impl Provider for KubeProvider {
             Some(Row::Pod(p)) => format!(
                 "pod {} ({}, node {}, ip {}) · Enter logs · F4 shell · F7 prev log · F8 delete",
                 p.name, p.status, p.node, p.pod_ip
+            ),
+            Some(Row::CronJob(cj)) => format!(
+                "cronjob {} ({}) · F3 YAML",
+                cj.name, cj.schedule
+            ),
+            Some(Row::Service(s)) => format!(
+                "service {} ({}, ip {}, ports {}) · F3 YAML",
+                s.name, s.svc_type, s.cluster_ip, s.ports
+            ),
+            Some(Row::Ingress(ing)) => format!(
+                "ingress {} (hosts: {}) · F3 YAML",
+                ing.name, ing.hosts
+            ),
+            Some(Row::ConfigMap(cm)) => format!(
+                "configmap {} ({} keys) · F3 YAML",
+                cm.name, cm.data_keys
             ),
             _ => "Kubernetes · Enter drills in · Backspace goes back".into(),
         }
@@ -1443,13 +1582,207 @@ impl Provider for KubeProvider {
                 }
                 rows
             }
+            Some(Row::CronJob(cj)) => vec![
+                ("Kind".into(), "CronJob".into()),
+                ("Name".into(), cj.name.clone()),
+                ("Namespace".into(), cj.namespace.clone()),
+                ("Schedule".into(), cj.schedule.clone()),
+                ("Suspended".into(), if cj.suspend { "yes" } else { "no" }.into()),
+                ("Active jobs".into(), cj.active.to_string()),
+                ("Age".into(), cj.age.clone()),
+            ],
+            Some(Row::Service(s)) => vec![
+                ("Kind".into(), "Service".into()),
+                ("Name".into(), s.name.clone()),
+                ("Namespace".into(), s.namespace.clone()),
+                ("Type".into(), s.svc_type.clone()),
+                ("Cluster IP".into(), s.cluster_ip.clone()),
+                ("Ports".into(), s.ports.clone()),
+                ("Age".into(), s.age.clone()),
+            ],
+            Some(Row::Ingress(ing)) => vec![
+                ("Kind".into(), "Ingress".into()),
+                ("Name".into(), ing.name.clone()),
+                ("Namespace".into(), ing.namespace.clone()),
+                ("Class".into(), ing.class_name.clone()),
+                ("Hosts".into(), ing.hosts.clone()),
+                ("Age".into(), ing.age.clone()),
+            ],
+            Some(Row::ConfigMap(cm)) => vec![
+                ("Kind".into(), "ConfigMap".into()),
+                ("Name".into(), cm.name.clone()),
+                ("Namespace".into(), cm.namespace.clone()),
+                ("Data keys".into(), cm.data_keys.to_string()),
+                ("Age".into(), cm.age.clone()),
+            ],
             _ => vec![],
         }
+    }
+
+    /// `F3 Info`: fetch live YAML manifest for the selected resource (bounded to 70 lines).
+    fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
+        let (Some(kctx), Some(ns)) = (self.current_context(), self.current_namespace()) else {
+            return Vec::new();
+        };
+        let target = match self.rows.get(idx) {
+            Some(Row::Workload(w)) => format!("{}/{}", w.kind.kubectl_resource(), w.name),
+            Some(Row::Pod(p)) => format!("pod/{}", p.name),
+            Some(Row::CronJob(cj)) => format!("cronjob/{}", cj.name),
+            Some(Row::Service(s)) => format!("service/{}", s.name),
+            Some(Row::Ingress(ing)) => format!("ingress/{}", ing.name),
+            Some(Row::ConfigMap(cm)) => format!("configmap/{}", cm.name),
+            _ => return Vec::new(),
+        };
+        let Ok(yaml) = kubectl(&["--context", kctx, "-n", ns, "get", &target, "-o", "yaml"]) else {
+            return Vec::new();
+        };
+        let mut out = vec![("YAML".into(), format!("{target} (first 70 lines)"))];
+        for line in yaml.lines().take(70) {
+            out.push((String::new(), sanitize(line)));
+        }
+        out
     }
 
     fn refresh_every(&self) -> Option<Duration> {
         Some(Duration::from_secs(5))
     }
+}
+
+fn parse_secondary_resources_json(
+    raw: &str,
+) -> (
+    Vec<KubeCronJob>,
+    Vec<KubeService>,
+    Vec<KubeIngress>,
+    Vec<KubeConfigMap>,
+) {
+    let mut cjs = Vec::new();
+    let mut svcs = Vec::new();
+    let mut ings = Vec::new();
+    let mut cms = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return (cjs, svcs, ings, cms);
+    };
+    let Some(items) = v.get("items").and_then(|i| i.as_array()) else {
+        return (cjs, svcs, ings, cms);
+    };
+    for item in items.iter().take(LISTING_CAP) {
+        let kind = item.get("kind").and_then(|s| s.as_str()).unwrap_or("");
+        let Some(name) = item.pointer("/metadata/name").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let namespace = item
+            .pointer("/metadata/namespace")
+            .and_then(|s| s.as_str())
+            .unwrap_or("default")
+            .to_string();
+        let age = format_age(
+            item.pointer("/metadata/creationTimestamp")
+                .and_then(|s| s.as_str()),
+        );
+        match kind {
+            "CronJob" => {
+                let schedule = item
+                    .pointer("/spec/schedule")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("—")
+                    .to_string();
+                let suspend = item
+                    .pointer("/spec/suspend")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let active = item
+                    .pointer("/status/active")
+                    .and_then(|a| a.as_array())
+                    .map_or(0, Vec::len);
+                cjs.push(KubeCronJob {
+                    name: sanitize(name),
+                    namespace,
+                    schedule: sanitize(&schedule),
+                    suspend,
+                    active,
+                    age,
+                });
+            }
+            "Service" => {
+                let svc_type = item
+                    .pointer("/spec/type")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("ClusterIP")
+                    .to_string();
+                let cluster_ip = item
+                    .pointer("/spec/clusterIP")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("—")
+                    .to_string();
+                let ports = item
+                    .pointer("/spec/ports")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| {
+                                let port = p.get("port")?.as_u64()?;
+                                let proto = p
+                                    .get("protocol")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("TCP");
+                                Some(format!("{port}/{proto}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "—".into());
+                svcs.push(KubeService {
+                    name: sanitize(name),
+                    namespace,
+                    svc_type: sanitize(&svc_type),
+                    cluster_ip: sanitize(&cluster_ip),
+                    ports: sanitize(&ports),
+                    age,
+                });
+            }
+            "Ingress" => {
+                let class_name = item
+                    .pointer("/spec/ingressClassName")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("—")
+                    .to_string();
+                let hosts = item
+                    .pointer("/spec/rules")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.get("host").and_then(|h| h.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "*".into());
+                ings.push(KubeIngress {
+                    name: sanitize(name),
+                    namespace,
+                    hosts: sanitize(&hosts),
+                    class_name: sanitize(&class_name),
+                    age,
+                });
+            }
+            "ConfigMap" => {
+                let data_keys = item
+                    .get("data")
+                    .and_then(|d| d.as_object())
+                    .map_or(0, serde_json::Map::len);
+                cms.push(KubeConfigMap {
+                    name: sanitize(name),
+                    namespace,
+                    data_keys,
+                    age,
+                });
+            }
+            _ => {}
+        }
+    }
+    (cjs, svcs, ings, cms)
 }
 
 #[cfg(test)]
@@ -1524,6 +1857,24 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].reason, "BackOff");
         assert_eq!(evs[0].count, 5);
+
+        let (cjs, svcs, ings, cms) = parse_secondary_resources_json(
+            r#"{"items":[
+                {"kind":"CronJob","metadata":{"name":"nightly","namespace":"ops"},"spec":{"schedule":"0 3 * * *","suspend":false},"status":{"active":[{"name":"nightly-1"}]}},
+                {"kind":"Service","metadata":{"name":"api","namespace":"ops"},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.10","ports":[{"port":8080,"protocol":"TCP"}]}},
+                {"kind":"Ingress","metadata":{"name":"web","namespace":"ops"},"spec":{"ingressClassName":"nginx","rules":[{"host":"app.example.com"}]}},
+                {"kind":"ConfigMap","metadata":{"name":"app-cfg","namespace":"ops"},"data":{"a":"1","b":"2"}}
+            ]}"#,
+        );
+        assert_eq!(cjs.len(), 1);
+        assert_eq!(cjs[0].schedule, "0 3 * * *");
+        assert_eq!(cjs[0].active, 1);
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].ports, "8080/TCP");
+        assert_eq!(ings.len(), 1);
+        assert_eq!(ings[0].hosts, "app.example.com");
+        assert_eq!(cms.len(), 1);
+        assert_eq!(cms[0].data_keys, 2);
     }
 
     #[test]

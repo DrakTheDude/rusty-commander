@@ -263,16 +263,82 @@ pub fn judge(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockerImage {
+    pub id: String,
+    pub repo_tag: String,
+    pub size: String,
+    pub created: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockerVolume {
+    pub name: String,
+    pub driver: String,
+    pub mountpoint: String,
+}
+
+pub fn parse_images(text: &str) -> Vec<DockerImage> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 5 {
+                return None;
+            }
+            let repo_tag = if f[1] == "<none>" {
+                format!("{}:<none>", f[0])
+            } else {
+                format!("{}:{}", f[0], f[1])
+            };
+            Some(DockerImage {
+                repo_tag,
+                id: f[2].into(),
+                size: f[3].into(),
+                created: f[4].into(),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_volumes(text: &str) -> Vec<DockerVolume> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 3 {
+                return None;
+            }
+            Some(DockerVolume {
+                name: f[0].into(),
+                driver: f[1].into(),
+                mountpoint: f[2].into(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContainerView {
+    Top,
+    Project(String),
+    Images,
+    Volumes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Up,
     Project(String),
     Container(usize),
+    ImagesFolder,
+    VolumesFolder,
+    Image(usize),
+    Volume(usize),
 }
 
 pub struct ContainersProvider {
     all: Vec<Container>,
-    /// Inside a project, or at the top.
-    project: Option<String>,
+    images: Vec<DockerImage>,
+    volumes: Vec<DockerVolume>,
+    view: ContainerView,
     rows: Vec<Row>,
     items: Vec<Item>,
     usage: Arc<Mutex<HashMap<String, Usage>>>,
@@ -285,7 +351,9 @@ impl ContainersProvider {
     pub fn new() -> Result<Self> {
         let mut p = Self {
             all: Vec::new(),
-            project: None,
+            images: Vec::new(),
+            volumes: Vec::new(),
+            view: ContainerView::Top,
             rows: Vec::new(),
             items: Vec::new(),
             usage: Arc::default(),
@@ -356,8 +424,8 @@ impl ContainersProvider {
                 kind: c.kind(),
             }
         };
-        match self.project.clone() {
-            Some(p) => {
+        match self.view.clone() {
+            ContainerView::Project(p) => {
                 push(
                     &mut self.rows,
                     &mut self.items,
@@ -380,7 +448,73 @@ impl ContainersProvider {
                     }
                 }
             }
-            None => {
+            ContainerView::Images => {
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::Up,
+                    Item {
+                        key: "..".into(),
+                        name: "..".into(),
+                        cols: vec![String::new(); 4],
+                        kind: ItemKind::Up,
+                    },
+                );
+                for (i, img) in self.images.iter().enumerate() {
+                    push(
+                        &mut self.rows,
+                        &mut self.items,
+                        Row::Image(i),
+                        Item {
+                            key: format!("img:{}:{}", img.id, img.repo_tag),
+                            name: sanitize(&img.repo_tag),
+                            cols: vec![
+                                sanitize(&img.id.chars().take(12).collect::<String>()),
+                                String::new(),
+                                sanitize(&img.size),
+                                sanitize(&img.created),
+                            ],
+                            kind: if img.repo_tag.contains("<none>") {
+                                ItemKind::Dim
+                            } else {
+                                ItemKind::File
+                            },
+                        },
+                    );
+                }
+            }
+            ContainerView::Volumes => {
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::Up,
+                    Item {
+                        key: "..".into(),
+                        name: "..".into(),
+                        cols: vec![String::new(); 4],
+                        kind: ItemKind::Up,
+                    },
+                );
+                for (i, vol) in self.volumes.iter().enumerate() {
+                    push(
+                        &mut self.rows,
+                        &mut self.items,
+                        Row::Volume(i),
+                        Item {
+                            key: format!("vol:{}", vol.name),
+                            name: sanitize(&vol.name),
+                            cols: vec![
+                                sanitize(&vol.driver),
+                                String::new(),
+                                String::new(),
+                                sanitize(&vol.mountpoint),
+                            ],
+                            kind: ItemKind::Dir,
+                        },
+                    );
+                }
+            }
+            ContainerView::Top => {
                 let mut projects: Vec<String> = self
                     .all
                     .iter()
@@ -422,6 +556,38 @@ impl ContainersProvider {
                         );
                     }
                 }
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::ImagesFolder,
+                    Item {
+                        key: "__images__".into(),
+                        name: "images/".into(),
+                        cols: vec![
+                            format!("{} images", self.images.len()),
+                            String::new(),
+                            String::new(),
+                            "Enter opens · F7 prune".into(),
+                        ],
+                        kind: ItemKind::Dir,
+                    },
+                );
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::VolumesFolder,
+                    Item {
+                        key: "__volumes__".into(),
+                        name: "volumes/".into(),
+                        cols: vec![
+                            format!("{} volumes", self.volumes.len()),
+                            String::new(),
+                            String::new(),
+                            "Enter opens · F7 prune".into(),
+                        ],
+                        kind: ItemKind::Dir,
+                    },
+                );
             }
         }
     }
@@ -473,7 +639,11 @@ impl ContainersProvider {
                 format!("project {}", sanitize(p)),
                 format!("p:{p}"),
             )),
-            Row::Up => None,
+            Row::Up
+            | Row::ImagesFolder
+            | Row::VolumesFolder
+            | Row::Image(_)
+            | Row::Volume(_) => None,
         }
     }
 }
@@ -491,30 +661,45 @@ impl Provider for ContainersProvider {
     }
 
     fn title(&self) -> String {
-        let (n, up) = match &self.project {
-            Some(p) => {
+        match &self.view {
+            ContainerView::Project(p) => {
                 let m = self.members(p);
-                (m.len(), m.iter().filter(|c| c.running()).count())
+                let up = m.iter().filter(|c| c.running()).count();
+                format!("Containers: {}: {up}/{} up", sanitize(p), m.len())
             }
-            None => (
-                self.all.len(),
-                self.all.iter().filter(|c| c.running()).count(),
-            ),
-        };
-        match &self.project {
-            Some(p) => format!("Containers: {}: {up}/{n} up", sanitize(p)),
-            None => format!("Containers: {up}/{n} up"),
+            ContainerView::Images => format!("Docker Images ({})", self.images.len()),
+            ContainerView::Volumes => format!("Docker Volumes ({})", self.volumes.len()),
+            ContainerView::Top => {
+                let up = self.all.iter().filter(|c| c.running()).count();
+                format!("Containers: {up}/{} up", self.all.len())
+            }
         }
     }
 
     fn columns(&self) -> Vec<Column> {
-        vec![
-            Column::new("Name", Constraint::Fill(2)),
-            Column::new("State", Constraint::Length(12)),
-            Column::new("CPU", Constraint::Length(7)).right(),
-            Column::new("Mem", Constraint::Length(9)).right(),
-            Column::new("Ports", Constraint::Fill(1)),
-        ]
+        match self.view {
+            ContainerView::Images => vec![
+                Column::new("Image", Constraint::Fill(2)),
+                Column::new("ID", Constraint::Length(12)),
+                Column::new("", Constraint::Length(1)),
+                Column::new("Size", Constraint::Length(9)).right(),
+                Column::new("Created", Constraint::Fill(1)),
+            ],
+            ContainerView::Volumes => vec![
+                Column::new("Volume", Constraint::Fill(2)),
+                Column::new("Driver", Constraint::Length(10)),
+                Column::new("", Constraint::Length(1)),
+                Column::new("", Constraint::Length(1)),
+                Column::new("Mountpoint", Constraint::Fill(2)),
+            ],
+            ContainerView::Top | ContainerView::Project(_) => vec![
+                Column::new("Name", Constraint::Fill(2)),
+                Column::new("State", Constraint::Length(12)),
+                Column::new("CPU", Constraint::Length(7)).right(),
+                Column::new("Mem", Constraint::Length(9)).right(),
+                Column::new("Ports", Constraint::Fill(1)),
+            ],
+        }
     }
 
     fn items(&self) -> &[Item] {
@@ -525,10 +710,25 @@ impl Provider for ContainersProvider {
         let text = docker(&["ps", "-a", "--no-trunc", "--format", LIST_FORMAT])?;
         self.all = parse_ps(&text);
         self.all.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Some(p) = &self.project
+        if let Ok(img_txt) = docker(&[
+            "images",
+            "--format",
+            "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}\t{{.CreatedSince}}",
+        ]) {
+            self.images = parse_images(&img_txt);
+        }
+        if let Ok(vol_txt) = docker(&[
+            "volume",
+            "ls",
+            "--format",
+            "{{.Name}}\t{{.Driver}}\t{{.Mountpoint}}",
+        ]) {
+            self.volumes = parse_volumes(&vol_txt);
+        }
+        if let ContainerView::Project(p) = &self.view
             && !self.all.iter().any(|c| &c.project == p)
         {
-            self.project = None; // the project went away (compose down elsewhere)
+            self.view = ContainerView::Top; // the project went away (compose down elsewhere)
         }
         self.stats_in_background();
         self.build();
@@ -545,7 +745,30 @@ impl Provider for ContainersProvider {
                 "{}  Enter opens",
                 sanitize(self.members(p).first().map_or("", |c| c.workdir.as_str()))
             ),
-            Some(Row::Up) => "back to all projects".into(),
+            Some(Row::ImagesFolder) => {
+                format!("{} local Docker images · Enter opens", self.images.len())
+            }
+            Some(Row::VolumesFolder) => {
+                format!("{} local Docker volumes · Enter opens", self.volumes.len())
+            }
+            Some(Row::Image(i)) => {
+                let img = &self.images[*i];
+                format!(
+                    "{} ({}, {}) · F7 prune unused · F8 remove",
+                    sanitize(&img.repo_tag),
+                    sanitize(&img.size),
+                    sanitize(&img.created)
+                )
+            }
+            Some(Row::Volume(i)) => {
+                let v = &self.volumes[*i];
+                format!(
+                    "{} ({}) · F7 prune unused · F8 remove",
+                    sanitize(&v.name),
+                    sanitize(&v.driver)
+                )
+            }
+            Some(Row::Up) => "back to Containers".into(),
             None if self.all.is_empty() => "No containers.".into(),
             None => String::new(),
         }
@@ -555,7 +778,17 @@ impl Provider for ContainersProvider {
         match self.rows.get(idx).cloned() {
             Some(Row::Up) => self.back(),
             Some(Row::Project(p)) => {
-                self.project = Some(p);
+                self.view = ContainerView::Project(p);
+                self.build();
+                Ok(Nav::Moved(1.min(self.rows.len().saturating_sub(1))))
+            }
+            Some(Row::ImagesFolder) => {
+                self.view = ContainerView::Images;
+                self.build();
+                Ok(Nav::Moved(1.min(self.rows.len().saturating_sub(1))))
+            }
+            Some(Row::VolumesFolder) => {
+                self.view = ContainerView::Volumes;
                 self.build();
                 Ok(Nav::Moved(1.min(self.rows.len().saturating_sub(1))))
             }
@@ -572,24 +805,40 @@ impl Provider for ContainersProvider {
                     .full_screen(),
                 )))
             }
-            None => Ok(Nav::Stay),
+            Some(Row::Image(_)) | Some(Row::Volume(_)) | None => Ok(Nav::Stay),
         }
     }
 
     fn back(&mut self) -> Result<Nav> {
-        let Some(p) = self.project.take() else {
+        let prev = std::mem::replace(&mut self.view, ContainerView::Top);
+        if prev == ContainerView::Top {
             return Ok(Nav::Stay);
-        };
+        }
         self.build();
-        let at = self
-            .rows
-            .iter()
-            .position(|r| *r == Row::Project(p.clone()))
-            .unwrap_or(0);
+        let target = match prev {
+            ContainerView::Project(p) => Row::Project(p),
+            ContainerView::Images => Row::ImagesFolder,
+            ContainerView::Volumes => Row::VolumesFolder,
+            ContainerView::Top => return Ok(Nav::Stay),
+        };
+        let at = self.rows.iter().position(|r| *r == target).unwrap_or(0);
         Ok(Nav::Moved(at))
     }
 
     fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
+        if matches!(self.view, ContainerView::Images | ContainerView::Volumes) {
+            let on_item = matches!(
+                self.rows.get(idx),
+                Some(Row::Image(_)) | Some(Row::Volume(_))
+            );
+            return Some(match key {
+                7 => ActionDef::new("Prune").destructive(),
+                8 => ActionDef::new("Remove")
+                    .destructive()
+                    .withheld_if(!on_item, "nothing selected"),
+                _ => return None,
+            });
+        }
         let row = self.rows.get(idx);
         let c = self.container(idx);
         let project = match row {
@@ -641,6 +890,75 @@ impl Provider for ContainersProvider {
     }
 
     fn perform(&mut self, key: u8, idx: usize, _ctx: &ActionCtx) -> Result<Outcome> {
+        if self.view == ContainerView::Images {
+            return match key {
+                7 => Ok(Outcome::Job(JobSpec::new(
+                    "Prune unused Docker images",
+                    None,
+                    move |_ctx| {
+                        let out = docker(&["image", "prune", "-f"])?;
+                        let summary = out
+                            .lines()
+                            .last()
+                            .map(|l| sanitize(l.trim()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Pruned unused Docker images".into());
+                        Ok(JobEnd::Done(summary))
+                    },
+                ))),
+                8 => {
+                    let Some(Row::Image(i)) = self.rows.get(idx) else {
+                        bail!("no image selected");
+                    };
+                    let id = self.images[*i].id.clone();
+                    let label_name = sanitize(&self.images[*i].repo_tag);
+                    let busy = self.items.get(idx).map(|it| it.key.clone());
+                    Ok(Outcome::Job(JobSpec::new(
+                        format!("Remove image {label_name}"),
+                        busy,
+                        move |_ctx| {
+                            docker(&["rmi", &id])?;
+                            Ok(JobEnd::Done(format!("Removed image {label_name}")))
+                        },
+                    )))
+                }
+                _ => bail!("F{key} does nothing here"),
+            };
+        }
+        if self.view == ContainerView::Volumes {
+            return match key {
+                7 => Ok(Outcome::Job(JobSpec::new(
+                    "Prune unused Docker volumes",
+                    None,
+                    move |_ctx| {
+                        let out = docker(&["volume", "prune", "-f"])?;
+                        let summary = out
+                            .lines()
+                            .last()
+                            .map(|l| sanitize(l.trim()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Pruned unused Docker volumes".into());
+                        Ok(JobEnd::Done(summary))
+                    },
+                ))),
+                8 => {
+                    let Some(Row::Volume(i)) = self.rows.get(idx) else {
+                        bail!("no volume selected");
+                    };
+                    let name = self.volumes[*i].name.clone();
+                    let busy = self.items.get(idx).map(|it| it.key.clone());
+                    Ok(Outcome::Job(JobSpec::new(
+                        format!("Remove volume {}", sanitize(&name)),
+                        busy,
+                        move |_ctx| {
+                            docker(&["volume", "rm", &name])?;
+                            Ok(JobEnd::Done(format!("Removed volume {}", sanitize(&name))))
+                        },
+                    )))
+                }
+                _ => bail!("F{key} does nothing here"),
+            };
+        }
         if key == 4 {
             if let Some(Row::Project(p)) = self.rows.get(idx) {
                 let m = self.members(p);
@@ -727,6 +1045,23 @@ impl Provider for ContainersProvider {
                     d.push((sanitize(&c.service), c.state_label()));
                 }
                 d
+            }
+            Some(Row::Image(i)) => {
+                let img = &self.images[*i];
+                vec![
+                    ("Image".into(), sanitize(&img.repo_tag)),
+                    ("ID".into(), sanitize(&img.id)),
+                    ("Size".into(), sanitize(&img.size)),
+                    ("Created".into(), sanitize(&img.created)),
+                ]
+            }
+            Some(Row::Volume(i)) => {
+                let v = &self.volumes[*i];
+                vec![
+                    ("Volume".into(), sanitize(&v.name)),
+                    ("Driver".into(), sanitize(&v.driver)),
+                    ("Mountpoint".into(), sanitize(&v.mountpoint)),
+                ]
             }
             _ => vec![],
         }
@@ -825,7 +1160,9 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
     fn offline(ps: &str) -> ContainersProvider {
         let mut p = ContainersProvider {
             all: parse_ps(ps),
-            project: None,
+            images: parse_images("nginx\tlatest\tabc1234567890\t187MB\t2 days ago\n"),
+            volumes: parse_volumes("pgdata\tlocal\t/var/lib/docker/volumes/pgdata/_data\n"),
+            view: ContainerView::Top,
             rows: vec![],
             items: vec![],
             usage: Arc::default(),
@@ -842,7 +1179,7 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
     fn projects_are_folders_and_keys_follow_the_row() {
         let mut p = offline(PS);
         let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["stackchan/", "lonely"]);
+        assert_eq!(names, ["stackchan/", "lonely", "images/", "volumes/"]);
         assert_eq!(p.items[0].cols[0], "1/2 up");
         assert!(
             p.action(8, 0).unwrap().withheld.is_some(),
@@ -871,5 +1208,18 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
         assert_eq!(p.action(4, 2).unwrap().label, "Shell");
         // Back lands on the project row.
         assert!(matches!(p.back().unwrap(), Nav::Moved(0)));
+
+        // Enter images/ -> lists images, F7 Prune and F8 Remove are destructive, Back returns.
+        assert!(matches!(p.activate(2).unwrap(), Nav::Moved(1)));
+        assert_eq!(p.items[1].name, "nginx:latest");
+        assert_eq!(p.action(7, 1).unwrap().verb, crate::provider::Verb::Destructive);
+        assert_eq!(p.action(8, 1).unwrap().verb, crate::provider::Verb::Destructive);
+        assert!(matches!(p.back().unwrap(), Nav::Moved(2)));
+
+        // Enter volumes/ -> lists volumes, Back returns.
+        assert!(matches!(p.activate(3).unwrap(), Nav::Moved(1)));
+        assert_eq!(p.items[1].name, "pgdata");
+        assert_eq!(p.action(7, 1).unwrap().verb, crate::provider::Verb::Destructive);
+        assert!(matches!(p.back().unwrap(), Nav::Moved(3)));
     }
 }
