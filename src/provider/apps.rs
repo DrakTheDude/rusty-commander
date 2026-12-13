@@ -472,6 +472,7 @@ impl Provider for AppsProvider {
                 if stem.is_empty() || !seen.insert(stem.to_lowercase()) {
                     continue;
                 }
+                let name = stem.to_string();
                 let path = de.path();
                 if !path.is_dir() {
                     continue;
@@ -483,7 +484,7 @@ impl Provider for AppsProvider {
                 apps.push(App {
                     id: file_name,
                     entry: DesktopEntry {
-                        name: stem.to_string(),
+                        name,
                         exec: format!("open -a {}", shell_quote(&path.display().to_string())),
                         comment: path.display().to_string(),
                         categories: vec![category.to_string()],

@@ -3,6 +3,7 @@
 //! run. Panels that need a missing capability are greyed out in F2 with the reason, and the
 //! top bar shows a badge per capability, red when missing.
 
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
