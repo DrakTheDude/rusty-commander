@@ -132,6 +132,9 @@ impl Layout {
     }
 }
 
+/// Title for the top-bar `Status` popup (used by both drawing and click-to-toggle hit testing).
+pub const STATUS_TITLE: &str = "System Status";
+
 /// Non-armed command-line notices auto-expire so `agent>` / shell prompts never stay hidden.
 const MESSAGE_TTL: Duration = Duration::from_secs(5);
 
@@ -219,7 +222,7 @@ impl App {
             message: None,
             term_caps,
             display_override: None,
-            theme: Theme::ubuntu_for(term_caps),
+            theme: Theme::rusty_for(term_caps),
             layout: layout_from(config.layout),
             config,
             store,
@@ -496,24 +499,117 @@ impl App {
         Ok(())
     }
 
-    /// What the top-bar badges mean, in words.
+    /// Expanded System Status popup opened by clicking the top-bar `Status` button.
     pub fn show_system(&mut self) {
         let caps = self.probe.get();
-        let rows = caps
-            .list()
-            .iter()
-            .map(|(name, cap)| {
-                let mark = match cap {
-                    Cap::Ok(_) => "✓",
-                    Cap::Warn(_) => "!",
-                    Cap::Missing(_) => "✗",
-                    Cap::Unknown => "…",
-                };
-                (format!("{mark} {name}"), cap.why().to_string())
-            })
-            .collect();
+        let mut rows: Vec<(String, String)> = Vec::new();
+
+        // System overview
+        rows.push(("System".into(), String::new()));
+        rows.push((
+            "Version".into(),
+            format!("rusty-commander {}", env!("CARGO_PKG_VERSION")),
+        ));
+        let host_line = match crate::ticker::uptime() {
+            Some(up) => format!("{} · up {}", self.host, crate::jobs::human_duration(up)),
+            None => self.host.clone(),
+        };
+        rows.push(("Host".into(), host_line));
+        rows.push((
+            "Display".into(),
+            format!("{} · {}", self.theme.name, self.effective_caps().summary()),
+        ));
+        let cfg_path = match std::env::var("HOME") {
+            Ok(h) if !h.is_empty() => self
+                .store
+                .path
+                .display()
+                .to_string()
+                .replacen(&h, "~", 1),
+            _ => self.store.path.display().to_string(),
+        };
+        let cfg_line = match &self.store.broken {
+            Some(why) => format!("{cfg_path} (error: {why})"),
+            None => cfg_path,
+        };
+        rows.push(("Config".into(), cfg_line));
+
+        // Subsystems (all five capabilities, including Kubernetes)
+        rows.push((String::new(), String::new()));
+        rows.push(("Subsystems".into(), String::new()));
+        for (name, cap) in [
+            ("sudo", &caps.sudo),
+            ("systemd", &caps.systemd),
+            ("docker", &caps.docker),
+            ("llm", &caps.llm),
+            ("k8s", &caps.k8s),
+        ] {
+            let mark = match cap {
+                Cap::Ok(_) => "✓",
+                Cap::Warn(_) => "!",
+                Cap::Missing(_) => "✗",
+                Cap::Unknown => "…",
+            };
+            rows.push((format!("{mark} {name}"), cap.why().to_string()));
+        }
+
+        // Agent, MCP, and durable background jobs
+        rows.push((String::new(), String::new()));
+        rows.push(("Agent & Jobs".into(), String::new()));
+        let llm_url = self.config.llm_url.trim();
+        let llm_summary = if llm_url.is_empty() {
+            "not configured".into()
+        } else {
+            let model = self.config.llm_model.trim();
+            if model.is_empty() {
+                let n = self.probe.llm_models().len();
+                if n > 0 {
+                    format!("{llm_url} ({n} live model{})", if n == 1 { "" } else { "s" })
+                } else {
+                    llm_url.to_string()
+                }
+            } else {
+                format!("{llm_url} · {model}")
+            }
+        };
+        rows.push(("LLM".into(), llm_summary));
+        let mcp_summary = if self.config.mcp_servers.is_empty() {
+            "none configured ([mcp_servers.<name>] in config.toml)".into()
+        } else {
+            let active: Vec<String> = self
+                .config
+                .mcp_servers
+                .iter()
+                .map(|(name, cfg)| {
+                    let kind = if cfg.command.is_some() {
+                        "stdio"
+                    } else if cfg.url.is_some() {
+                        "http"
+                    } else {
+                        "invalid"
+                    };
+                    if cfg.enabled {
+                        format!("{name} ({kind})")
+                    } else {
+                        format!("{name} (disabled)")
+                    }
+                })
+                .collect();
+            format!("{} configured: {}", active.len(), active.join(", "))
+        };
+        rows.push(("MCP servers".into(), mcp_summary));
+        let running_durable = self.durable.running.len();
+        let jobs_summary = if running_durable == 0 {
+            "none running".into()
+        } else {
+            format!(
+                "{running_durable} running (F2 → Jobs)"
+            )
+        };
+        rows.push(("Durable jobs".into(), jobs_summary));
+
         self.popup = Some(Popup::Info {
-            title: "This system".into(),
+            title: STATUS_TITLE.into(),
             rows,
         });
     }

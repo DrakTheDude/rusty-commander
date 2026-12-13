@@ -184,7 +184,7 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
             '●' | '✓' => "*",
             '✗' | '×' => "x",
             '≡' => "=",
-            '►' | '»' | '▸' | '→' => ">",
+            '►' | '»' | '▸' | '›' | '→' => ">",
             '◄' | '←' => "<",
             '↑' => "^",
             '↓' => "v",
@@ -195,7 +195,7 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
-/// Returns where the Settings button, the capability badges and × landed, for mouse hits.
+/// Returns where the Settings button, the Status button, and × landed, for mouse hits.
 fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     let t = &app.theme;
     let side = |i: usize| app.panels[i].provider.source().label();
@@ -203,77 +203,69 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
         Mode::Split => format!("  Left: {}    Right: {}", side(0), side(1)),
         m => format!("  {}    [{}]", side(app.active), m.label()),
     };
+    // Compact Status button right beside ≡ Settings: shows aggregate subsystem health on the
+    // same cohesive chip style in both Rusty and Classic, and opens the full System Status popup.
+    let caps = app.probe.get();
+    let cap_list = caps.list();
+    let missing = cap_list
+        .iter()
+        .filter(|(_, c)| matches!(c, Cap::Missing(_)))
+        .count();
+    let warn = cap_list
+        .iter()
+        .filter(|(_, c)| matches!(c, Cap::Warn(_)))
+        .count();
+    let unknown = cap_list
+        .iter()
+        .filter(|(_, c)| matches!(c, Cap::Unknown))
+        .count();
+    let status_open = matches!(
+        &app.popup,
+        Some(Popup::Info { title, .. }) if title == crate::app::STATUS_TITLE
+    );
+    let (dot, status_tail) = if missing > 0 {
+        ("!", format!(" Status ({missing}) "))
+    } else if warn > 0 {
+        ("!", format!(" Status ({warn}) "))
+    } else if unknown > 0 {
+        (
+            if t.ascii {
+                "."
+            } else if t.limited_font {
+                "·"
+            } else {
+                "○"
+            },
+            " Status ".to_string(),
+        )
+    } else {
+        (if t.ascii { "*" } else { "●" }, " Status ".to_string())
+    };
+    let status_base = if status_open {
+        t.title_active
+    } else {
+        t.key_label
+    };
+    let status_dot = if status_open {
+        t.title_active
+    } else {
+        t.status_dot(missing, warn, unknown)
+    };
+    // Space before and after the dot gives ambiguous-width `●` room in RDP/Nerd fonts.
+    let status_spans = vec![
+        Span::styled(" ", status_base),
+        Span::styled(dot, status_dot),
+        Span::styled(status_tail, status_base),
+    ];
+    let status_w: usize = status_spans.iter().map(|s| s.content.chars().count()).sum();
     // ≡, not ⚙: ⚙ is missing from common terminal fonts (Cascadia shows a faint dot).
     let button = if t.ascii { " = Settings " } else { " ≡ Settings " };
     let clock = chrono::Local::now().format(" %H:%M ").to_string();
     let bw = button.chars().count();
-    // Badges: a dot per capability; a missing one stands out in red.
-    // On dark menu bars (Ubuntu) the dot sits directly on `menu_bar`; on light menu bars
-    // (Classic's Cyan) give the LED dot a recessed dark chip (`ground.bg`) so green/yellow/red
-    // dots pop with full contrast beside the black-on-cyan capability labels.
-    let dot_bg = if t.popup_dark {
-        t.menu_bar.bg.unwrap_or_default()
-    } else {
-        t.ground.bg.unwrap_or_default()
-    };
-    let mut badges: Vec<Span> = Vec::new();
-    for (name, cap) in app.probe.get().list() {
-        let (dot, dot_style) = match cap {
-            Cap::Ok(_) => (
-                if t.ascii { "*" } else { "●" },
-                Style::new().fg(t.ok.fg.unwrap_or_default()).bg(dot_bg),
-            ),
-            Cap::Warn(_) => (
-                if t.ascii { "!" } else { "●" },
-                Style::new().fg(t.warn.fg.unwrap_or_default()).bg(dot_bg),
-            ),
-            Cap::Missing(_) => (
-                if t.ascii {
-                    "x"
-                } else if t.limited_font {
-                    "×"
-                } else {
-                    "✗"
-                },
-                if t.popup_dark && !t.limited_font {
-                    t.menu_bar.fg(t.bad.fg.unwrap_or_default())
-                } else {
-                    t.armed
-                },
-            ),
-            Cap::Unknown => (
-                if t.ascii {
-                    "."
-                } else if t.limited_font {
-                    "·"
-                } else {
-                    "○"
-                },
-                Style::new().fg(t.dim.fg.unwrap_or_default()).bg(dot_bg),
-            ),
-        };
-        let label = if matches!(cap, Cap::Missing(_)) {
-            dot_style
-        } else {
-            t.menu_bar
-        };
-        if !t.popup_dark {
-            badges.push(Span::styled(" ", t.menu_bar));
-            badges.push(Span::styled(format!(" {dot} "), dot_style));
-            badges.push(Span::styled(format!(" {name}"), label));
-        } else {
-            // A space after the dot: ● is "ambiguous width", and some terminals (RDP sessions)
-            // draw it two cells wide, over the next letter. The space gives it room.
-            badges.push(Span::styled(format!(" {dot} "), dot_style));
-            badges.push(Span::styled(name, label));
-        }
-    }
-    badges.push(Span::raw("  "));
-    let badges_w: usize = badges.iter().map(|s| s.content.chars().count()).sum();
     // × closes the app (as Ctrl+Q). `×` is Latin-1: every terminal font has it.
     let close = if t.ascii { " x " } else { " × " };
     let cw = close.chars().count();
-    let right = badges_w + bw + clock.len() + cw;
+    let right = status_w + 1 + bw + clock.len() + cw;
     let avail_left = (area.width as usize).saturating_sub(right);
     let left = if left.chars().count() > avail_left {
         if avail_left <= 1 {
@@ -288,7 +280,8 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     let pad = (area.width as usize).saturating_sub(left_w + right);
     let open = matches!(app.popup, Some(Popup::Settings(_)));
     let mut spans = vec![Span::raw(left), Span::raw(" ".repeat(pad))];
-    spans.extend(badges);
+    spans.extend(status_spans);
+    spans.push(Span::styled(" ", t.menu_bar));
     spans.push(Span::styled(
         button,
         if open { t.title_active } else { t.key_label },
@@ -301,11 +294,11 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     ));
     f.render_widget(Paragraph::new(Line::from(spans)).style(t.menu_bar), area);
     let x = area.x + (left_w + pad) as u16;
-    let badges_at = Rect::new(x, area.y, badges_w as u16, 1).intersection(area);
-    let button_at = Rect::new(x + badges_w as u16, area.y, bw as u16, 1).intersection(area);
-    let close_x = x + (badges_w + bw + clock.len()) as u16;
+    let status_at = Rect::new(x, area.y, status_w as u16, 1).intersection(area);
+    let button_at = Rect::new(x + (status_w + 1) as u16, area.y, bw as u16, 1).intersection(area);
+    let close_x = x + (status_w + 1 + bw + clock.len()) as u16;
     let close_at = Rect::new(close_x, area.y, cw as u16, 1).intersection(area);
-    (button_at, badges_at, close_at)
+    (button_at, status_at, close_at)
 }
 
 fn item_style(kind: ItemKind, t: &Theme) -> Style {
@@ -553,7 +546,7 @@ const COG_INLINE: [&str; 4] = ["(*)", "(+)", "(x)", "(+)"];
 
 /// Render an `agy`-style conversational chat transcript inside an Agent panel.
 /// In `Mode::Full`, centers the reading column on wide terminals and adds a compact live HUD bar
-/// with a rotating ASCII Rusty gear. Uses semantic theme roles only for both Ubuntu & Classic skins.
+/// with a rotating ASCII Rusty gear. Uses semantic theme roles only for both Rusty & Classic skins.
 fn draw_agent_body(
     f: &mut Frame,
     area: Rect,
@@ -1932,7 +1925,7 @@ fn render_editable_spans(
         if !body.is_empty() {
             spans.push(Span::raw(body));
         }
-        spans.push(Span::raw("█"));
+        spans.push(Span::styled(" ", cursor_style));
     } else {
         let before: String = chars[start..cur].iter().collect();
         let on_cursor = chars[cur].to_string();
@@ -1966,7 +1959,7 @@ fn draw_cmdline(f: &mut Frame, area: Rect, app: &App) {
         Line::from(vec![
             Span::styled("search: ", t.message),
             Span::raw(panel.filter.clone()),
-            Span::raw("█"),
+            Span::styled(" ", cmd_cursor),
             Span::styled("   Enter keeps the filter · Esc clears · ↑↓ move", cmd_dim),
         ])
     } else if let Some(p) = &app.prompt {
@@ -2121,7 +2114,8 @@ fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) {
     match tr.conflicts.as_slice() {
         [] => {
             lines.push(Line::styled("to:", t.popup_label));
-            let typed = fit(format!("{}█", sanitize(&tr.target)));
+            let cursor_ch = if t.ascii { "_" } else { "█" };
+            let typed = fit(format!("{}{cursor_ch}", sanitize(&tr.target)));
             lines.push(Line::styled(format!("{typed:<inner$}"), t.cursor));
             lines.push(Line::raw(""));
             lines.push(Line::styled(
@@ -2235,11 +2229,16 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
     let mut lines: Vec<Line> = Vec::new();
     for (i, s) in Setting::ALL.iter().enumerate() {
         let selected = i == st.selected;
+        let cursor_ch = if t.ascii { "_" } else { "█" };
         let value = match (&st.editing, s) {
-            (Some(buf), s) if selected && s.is_typed() => format!("{buf}█"),
+            (Some(buf), s) if selected && s.is_typed() => format!("{buf}{cursor_ch}"),
             _ => app.setting_value(*s),
         };
-        let marker = if selected { "›" } else { " " };
+        let marker = if selected {
+            if t.ascii { ">" } else { "›" }
+        } else {
+            " "
+        };
         let line = if selected {
             Line::styled(format!(" {marker} {:<lw$}  {value} ", s.label()), t.cursor)
         } else {
@@ -2258,7 +2257,7 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
     let keys = if st.editing.is_some() {
         "   Enter save · Esc cancel"
     } else {
-        "   ↑↓ choose · ←→/Enter change · Esc close"
+        "   ↑ ↓ choose · ← → / Enter change · Esc close"
     };
     lines.push(Line::styled(keys, t.popup_dim));
     match (&app.store.broken, &st.status) {
@@ -2316,10 +2315,12 @@ fn draw_file_view(f: &mut Frame, fv: &crate::viewer::FileView, t: &Theme, max_ou
     let scroll = fv.scroll.min(max_scroll);
 
     let title = format!(" F3 View · {} [{}] ", fv.title, fv.mode_badge());
+    let cursor_ch = if t.ascii { "_" } else { "█" };
     let footer = if fv.searching {
         format!(
-            " /{}█  ({} match{}) · Enter lock · Esc clear ",
+            " /{}{}  ({} match{}) · Enter lock · Esc clear ",
             crate::provider::sanitize(&fv.search),
+            cursor_ch,
             fv.matches.len(),
             if fv.matches.len() == 1 { "" } else { "es" }
         )
@@ -2610,28 +2611,57 @@ fn draw_popup(
                 row("F8 / Ctrl+C", "stop active stream or benchmark (never quits Rusty)"),
                 Line::raw(""),
                 section("App & Mouse"),
-                row("Ctrl+T", "toggle skin (Ubuntu / Classic Norton Commander)"),
+                row("Ctrl+T", "toggle skin (Rusty / Classic Norton Commander)"),
                 row("Ctrl+S", "settings (display mode, sort, Vim mode, LLM URL & auth)"),
                 row("Ctrl+Q", "quit (durable background jobs keep running)"),
                 row("Mouse", "click selects, double click opens (as Enter),"),
-                row("", "right click is Esc; F-keys and ≡ Settings click too"),
+                row("", "right click is Esc; F-keys, ● Status and ≡ Settings click too"),
             ];
             ("Help".into(), lines)
         }
         Popup::Info { title, rows } => {
             let kw = rows
                 .iter()
+                .filter(|(_, v)| !v.is_empty())
                 .map(|(k, _)| k.chars().count())
                 .max()
                 .unwrap_or(0);
+            let section_style = t
+                .popup_label
+                .add_modifier(ratatui::style::Modifier::BOLD);
             (
                 title.clone(),
                 rows.iter()
                     .map(|(k, v)| {
-                        Line::from(vec![
-                            Span::styled(format!("{k:<kw$}  "), t.popup_label),
-                            Span::raw(v.clone()),
-                        ])
+                        if k.is_empty() && v.is_empty() {
+                            return Line::raw("");
+                        }
+                        if v.is_empty() {
+                            return Line::styled(k.clone(), section_style);
+                        }
+                        let prefix = [
+                            ("✓ ", t.popup_ok),
+                            ("! ", t.popup_warn),
+                            ("✗ ", t.popup_bad),
+                            ("… ", t.popup_dim),
+                        ]
+                        .into_iter()
+                        .find_map(|(mark, style)| {
+                            k.strip_prefix(mark).map(|rest| (mark, style, rest))
+                        });
+                        if let Some((mark, mark_style, rest)) = prefix {
+                            let rest_w = kw.saturating_sub(2);
+                            Line::from(vec![
+                                Span::styled(mark, mark_style),
+                                Span::styled(format!("{rest:<rest_w$}  "), t.popup_label),
+                                Span::raw(v.clone()),
+                            ])
+                        } else {
+                            Line::from(vec![
+                                Span::styled(format!("{k:<kw$}  "), t.popup_label),
+                                Span::raw(v.clone()),
+                            ])
+                        }
                     })
                     .collect(),
             )
@@ -2812,7 +2842,7 @@ mod tests {
 
     #[test]
     fn center_news_line_centers_action_text_and_tucks_cancel_hint_right() {
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
         let content = vec![
             Span::styled(" | ", t.news_accent),
             Span::raw("Deleting PicoCalc"),
@@ -2832,7 +2862,7 @@ mod tests {
 
     #[test]
     fn hazard_gate_line_fills_width_with_angled_yellow_black_stripes_in_both_themes() {
-        for t in [Theme::ubuntu(), Theme::classic()] {
+        for t in [Theme::rusty(), Theme::classic()] {
             let line = hazard_gate_line("GATE PAUSED · delete_path", 80, &t);
             let s = line_text(&line);
             assert_eq!(s.chars().count(), 80, "fills exact width: {s:?}");

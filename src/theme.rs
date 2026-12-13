@@ -231,7 +231,7 @@ pub struct Theme {
     pub popup_border: Style,
     /// Labels in key/value detail views on panels. Foreground only: sits on panel ground.
     pub label: Style,
-    /// Foreground-only styles for popups (dark-friendly on Ubuntu, high-contrast on Classic's gray popup).
+    /// Foreground-only styles for popups (dark-friendly on Rusty, high-contrast on Classic's gray popup).
     pub popup_label: Style,
     pub popup_dim: Style,
     pub popup_ok: Style,
@@ -258,12 +258,13 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
-    pub const ALL: [fn() -> Theme; 2] = [Theme::ubuntu, Theme::classic];
+    pub const ALL: [fn() -> Theme; 2] = [Theme::rusty, Theme::classic];
 
     /// Look a skin up by name, adapted for the terminal's color depth and console font limits.
+    /// Accepts `"ubuntu"` as a backwards-compatible alias for `"Rusty"`.
     pub fn by_name_for(name: &str, caps: TermCaps) -> Option<Theme> {
-        if name.eq_ignore_ascii_case("Ubuntu") {
-            Some(Self::ubuntu_for(caps))
+        if name.eq_ignore_ascii_case("Rusty") || name.eq_ignore_ascii_case("Ubuntu") {
+            Some(Self::rusty_for(caps))
         } else if name.eq_ignore_ascii_case("Classic") {
             Some(Self::classic_for(caps))
         } else {
@@ -271,12 +272,12 @@ impl Theme {
         }
     }
 
-    /// Ubuntu skin adapted to the detected terminal capabilities (`TrueColor`, `Color256`, `Ansi16`).
-    pub fn ubuntu_for(caps: TermCaps) -> Self {
+    /// Rusty skin adapted to the detected terminal capabilities (`TrueColor`, `Color256`, `Ansi16`).
+    pub fn rusty_for(caps: TermCaps) -> Self {
         let mut t = match caps.colors {
-            ColorCaps::TrueColor => Self::ubuntu(),
-            ColorCaps::Color256 => Self::ubuntu_256(),
-            ColorCaps::Ansi16 => Self::ubuntu_ansi16(),
+            ColorCaps::TrueColor => Self::rusty(),
+            ColorCaps::Color256 => Self::rusty_256(),
+            ColorCaps::Ansi16 => Self::rusty_ansi16(),
         };
         t.limited_font = caps.limited_font || caps.ascii;
         t.ascii = caps.ascii;
@@ -295,6 +296,61 @@ impl Theme {
         t
     }
 
+    /// High-contrast dot style for the top-bar Status button chip (`key_label` background).
+    /// Keeps the button's own background so the dot never punches a mismatched block into the bar.
+    pub fn status_dot(&self, missing: usize, warn: usize, unknown: usize) -> Style {
+        let bg = self.key_label.bg.unwrap_or(Color::Reset);
+        let fg = match bg {
+            Color::Rgb(_, _, _) => {
+                if missing > 0 {
+                    rgb(0x991B1B)
+                } else if warn > 0 {
+                    rgb(0x9A3412)
+                } else if unknown > 0 {
+                    rgb(0x4B5563)
+                } else {
+                    rgb(0x14532D)
+                }
+            }
+            Color::Indexed(_) => {
+                if missing > 0 {
+                    Color::Indexed(124)
+                } else if warn > 0 {
+                    Color::Indexed(130)
+                } else if unknown > 0 {
+                    Color::Indexed(240)
+                } else {
+                    Color::Indexed(22)
+                }
+            }
+            Color::Cyan => {
+                // Classic Norton Commander: green on cyan has almost zero luminance contrast,
+                // so healthy uses crisp black, warnings use deep blue, and missing uses bold red.
+                if missing > 0 {
+                    Color::Red
+                } else if warn > 0 {
+                    Color::Blue
+                } else if unknown > 0 {
+                    Color::DarkGray
+                } else {
+                    Color::Black
+                }
+            }
+            _ => {
+                if missing > 0 {
+                    Color::Red
+                } else if warn > 0 {
+                    Color::Yellow
+                } else if unknown > 0 {
+                    Color::DarkGray
+                } else {
+                    Color::Green
+                }
+            }
+        };
+        Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+    }
+
     /// Render text safely for this theme's terminal font (`ascii` → 7-bit ASCII, `limited_font` → Linux VT PSF safe).
     pub fn safe_text(&self, text: &str) -> String {
         if self.ascii {
@@ -306,17 +362,19 @@ impl Theme {
         }
     }
 
-    /// Ubuntu: the terminal's aubergine ground, orange rules, warm-grey keys. Truecolor.
-    pub fn ubuntu() -> Self {
-        let ground = rgb(0x300A24); // Ubuntu terminal background
+    /// Rusty: signature deep aubergine ground, burnt-orange rules, plum cursor, warm-grey keys. Truecolor.
+    pub fn rusty() -> Self {
+        let ground = rgb(0x300A24); // deep aubergine ground
         let raised = rgb(0x3D1232); // bars and popups, one step up from the ground
-        let orange = rgb(0xE95420);
+        let news_bg = rgb(0x4A1A3E); // subtle raised ticker bar
+        let orange = rgb(0xE95420); // signature Rusty orange
         let ember = rgb(0x8C3A1E); // orange at rest: inactive rules
+        let plum = rgb(0x77216F); // plum active row highlight
         let text = rgb(0xEEEEEC);
         let warm_grey = rgb(0xAEA79F);
         let on = |fg: Color| Style::new().fg(fg).bg(ground);
         Self {
-            name: "Ubuntu",
+            name: "Rusty",
             ground: on(text),
             panel: on(text),
             border: on(ember),
@@ -328,7 +386,7 @@ impl Theme {
                 .bg(orange)
                 .add_modifier(Modifier::BOLD),
             header: on(orange).add_modifier(Modifier::BOLD),
-            cursor: Style::new().fg(rgb(0xFFFFFF)).bg(rgb(0x77216F)),
+            cursor: Style::new().fg(rgb(0xFFFFFF)).bg(plum),
             dir: on(rgb(0xFFFFFF)).add_modifier(Modifier::BOLD),
             exec: on(rgb(0x8AE234)),
             link: on(rgb(0x34E2E2)),
@@ -341,9 +399,9 @@ impl Theme {
                 .bg(rgb(0xC7162B))
                 .add_modifier(Modifier::BOLD),
             menu_bar: Style::new().fg(text).bg(raised),
-            news: Style::new().fg(text).bg(rgb(0x4A1A3E)),
-            news_accent: Style::new().fg(orange).bg(rgb(0x4A1A3E)),
-            news_dim: Style::new().fg(warm_grey).bg(rgb(0x4A1A3E)),
+            news: Style::new().fg(text).bg(news_bg),
+            news_accent: Style::new().fg(orange).bg(news_bg),
+            news_dim: Style::new().fg(warm_grey).bg(news_bg),
             gate_band: Style::new()
                 .fg(rgb(0x1E1E1E))
                 .bg(rgb(0xF6C343))
@@ -380,17 +438,21 @@ impl Theme {
         }
     }
 
-    /// Ubuntu skin for 256-color terminals (`xterm-256color` / `tmux` / SSH without `COLORTERM`).
-    fn ubuntu_256() -> Self {
-        let ground = Color::Indexed(234); // deep dark charcoal
-        let raised = Color::Indexed(53); // rich aubergine bars & popups
-        let orange = Color::Indexed(202); // vivid Ubuntu orange
-        let ember = Color::Indexed(130); // muted burnt-orange inactive rules
+    /// Rusty skin for 256-color terminals (`xterm-256color` / `tmux` / SSH without `COLORTERM`).
+    /// Closest perceptual xterm-256 match to TrueColor's dark ground, orange rules, and plum cursor
+    /// without neon-purple popup clashes.
+    fn rusty_256() -> Self {
+        let ground = Color::Indexed(234); // deep dark ground (#1c1c1c, closest luma to #300A24)
+        let raised = Color::Indexed(236); // subtle raised bars & popups (#303030)
+        let news_bg = Color::Indexed(237); // subtle raised ticker (#3a3a3a)
+        let orange = Color::Indexed(166); // signature Rusty orange (#d75f00, closest to #E95420)
+        let ember = Color::Indexed(94); // muted ember inactive rules (#875f00, closest to #8C3A1E)
+        let plum = Color::Indexed(89); // deep plum cursor (#87005f, closest to #77216F)
         let text = Color::Indexed(255);
         let warm_grey = Color::Indexed(248);
         let on = |fg: Color| Style::new().fg(fg).bg(ground);
         Self {
-            name: "Ubuntu",
+            name: "Rusty",
             ground: on(text),
             panel: on(text),
             border: on(ember),
@@ -404,7 +466,7 @@ impl Theme {
             header: on(orange).add_modifier(Modifier::BOLD),
             cursor: Style::new()
                 .fg(Color::Indexed(255))
-                .bg(Color::Indexed(89))
+                .bg(plum)
                 .add_modifier(Modifier::BOLD),
             dir: on(Color::Indexed(255)).add_modifier(Modifier::BOLD),
             exec: on(Color::Indexed(113)),
@@ -418,9 +480,12 @@ impl Theme {
                 .bg(Color::Indexed(160))
                 .add_modifier(Modifier::BOLD),
             menu_bar: Style::new().fg(text).bg(raised),
-            news: Style::new().fg(text).bg(raised),
-            news_accent: Style::new().fg(orange).bg(raised).add_modifier(Modifier::BOLD),
-            news_dim: Style::new().fg(warm_grey).bg(raised),
+            news: Style::new().fg(text).bg(news_bg),
+            news_accent: Style::new()
+                .fg(orange)
+                .bg(news_bg)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(warm_grey).bg(news_bg),
             gate_band: Style::new()
                 .fg(Color::Indexed(234))
                 .bg(Color::Indexed(221))
@@ -463,24 +528,25 @@ impl Theme {
         }
     }
 
-    /// Ubuntu skin for 16-color Linux virtual consoles (`TERM=linux`, serial/IPMI/VM TTYs):
-    /// avoids `Color::Rgb` quantization collapse so menus, cursors, popups, and borders stay vivid.
-    fn ubuntu_ansi16() -> Self {
+    /// Rusty skin for 16-color Linux virtual consoles (`TERM=linux`, serial/IPMI/VM TTYs):
+    /// uses ANSI Yellow (`#AA5500` warm rust-orange on VGA/Linux VT) for borders & accents and
+    /// Magenta for the plum cursor — avoiding bright neon `LightYellow` borders and magenta stripes.
+    fn rusty_ansi16() -> Self {
         let ground = Color::Black;
         let on = |fg: Color| Style::new().fg(fg).bg(ground);
         Self {
-            name: "Ubuntu",
+            name: "Rusty",
             ground: on(Color::White),
             panel: on(Color::White),
-            border: on(Color::Magenta),
-            border_active: on(Color::LightYellow),
+            border: on(Color::DarkGray),
+            border_active: on(Color::Yellow),
             border_type: BorderType::Plain,
             border_type_active: BorderType::Double,
             title_active: Style::new()
-                .fg(Color::Black)
+                .fg(Color::White)
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-            header: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            header: on(Color::Yellow),
             cursor: Style::new()
                 .fg(Color::White)
                 .bg(Color::Magenta)
@@ -496,16 +562,10 @@ impl Theme {
                 .fg(Color::White)
                 .bg(Color::Red)
                 .add_modifier(Modifier::BOLD),
-            menu_bar: Style::new()
-                .fg(Color::White)
-                .bg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-            news: Style::new().fg(Color::White).bg(Color::Magenta),
-            news_accent: Style::new()
-                .fg(Color::LightYellow)
-                .bg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-            news_dim: Style::new().fg(Color::Gray).bg(Color::Magenta),
+            menu_bar: Style::new().fg(Color::White).bg(Color::Black),
+            news: Style::new().fg(Color::Gray).bg(Color::Black),
+            news_accent: Style::new().fg(Color::Yellow).bg(Color::Black),
+            news_dim: Style::new().fg(Color::Gray).bg(Color::Black),
             gate_band: Style::new()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
@@ -513,16 +573,16 @@ impl Theme {
             gate_stripe: Style::new().fg(Color::Yellow).bg(Color::Black),
             busy: on(Color::Gray),
             marked: on(Color::LightYellow).add_modifier(Modifier::BOLD),
-            key_num: Style::new().fg(Color::LightYellow).bg(Color::Black),
+            key_num: Style::new().fg(Color::Gray).bg(Color::Black),
             key_label: Style::new().fg(Color::Black).bg(Color::Gray),
             key_disabled: Style::new().fg(Color::DarkGray).bg(Color::Black),
             cmdline: on(Color::White),
             message: on(Color::LightGreen),
             error: on(Color::LightRed).add_modifier(Modifier::BOLD),
             popup: Style::new().fg(Color::White).bg(Color::Black),
-            popup_border: Style::new().fg(Color::LightYellow).bg(Color::Black),
-            label: Style::new().fg(Color::LightYellow),
-            popup_label: Style::new().fg(Color::LightYellow),
+            popup_border: Style::new().fg(Color::Yellow).bg(Color::Black),
+            label: Style::new().fg(Color::Gray),
+            popup_label: Style::new().fg(Color::Gray),
             popup_dim: Style::new().fg(Color::Gray),
             popup_ok: Style::new().fg(Color::LightGreen),
             popup_warn: Style::new()
@@ -634,7 +694,7 @@ pub fn ascii_safe_text(text: &str) -> String {
             '○' | '·' | '•' => out.push('.'),
             '✗' | '×' => out.push('x'),
             '≡' => out.push('='),
-            '►' | '»' | '▸' => out.push('>'),
+            '►' | '»' | '▸' | '›' => out.push('>'),
             '◄' => out.push('<'),
             '→' => out.push_str("->"),
             '←' => out.push_str("<-"),
@@ -659,7 +719,7 @@ pub fn console_safe_text(text: &str) -> String {
             '▓' => '▒',
             '▍' | '▌' | '▋' | '▊' | '▉' => '▒',
             '▏' | '▎' => '░',
-            '►' | '»' | '▸' => '>',
+            '►' | '»' | '▸' | '›' => '>',
             '◄' => '<',
             '✓' => '*',
             '✗' => '×',
@@ -693,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_linux_console_256color_and_truecolor_and_adapts_ubuntu_palette() {
+    fn detects_linux_console_256color_and_truecolor_and_adapts_rusty_palette() {
         let vt = TermCaps::from_env(Some("linux"), None, None, false);
         assert_eq!(vt.colors, ColorCaps::Ansi16);
         assert!(vt.limited_font);
@@ -709,22 +769,28 @@ mod tests {
         let wt = TermCaps::from_env(Some("xterm-256color"), None, None, true);
         assert_eq!(wt.colors, ColorCaps::TrueColor);
 
-        // Ubuntu on Linux VT uses only 16-color ANSI roles, visible cursor/menu bg, and limited_font.
-        let u_vt = Theme::by_name_for("Ubuntu", vt).unwrap();
-        assert!(u_vt.limited_font);
-        assert_eq!(u_vt.ground.bg, Some(Color::Black));
-        assert_eq!(u_vt.cursor.bg, Some(Color::Magenta));
-        assert_eq!(u_vt.menu_bar.bg, Some(Color::Magenta));
-        assert_eq!(u_vt.border_active.fg, Some(Color::LightYellow));
-        assert_eq!(u_vt.border_type, BorderType::Plain);
-        assert_eq!(u_vt.border_type_active, BorderType::Double);
+        // Rusty on Linux VT uses only 16-color ANSI roles, warm rust-orange borders, plum cursor, and limited_font.
+        let r_vt = Theme::by_name_for("Rusty", vt).unwrap();
+        assert_eq!(r_vt.name, "Rusty");
+        assert!(r_vt.limited_font);
+        assert_eq!(r_vt.ground.bg, Some(Color::Black));
+        assert_eq!(r_vt.cursor.bg, Some(Color::Magenta));
+        assert_eq!(r_vt.menu_bar.bg, Some(Color::Black));
+        assert_eq!(r_vt.border_active.fg, Some(Color::Yellow));
+        assert_eq!(r_vt.border_type, BorderType::Plain);
+        assert_eq!(r_vt.border_type_active, BorderType::Double);
 
-        // Ubuntu on 256-color uses Indexed colors (never RGB).
-        let u_256 = Theme::by_name_for("Ubuntu", ssh).unwrap();
-        assert!(!u_256.limited_font);
-        assert!(matches!(u_256.ground.bg, Some(Color::Indexed(_))));
-        assert!(matches!(u_256.cursor.bg, Some(Color::Indexed(_))));
-        assert_ne!(u_256.ground.bg, u_256.cursor.bg);
+        // Legacy `skin = "ubuntu"` in existing config.toml maps seamlessly to Rusty.
+        let legacy = Theme::by_name_for("ubuntu", tc).unwrap();
+        assert_eq!(legacy.name, "Rusty");
+
+        // Rusty on 256-color uses Indexed colors (never RGB) and subtle slate raised surfaces.
+        let r_256 = Theme::by_name_for("Rusty", ssh).unwrap();
+        assert!(!r_256.limited_font);
+        assert!(matches!(r_256.ground.bg, Some(Color::Indexed(_))));
+        assert!(matches!(r_256.cursor.bg, Some(Color::Indexed(_))));
+        assert_ne!(r_256.ground.bg, r_256.cursor.bg);
+        assert_eq!(r_256.popup.bg, Some(Color::Indexed(236)));
 
         // Console glyph sanitizer strips glyphs absent from Lat15-Fixed16 / Uni2-Fixed16.
         assert_eq!(console_safe_text("░▒▓ CPU ▓▒░"), "░▒▒ CPU ▒▒░");
@@ -733,8 +799,8 @@ mod tests {
         // Non-UTF-8 locale (`LANG=C` / `POSIX`) automatically engages pure ASCII mode.
         let c_loc = TermCaps::from_env_locale(Some("xterm-256color"), None, None, false, Some("C"));
         assert!(c_loc.ascii && c_loc.limited_font);
-        let u_ascii = Theme::by_name_for("Ubuntu", c_loc).unwrap();
-        assert!(u_ascii.ascii);
-        assert_eq!(u_ascii.safe_text("░▒▓ CPU → 50% ▓▒░"), ".== CPU -> 50% ==.");
+        let r_ascii = Theme::by_name_for("Rusty", c_loc).unwrap();
+        assert!(r_ascii.ascii);
+        assert_eq!(r_ascii.safe_text("░▒▓ CPU → 50% › ▓▒░"), ".== CPU -> 50% > ==.");
     }
 }

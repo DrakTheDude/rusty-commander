@@ -3,7 +3,7 @@
 //! Renders headings, fenced code blocks, aligned pipe tables, bullet/numbered lists,
 //! horizontal rules, and inline `**bold**`, `` `code` ``, and `*italic*` spans into
 //! `ratatui::text::Line<'static>` using semantic `Theme` roles only (so it matches both
-//! Ubuntu and Classic Norton Commander skins).
+//! Rusty and Classic Norton Commander skins).
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -596,7 +596,7 @@ mod tests {
 |---|---|---|
 | **commander-llama-swap** | `commander-llama-swap:cuda` | Up 1h |
 | **ollama** | `ollama/ollama:latest` | Up 2h |";
-        let lines = render(md, 78, &Theme::ubuntu());
+        let lines = render(md, 78, &Theme::rusty());
         let txt = flat(&lines);
         assert!(!txt.contains("**"), "raw bold leaked: {txt}");
         assert!(!txt.contains('`'), "raw backticks leaked: {txt}");
@@ -637,7 +637,7 @@ docker ps
 | **`qwen3.6-35b-a3b-think`** ⭐ | **179.7** | **150.9** | **3/3** |
 | `qwen3.6-35b-a3b-nothink` | 176.8 | 128.7 | 3/3 |
 | `lfm2.5-24b-a2b` | ❌ Error | ❌ Error | 0/3 |";
-        let lines = render(md, 90, &Theme::ubuntu());
+        let lines = render(md, 90, &Theme::rusty());
         let txt = flat(&lines);
         assert!(!txt.contains('`'), "nested backticks leaked: {txt}");
         assert!(!txt.contains("**"), "raw bold leaked: {txt}");

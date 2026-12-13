@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn the_tape_scrolls_and_wraps_at_a_fixed_width() {
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
         let segs = vec![seg("hello", Kind::Info), seg("tip", Kind::Hint)];
         let a = scrolling(&segs, 30, 0, &t);
         assert!(text(&a).starts_with("░▒▓ hello ▓▒░"), "{}", text(&a));
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn still_mode_frames_one_item() {
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
         let segs = vec![seg("one", Kind::Info), seg("two", Kind::Hint)];
         let l = text(&still(&segs, 40, 1, &t));
         assert!(l.contains("░▒▓  two  ▓▒░"), "{l}");

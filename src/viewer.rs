@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn opens_code_markdown_image_and_binary_files_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
 
         let rs = dir.path().join("demo.rs");
         std::fs::write(&rs, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();

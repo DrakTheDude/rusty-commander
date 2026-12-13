@@ -3,6 +3,21 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.10.1] - 2026-12-13
+
+### Improved
+- **Cohesive Top-Bar `● Status` Button & Expanded `System Status` Popup:**
+  - Replaced the sprawling multi-LED capability strip (`● sudo ● systemd ● docker ✗ llm`) with a single compact, clickable **`● Status`** (or **`! Status (N)`**) button right beside **`≡ Settings`**, styled seamlessly on the menu bar in both **Rusty** and **Classic** skins without dark-blue/red cutouts on Classic's cyan bar.
+  - Clicking **`Status`** toggles an expanded, sectioned **`System Status`** popup displaying version, host & uptime, active skin + display mode, config path, color-coded `✓` / `!` / `✗` rows for all 5 subsystems (`sudo`, `systemd`, `docker`, `llm`, `k8s`), configured LLM endpoint/model, configured MCP servers, and running durable jobs.
+- **Renamed Default Skin to `Rusty` & Unified Palettes Across All Display Modes:**
+  - Renamed the default skin from `"Ubuntu"` to **`"Rusty"`** while keeping `"ubuntu"` as a backwards-compatible alias in existing `config.toml` files.
+  - Preserved the iconic TrueColor aubergine/orange/plum palette (`#300A24` ground, `#3D1232` raised, `#E95420` orange, `#77216F` plum cursor) and aligned **256-color**, **16-color**, and **ASCII** modes so they stay visually cohesive (eliminating bright neon-purple 256-color popups, neon-magenta 16-color stripes, and bright lemon-yellow 16-color borders).
+
+### Fixed
+- **Settings Arrow Clipping & Pure-ASCII Cursor Polish:**
+  - Changed `File sort` labels from `name (A→Z)` / `name (Z→A)` to `name (A-Z)` / `name (Z-A)` and spaced arrow key hints (`↑ ↓ choose · ← → / Enter change`) so arrows no longer clip into adjacent glyphs in monospace/Nerd fonts.
+  - Fixed the active Settings row cursor in ASCII mode (`>` instead of `?`) and switched the command-line and `F10` search cursor to a reversed-video space (`Modifier::REVERSED`) so ASCII mode renders a clean solid block cursor instead of `#`.
+
 ## [1.10.0] - 2026-12-12
 
 ### Added

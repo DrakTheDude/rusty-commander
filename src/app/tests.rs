@@ -406,8 +406,8 @@ fn a_panel_that_cannot_work_is_greyed_out_with_the_reason() {
         "reason in the F2 list"
     );
     assert!(
-        text.contains("✗sudo") || text.contains("✗ sudo"),
-        "red badge in the top bar"
+        text.contains("! Status (2)"),
+        "degraded Status button with missing count in the top bar"
     );
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.panels[0].provider.source(), Source::Files);
@@ -417,7 +417,7 @@ fn a_panel_that_cannot_work_is_greyed_out_with_the_reason() {
             .is_some_and(|m| m.error && m.text.contains("not installed"))
     );
 
-    // A click on the badges says what they mean.
+    // A click on the Status button opens System Status with all subsystems & host details.
     let b = app.hit.badges;
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -425,9 +425,22 @@ fn a_panel_that_cannot_work_is_greyed_out_with_the_reason() {
         row: b.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(
-        matches!(&app.popup, Some(Popup::Info { title, rows }) if title == "This system" && rows.len() == 4)
-    );
+    assert!(matches!(
+        &app.popup,
+        Some(Popup::Info { title, rows })
+            if title == crate::app::STATUS_TITLE
+                && rows.iter().any(|(k, _)| k.contains("sudo"))
+                && rows.iter().any(|(k, _)| k.contains("docker"))
+                && rows.iter().any(|(k, _)| k.contains("MCP servers"))
+    ));
+    // Clicking the Status button again toggles it closed cleanly.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: b.x + 1,
+        row: b.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.popup.is_none());
 }
 
 /// A background `sleep` that is not our child (so nothing here has to reap it).
@@ -1552,10 +1565,12 @@ fn with_config(text: Option<&str>) -> (tempfile::TempDir, PathBuf, App) {
 #[test]
 fn settings_change_applies_now_and_is_saved() {
     let (_dir, cfg, mut app) = with_config(None);
-    assert_eq!(app.theme.name, "Ubuntu");
+    assert_eq!(app.theme.name, "Rusty");
     app.handle_key(ctrl('s'));
     assert!(matches!(app.popup, Some(Popup::Settings(_))));
-    assert!(draw(&mut app).contains("Hidden files"));
+    let rendered = draw(&mut app);
+    assert!(rendered.contains("Hidden files"));
+    assert!(rendered.contains("name (A-Z)"), "no arrow clipping in File sort");
     app.handle_key(key(KeyCode::Down)); // Skin
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.theme.name, "Classic", "applies at once");
@@ -1564,6 +1579,10 @@ fn settings_change_applies_now_and_is_saved() {
     // A fresh start reads it back.
     let again = App::new(PathBuf::from("/"), cfg).unwrap();
     assert_eq!(again.theme.name, "Classic");
+
+    // Existing config.toml files with `skin = "ubuntu"` load cleanly as "Rusty".
+    let (_dir2, _cfg2, legacy) = with_config(Some("skin = \"ubuntu\"\n"));
+    assert_eq!(legacy.theme.name, "Rusty");
 }
 
 #[test]
@@ -1959,11 +1978,11 @@ fn agent_panel_opens_via_f2_and_renders_in_both_skins() {
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.panels[0].provider.source(), Source::Agent);
 
-    // Renders cleanly in Ubuntu skin with the 4th top-bar `llm` badge and `agent>` prompt.
-    let ubuntu = draw(&mut app);
-    assert!(ubuntu.contains("Agent ·"), "title missing: {ubuntu}");
-    assert!(ubuntu.contains("llm"), "top-bar llm LED missing: {ubuntu}");
-    assert!(ubuntu.contains("agent>"), "agent prompt missing: {ubuntu}");
+    // Renders cleanly in Rusty skin with the top-bar Status button and `agent>` prompt.
+    let rusty = draw(&mut app);
+    assert!(rusty.contains("Agent ·"), "title missing: {rusty}");
+    assert!(rusty.contains("Status"), "top-bar Status button missing: {rusty}");
+    assert!(rusty.contains("agent>"), "agent prompt missing: {rusty}");
 
     // Renders cleanly in Classic Norton Commander skin too.
     app.theme = Theme::classic();
@@ -2825,7 +2844,7 @@ fn kubernetes_is_greyed_out_when_missing_and_adds_top_badge_when_ready() {
     assert!(f2.contains("kubectl is not installed"), "{f2}");
     app.handle_key(key(KeyCode::Esc));
 
-    // When k8s is available, top bar gains the 5th `k8s` badge cleanly.
+    // When k8s is available, probe list includes k8s and System Status shows its context.
     app.probe = Probe::pinned(Caps {
         sudo: Cap::Ok("test".into()),
         systemd: Cap::Ok("test".into()),
@@ -2835,7 +2854,13 @@ fn kubernetes_is_greyed_out_when_missing_and_adds_top_badge_when_ready() {
     });
     assert_eq!(app.probe.get().list().len(), 5);
     let bar = draw(&mut app);
-    assert!(bar.contains("k8s"), "expected k8s badge in top bar: {bar}");
+    assert!(bar.contains("● Status"), "expected healthy Status button in top bar: {bar}");
+    app.show_system();
+    let status = draw(&mut app);
+    assert!(
+        status.contains("k8s") && status.contains("kairos-2u"),
+        "expected k8s context inside System Status popup: {status}"
+    );
 }
 
 #[test]
@@ -3357,7 +3382,7 @@ fn jobs_panel_and_durable_headline_bar_render_cleanly() {
 }
 
 #[test]
-fn linux_console_renders_ubuntu_skin_and_perf_graphs_without_braille_or_missing_glyphs() {
+fn linux_console_renders_rusty_skin_and_perf_graphs_without_braille_or_missing_glyphs() {
     use ratatui::{Terminal, backend::TestBackend};
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(dir.path().to_path_buf(), dir.path().join("cfg.toml")).unwrap();
@@ -3385,7 +3410,7 @@ fn linux_console_renders_ubuntu_skin_and_perf_graphs_without_braille_or_missing_
             "Linux VT must not emit missing glyph {bad:?}:\n{full}"
         );
     }
-    // Double border on active panel and clean 16-color Ubuntu palette.
+    // Double border on active panel and clean 16-color Rusty palette.
     assert!(full.contains('╔') && full.contains('╗'), "active panel should use double border on VT:\n{full}");
     assert!(app.theme.limited_font);
     assert!(
@@ -3418,6 +3443,32 @@ fn ascii_display_mode_emits_pure_ascii_and_runtime_settings_override_works() {
         "ASCII mode must emit only 7-bit ASCII, found {non_ascii:?}:\n{full}"
     );
     assert!(full.contains('+') && full.contains('|') && full.contains('-'));
+    assert!(
+        !full.contains("> #"),
+        "ASCII command-line cursor should be a reversed block space, not `#`:\n{full}"
+    );
+
+    // Settings popup in ASCII mode uses `>` instead of `?` for the active setting marker.
+    app.handle_key(ctrl('s'));
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let settings_buf = term.backend().buffer();
+    let settings_full: String = (0..32)
+        .map(|y| {
+            (0..120)
+                .map(|x| settings_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        settings_full.contains("> Editor"),
+        "ASCII Settings cursor should render `>`, not `?`:\n{settings_full}"
+    );
+    assert!(
+        !settings_full.contains("? Editor"),
+        "ASCII Settings cursor must not fall back to `?`:\n{settings_full}"
+    );
+    app.handle_key(key(KeyCode::Esc));
 
     // Cycling DisplayMode in Settings clears the CLI override and updates the live theme.
     app.change_setting(crate::settings::Setting::Display, 1);

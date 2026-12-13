@@ -2,7 +2,7 @@
 //! and file previews.
 //!
 //! Uses only semantic `Theme::syn_*` roles so highlighting stays crisp and legible in
-//! both Ubuntu (truecolor) and Classic (16-color Norton Commander) skins.
+//! both Rusty (truecolor) and Classic (16-color Norton Commander) skins.
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn highlights_bash_keywords_strings_vars_comments_and_flags() {
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
         let spans = highlight_line(
             r#"if command -v python3; then echo "Found: $PYTHON_VERSION"; fi # ok"#,
             Lang::Shell,
@@ -1041,7 +1041,7 @@ mod tests {
     fn highlights_unified_diff_lines_with_semantic_colors() {
         assert_eq!(Lang::detect(Some("diff"), None), Lang::Diff);
         assert_eq!(Lang::detect(Some("fix.patch"), None), Lang::Diff);
-        let t = Theme::ubuntu();
+        let t = Theme::rusty();
 
         let hdr = highlight_line("@@ -2,1 +2,1 @@", Lang::Diff, t.panel, &t);
         assert_eq!(hdr[0].style.fg, t.syn_type.fg);

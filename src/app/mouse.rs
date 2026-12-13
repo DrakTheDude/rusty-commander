@@ -72,16 +72,30 @@ impl App {
             return;
         }
         let at = Position::new(m.column, m.row);
-        // Allow clicking ≡ Settings to toggle Settings closed, but never let top-bar clicks
-        // silently replace modal dialogs like Approve, Delete, or Transfer.
-        if self.hit.settings_button.contains(at)
-            && matches!(self.popup, None | Some(Popup::Settings(_)))
-        {
+        // Allow clicking ≡ Settings or ● Status to toggle/switch between those two popups,
+        // without ever interrupting modal dialogs like Approve, Delete, or Transfer.
+        let is_status_popup = matches!(
+            &self.popup,
+            Some(Popup::Info { title, .. }) if title == super::STATUS_TITLE
+        );
+        let top_bar_safe = self.popup.is_none()
+            || matches!(self.popup, Some(Popup::Settings(_)))
+            || is_status_popup;
+        if self.hit.settings_button.contains(at) && top_bar_safe {
             self.armed = None;
             if matches!(self.popup, Some(Popup::Settings(_))) {
                 self.popup = None;
             } else {
                 self.open_settings();
+            }
+            return;
+        }
+        if self.hit.badges.contains(at) && top_bar_safe {
+            self.armed = None;
+            if is_status_popup {
+                self.popup = None;
+            } else {
+                self.show_system();
             }
             return;
         }
@@ -139,11 +153,6 @@ impl App {
             return;
         }
         if self.popup.is_some() {
-            return;
-        }
-        if self.hit.badges.contains(at) {
-            self.armed = None;
-            self.show_system();
             return;
         }
         if self.hit.keybar.contains(at) && self.hit.key_cell > 0 {

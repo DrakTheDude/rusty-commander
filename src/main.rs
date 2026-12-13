@@ -310,7 +310,7 @@ fn own_shell(cwd: &Path) -> String {
     }
 }
 
-/// The prompt marker for Ctrl+O's bash, in the Ubuntu skin's orange.
+/// The prompt marker for Ctrl+O's bash, in the Rusty skin's orange.
 const BASH_RC: &str = r#"[ -f ~/.bashrc ] && . ~/.bashrc
 PS1="\[\e[38;2;233;84;32m\](rusty-commander: Ctrl+D)\[\e[0m\] $PS1"
 "#;

@@ -123,8 +123,8 @@ impl FileSort {
 
     pub fn label(self) -> &'static str {
         match self {
-            FileSort::Name => "name (A→Z)",
-            FileSort::NameDesc => "name (Z→A)",
+            FileSort::Name => "name (A-Z)",
+            FileSort::NameDesc => "name (Z-A)",
             FileSort::Size => "size (largest)",
             FileSort::Modified => "modified (newest)",
             FileSort::Extension => "extension",
@@ -205,7 +205,7 @@ impl Default for McpServerConfig {
 pub struct Config {
     /// Command used to edit files. Empty means auto: $VISUAL, then $EDITOR, then nano.
     pub editor: String,
-    /// Skin name: "ubuntu" or "classic".
+    /// Skin name: "rusty" or "classic" ("ubuntu" is accepted as an alias for "rusty").
     pub skin: String,
     /// Terminal color & glyph mode (auto, truecolor, color256, ansi16, ascii).
     pub display: DisplayMode,
@@ -244,7 +244,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             editor: String::new(),
-            skin: "ubuntu".into(),
+            skin: "rusty".into(),
             display: DisplayMode::Auto,
             file_sort: FileSort::Name,
             vim_keys: false,

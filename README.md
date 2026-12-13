@@ -9,7 +9,7 @@ A fast, open-source two-panel terminal workspace for Linux in the Norton Command
 
 Manage **files, durable background jobs, systemd services, Docker containers, Kubernetes clusters, network interfaces & SSH hosts, processes, AMD/NVIDIA GPU & system telemetry, and a safety-gated local LLM agent** from a single keyboard- and mouse-driven TUI.
 
-![Agent Detail cockpit in Ubuntu skin with live tool calls, GPU/VRAM/context gauges, decode-speed graph, and F7 benchmark leaderboard](screenshots/agent-detail-ubuntu.jpg)
+![Agent Detail cockpit with live tool calls, GPU/VRAM/context gauges, decode-speed graph, and F7 benchmark leaderboard](screenshots/agent-detail-ubuntu.jpg)
 
 ---
 
@@ -49,7 +49,7 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 ### Dual-Pane Files & Rolling Headline Bar
 Two-pane navigation with `F3 View` (syntax-highlighted code, rendered Markdown, image dimensions, hex dump), non-clobbering copy/move, recursive `Ctrl+F` find, and a bottom headline ticker that turns into live job progress bars and verdicts without jumping the layout.
 
-![Dual-pane Files panel in Ubuntu skin](screenshots/files-dual-pane.jpg)
+![Dual-pane Files panel](screenshots/files-dual-pane.jpg)
 
 ### Agent (`Rusty`) + Systemd Services
 Streaming Markdown tables and multi-tool diagnostics side-by-side with live `systemd` units.
@@ -63,7 +63,7 @@ Mutating tools never execute silently. Rusty pauses inline with a hazard-stripe 
 
 ![Ephemeral single-use approval modal showing measured scope and preconditions](screenshots/agent-approval-modal.jpg)
 
-Toggle anytime with **`Ctrl+T`** between the **Ubuntu** and **Classic Norton Commander** skins — here showing the verified postcondition result alongside live `F9` telemetry and the persistent `F7` benchmark leaderboard:
+Toggle anytime with **`Ctrl+T`** between the **Rusty** and **Classic Norton Commander** skins — here showing the verified postcondition result alongside live `F9` telemetry and the persistent `F7` benchmark leaderboard:
 
 ![Agent Detail cockpit in Classic Norton Commander skin with verified tool result](screenshots/agent-detail-classic.jpg)
 
@@ -206,7 +206,7 @@ rusty-commander [OPTIONS]
 | `Ctrl+K` / `Ctrl+Y` | Agent: compact older tool outputs / copy last code block or reply |
 | `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
-| `Ctrl+T` | Toggle skin (**Ubuntu** / **Classic**) |
+| `Ctrl+T` | Toggle skin (**Rusty** / **Classic**) |
 | `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 

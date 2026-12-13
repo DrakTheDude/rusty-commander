@@ -90,9 +90,9 @@ impl Setting {
             Setting::Headline => "the bar under the menu when nothing runs: scroll or still",
             Setting::Confirm => "off: F5/F6 act at once; a name already taken still asks",
             Setting::UseTrash => "on: F8 moves Files items to XDG Trash (~/.local/share/Trash)",
-            Setting::LlmUrl => "Enter to type; ←→ cycles llama-swap (:9292) / Ollama (:11434)",
+            Setting::LlmUrl => "Enter to type; ← → cycles llama-swap (:9292) / Ollama (:11434)",
             Setting::LlmModel => {
-                "←→/Enter rotates live models from the LLM endpoint (also F5 in Agent)"
+                "← → / Enter rotates live models from the LLM endpoint (also F5 in Agent)"
             }
             Setting::LlmApiKeyEnv => {
                 "Env var name for Bearer auth (never stores secrets in config.toml)"
