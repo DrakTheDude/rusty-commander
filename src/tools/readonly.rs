@@ -477,27 +477,36 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
             }
         }
         ReadOnlyPlan::SystemSummary(ctx) => {
-            let loadavg = fs::read_to_string("/proc/loadavg")
-                .unwrap_or_default()
-                .split_whitespace()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-            let kb = |key: &str| -> u64 {
-                meminfo
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix(key)
-                            .and_then(|rest| rest.split_whitespace().next())
-                            .and_then(|n| n.parse::<u64>().ok())
-                    })
-                    .unwrap_or(0)
+            #[cfg(not(target_os = "macos"))]
+            let (loadavg, mem_total_mb, mem_avail_mb, swap_total_mb, swap_free_mb) = {
+                let loadavg = fs::read_to_string("/proc/loadavg")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+                let kb = |key: &str| -> u64 {
+                    meminfo
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix(key)
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .and_then(|n| n.parse::<u64>().ok())
+                        })
+                        .unwrap_or(0)
+                };
+                (
+                    loadavg,
+                    kb("MemTotal:") / 1024,
+                    kb("MemAvailable:") / 1024,
+                    kb("SwapTotal:") / 1024,
+                    kb("SwapFree:") / 1024,
+                )
             };
-            let mem_total_mb = kb("MemTotal:") / 1024;
-            let mem_avail_mb = kb("MemAvailable:") / 1024;
-            let swap_total_mb = kb("SwapTotal:") / 1024;
-            let swap_free_mb = kb("SwapFree:") / 1024;
+            #[cfg(target_os = "macos")]
+            let (loadavg, mem_total_mb, mem_avail_mb, swap_total_mb, swap_free_mb) =
+                crate::provider::perf::macos_system_summary();
             let uptime_s = crate::ticker::uptime().map(|d| d.as_secs());
             let v = json!({
                 "status": "ok",

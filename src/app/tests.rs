@@ -455,11 +455,10 @@ fn orphan_sleep(ignore_term: bool) -> (u32, u64) {
     let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     let start = (0..100)
         .find_map(|_| {
-            let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let st = crate::provider::processes::parse_stat(&s)?;
+            let st = crate::provider::processes::read_stat(pid)?;
             // Wait for the exec: until then it is still the subshell.
             (st.comm == "sleep").then_some(st.start).or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 None
             })
         })

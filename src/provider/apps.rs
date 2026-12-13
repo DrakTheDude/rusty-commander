@@ -27,6 +27,11 @@ pub enum Origin {
     Snap,
     /// ~/.local/share/applications: a launcher file, not a package.
     User,
+    /// macOS `.app` bundle (from `/Applications`, `/System/Applications`, or `~/Applications`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MacApp {
+        system: bool,
+    },
 }
 
 impl Origin {
@@ -36,6 +41,8 @@ impl Origin {
             Origin::Flatpak { .. } => "flatpak",
             Origin::Snap => "snap",
             Origin::User => "user",
+            Origin::MacApp { system: true } => "system",
+            Origin::MacApp { system: false } => "app",
         }
     }
 }
@@ -159,6 +166,7 @@ pub fn settle_copy(src: &Path, dest: &Path, created: bool, name: &str) -> Result
     ))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn search_dirs() -> Vec<(PathBuf, Origin)> {
     let data_home = data_home();
     let data_dirs = std::env::var("XDG_DATA_DIRS")
@@ -192,6 +200,7 @@ fn search_dirs() -> Vec<(PathBuf, Origin)> {
 }
 
 /// XDG_DATA_DIRS usually already contains the flatpak and snap export dirs.
+#[cfg(not(target_os = "macos"))]
 fn classify(p: &Path) -> Origin {
     let s = p.to_string_lossy();
     if s.contains("/flatpak/exports/") {
@@ -266,6 +275,10 @@ fn uninstall_command(app: &App) -> Result<String> {
             sanitize(&app.entry.name),
             app.path.display()
         ),
+        Origin::MacApp { .. } => bail!(
+            "Uninstall macOS apps via Finder or Homebrew: {}",
+            app.path.display()
+        ),
     })
 }
 
@@ -294,6 +307,26 @@ impl AppsProvider {
 
     fn run(&self, idx: usize) -> Result<Outcome> {
         let app = self.app(idx)?;
+        if matches!(app.origin, Origin::MacApp { .. }) {
+            let status = Command::new("open")
+                .arg("-a")
+                .arg(&app.path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .context("launch with open -a")?;
+            if !status.success() {
+                bail!(
+                    "launch failed ({status}): {}",
+                    sanitize(&app.path.display().to_string())
+                );
+            }
+            return Ok(Outcome::Done(format!(
+                "Opened {}",
+                sanitize(&app.entry.name)
+            )));
+        }
         let cmd = clean_exec(&app.entry.exec);
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -342,6 +375,7 @@ impl Provider for AppsProvider {
         &self.items
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn refresh(&mut self) -> Result<()> {
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
@@ -395,6 +429,92 @@ impl Provider for AppsProvider {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn refresh(&mut self) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        self.truncated = false;
+        let home_apps = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join("Applications"));
+        let mut dirs: Vec<(PathBuf, Origin, &'static str)> = vec![
+            (
+                PathBuf::from("/Applications"),
+                Origin::MacApp { system: false },
+                "Application",
+            ),
+            (
+                PathBuf::from("/Applications/Utilities"),
+                Origin::MacApp { system: false },
+                "Utility",
+            ),
+            (
+                PathBuf::from("/System/Applications"),
+                Origin::MacApp { system: true },
+                "System",
+            ),
+            (
+                PathBuf::from("/System/Applications/Utilities"),
+                Origin::MacApp { system: true },
+                "Utility",
+            ),
+        ];
+        if let Some(ha) = home_apps {
+            dirs.insert(0, (ha, Origin::MacApp { system: false }, "User"));
+        }
+        'dirs: for (dir, origin, category) in dirs {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for de in rd.flatten() {
+                let file_name = de.file_name().to_string_lossy().into_owned();
+                let Some(stem) = file_name.strip_suffix(".app") else {
+                    continue;
+                };
+                if stem.is_empty() || !seen.insert(stem.to_lowercase()) {
+                    continue;
+                }
+                let path = de.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if apps.len() >= LISTING_CAP {
+                    self.truncated = true;
+                    break 'dirs;
+                }
+                apps.push(App {
+                    id: file_name,
+                    entry: DesktopEntry {
+                        name: stem.to_string(),
+                        exec: format!("open -a {}", shell_quote(&path.display().to_string())),
+                        comment: path.display().to_string(),
+                        categories: vec![category.to_string()],
+                        terminal: false,
+                    },
+                    path,
+                    origin,
+                });
+            }
+        }
+        apps.sort_by_key(|a| a.entry.name.to_lowercase());
+        self.items = apps
+            .iter()
+            .map(|a| Item {
+                key: a.id.clone(),
+                name: sanitize(&a.entry.name),
+                cols: vec![
+                    a.origin.label().into(),
+                    sanitize(main_category(&a.entry.categories)),
+                ],
+                kind: if matches!(a.origin, Origin::MacApp { system: true }) {
+                    ItemKind::Dim
+                } else {
+                    ItemKind::App
+                },
+            })
+            .collect();
+        self.apps = apps;
+        Ok(())
+    }
+
     fn status(&self, idx: usize) -> String {
         let mut s = match self.apps.get(idx) {
             Some(a) if !a.entry.comment.is_empty() => sanitize(&a.entry.comment),
@@ -416,13 +536,19 @@ impl Provider for AppsProvider {
 
     fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
         let app = self.apps.get(idx);
+        let is_mac = app.is_some_and(|a| matches!(a.origin, Origin::MacApp { .. }));
         Some(match key {
-            4 => ActionDef::new("Edit").withheld_if(app.is_none(), "nothing selected"),
+            4 => ActionDef::new("Edit")
+                .withheld_if(app.is_none(), "nothing selected")
+                .withheld_if(is_mac, "macOS .app bundles cannot be edited as launchers"),
             5 => ActionDef::new("Run").withheld_if(app.is_none(), "nothing selected"),
-            8 => ActionDef::new("Uninstall").destructive().withheld_if(
-                app.is_none_or(|a| a.origin == Origin::User),
-                "a user launcher is a file, not a package",
-            ),
+            8 => ActionDef::new("Uninstall")
+                .destructive()
+                .withheld_if(
+                    app.is_none_or(|a| a.origin == Origin::User),
+                    "a user launcher is a file, not a package",
+                )
+                .withheld_if(is_mac, "uninstall macOS apps via Finder or Homebrew"),
             _ => return None,
         })
     }

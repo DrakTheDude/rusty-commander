@@ -314,6 +314,11 @@ pub fn sudo_from_groups(groups: &str) -> Cap {
 }
 
 fn probe_systemd() -> Cap {
+    #[cfg(target_os = "macos")]
+    {
+        Cap::Missing("systemd is Linux-only (macOS uses launchd)".into())
+    }
+    #[cfg(not(target_os = "macos"))]
     if Path::new("/run/systemd/system").is_dir() {
         Cap::Ok("systemd is running".into())
     } else {

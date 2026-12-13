@@ -263,11 +263,52 @@ pub fn still(segs: &[Seg], width: usize, which: usize, t: &Theme) -> Line<'stati
 }
 
 pub fn hostname() -> String {
+    let mut buf = [0 as libc::c_char; 256];
+    // SAFETY: `buf` is a writable NUL-bounded buffer of `buf.len()` bytes.
+    if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
+        buf[buf.len() - 1] = 0;
+        // SAFETY: NUL termination guaranteed above.
+        let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return crate::provider::sanitize(trimmed);
+        }
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| crate::provider::sanitize(h.trim()))
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "macos")]
+pub fn uptime() -> Option<Duration> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: valid sysctl MIB and writable `boottime` buffer.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut boottime as *mut libc::timeval).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let boot = u64::try_from(boottime.tv_sec).ok()?;
+    Some(Duration::from_secs(now.saturating_sub(boot)))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn uptime() -> Option<Duration> {
     let t = std::fs::read_to_string("/proc/uptime").ok()?;
     let secs: f64 = t.split_whitespace().next()?.parse().ok()?;

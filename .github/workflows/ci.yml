@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "macos"]
   pull_request:
 
 permissions:
@@ -18,3 +18,24 @@ jobs:
           components: clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Build Apple Silicon release binary
+        run: |
+          cargo build --release --locked
+          mkdir -p dist-macos/rusty-commander-macos-arm64
+          cp target/release/rusty-commander LICENSE README.md dist-macos/rusty-commander-macos-arm64/
+          tar -C dist-macos -czf dist-macos/rusty-commander-macos-arm64.tar.gz rusty-commander-macos-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rusty-commander-macos-arm64
+          path: dist-macos/rusty-commander-macos-arm64.tar.gz
+          if-no-files-found: error

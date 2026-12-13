@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
@@ -25,9 +26,12 @@ use super::{
 use crate::jobs::JobEnd;
 
 /// Processes nobody should end from a file manager.
-const DENY: [&str; 9] = [
+const DENY: [&str; 12] = [
     "systemd",
     "init",
+    "launchd",
+    "WindowServer",
+    "loginwindow",
     "sshd",
     "dbus-daemon",
     "dbus-broker",
@@ -57,6 +61,7 @@ pub struct Stat {
 
 /// `/proc/<pid>/stat`. The command name is in parentheses and may itself contain spaces and
 /// parentheses (`(a) b)`), so the fields after it are found from the *last* `)`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_stat(text: &str) -> Option<Stat> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
@@ -76,8 +81,95 @@ pub fn parse_stat(text: &str) -> Option<Stat> {
     })
 }
 
-fn read_stat(pid: u32) -> Option<Stat> {
+#[cfg(not(target_os = "macos"))]
+pub fn read_stat(pid: u32) -> Option<Stat> {
     parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Deterministic 64-bit FNV-1a hash of a process start-time string (never 0).
+#[cfg(any(target_os = "macos", test))]
+fn hash_lstart(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h.max(1)
+}
+
+/// Parse one line of macOS `ps -o pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=`.
+/// Returns `(Stat, uid, cpu_pct, full_cmd, rss_bytes, raw_lstart)`.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_ps_line(line: &str) -> Option<(Stat, u32, f64, String, u64, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Fixed leading columns: pid, ppid, uid, state, pcpu, rss(KiB), plus 5-token lstart
+    // (`Sun Dec 13 10:15:22 2026`), followed by the full command line.
+    let mut parts = trimmed.split_whitespace();
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let ppid: u32 = parts.next()?.parse().ok()?;
+    let uid: u32 = parts.next()?.parse().ok()?;
+    let raw_state = parts.next()?;
+    let cpu: f64 = parts.next()?.parse().unwrap_or(0.0);
+    let rss_kib: u64 = parts.next()?.parse().unwrap_or(0);
+    let l0 = parts.next()?;
+    let l1 = parts.next()?;
+    let l2 = parts.next()?;
+    let l3 = parts.next()?;
+    let l4 = parts.next()?;
+    let lstart = format!("{l0} {l1} {l2} {l3} {l4}");
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let cmd = rest.join(" ");
+    let first = rest[0].trim_start_matches('-');
+    let comm = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .trim_end_matches(':')
+        .trim_matches(&['(', ')'][..])
+        .to_string();
+    let state = match raw_state.chars().next().unwrap_or('?') {
+        // BSD 'U' is uninterruptible wait (Linux 'D').
+        'U' => 'D',
+        c => c,
+    };
+    let stat = Stat {
+        pid,
+        comm,
+        state,
+        ppid,
+        ticks: 0,
+        threads: 1,
+        start: hash_lstart(&lstart),
+        rss: rss_kib,
+    };
+    Some((stat, uid, cpu, cmd, rss_kib.saturating_mul(1024), lstart))
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_stat(pid: u32) -> Option<Stat> {
+    let out = crate::caps::output_within(
+        std::process::Command::new("ps").args([
+            "-p",
+            &pid.to_string(),
+            "-o",
+            "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
+        ]),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(parse_macos_ps_line)
+        .map(|(st, _, _, _, _, _)| st)
 }
 
 /// Is the process that was `pid` started at `start` still alive? A zombie counts as gone: it
@@ -103,6 +195,7 @@ fn users() -> HashMap<u32, String> {
         .collect()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn boot_time() -> Option<i64> {
     fs::read_to_string("/proc/stat")
         .ok()?
@@ -111,6 +204,13 @@ fn boot_time() -> Option<i64> {
         .trim()
         .parse()
         .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn boot_time() -> Option<i64> {
+    // On macOS `Stat.start` is a hash of `lstart`, not ticks since boot; `Proc.started` holds
+    // the human-readable launch timestamp directly.
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +223,9 @@ pub struct Proc {
     /// Percent of one core since the last sample, like top. None on the first sample.
     pub cpu: Option<f64>,
     pub mem: u64,
+    /// Raw launch timestamp string on platforms where `stat.start` is hashed (`lstart` on macOS).
+    #[cfg(target_os = "macos")]
+    pub started: String,
 }
 
 impl Proc {
@@ -175,7 +278,9 @@ pub struct ProcessesProvider {
     procs: Vec<Proc>,
     items: Vec<Item>,
     /// Previous CPU ticks per process key, and when they were read.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     last: HashMap<String, u64>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     last_at: Option<Instant>,
     users: HashMap<u32, String>,
     ancestors: Vec<u32>,
@@ -183,6 +288,7 @@ pub struct ProcessesProvider {
     mine_only: bool,
     me: u32,
     tck: u64,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     page: u64,
     boot: Option<i64>,
     total: usize,
@@ -271,13 +377,23 @@ impl ProcessesProvider {
         };
         if p.uid != self.me && self.me != 0 {
             let verify: Verify = Box::new(move || gone_verdict(&name, pid, start, sig));
-            // Re-verify `/proc/<pid>/stat` start time AFTER sudo authenticates so a PID reused
+            // Re-verify process start time AFTER sudo authenticates so a PID reused
             // during the password prompt can never be signaled.
+            #[cfg(not(target_os = "macos"))]
             let inner = format!(
                 "s=$(sed 's/.*) //' /proc/{pid}/stat 2>/dev/null | cut -d' ' -f20); \
                  if [ \"$s\" = \"{start}\" ]; then kill -{signame} {pid}; \
                  else echo 'PID {pid} exited or was reused before signal; aborted' >&2; exit 1; fi"
             );
+            #[cfg(target_os = "macos")]
+            let inner = {
+                let expected = super::shell_quote(&p.started);
+                format!(
+                    "s=$(ps -p {pid} -o lstart= 2>/dev/null | awk '{{$1=$1;print}}'); \
+                     if [ \"$s\" = {expected} ]; then kill -{signame} {pid}; \
+                     else echo 'PID {pid} exited or was reused before signal; aborted' >&2; exit 1; fi"
+                )
+            };
             return Ok(Outcome::RunInTerminal(
                 TerminalRun::new(format!("sudo sh -c {}", super::shell_quote(&inner)), "/")
                     .verify(verify),
@@ -343,6 +459,7 @@ impl Provider for ProcessesProvider {
         &self.items
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn refresh(&mut self) -> Result<()> {
         let now = Instant::now();
         let dt = self.last_at.map(|t| now.duration_since(t).as_secs_f64());
@@ -417,6 +534,60 @@ impl Provider for ProcessesProvider {
         }
         self.last = seen;
         self.last_at = Some(now);
+        self.procs = procs;
+        self.sort_and_build();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh(&mut self) -> Result<()> {
+        let out = crate::caps::output_within(
+            std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command="]),
+            Duration::from_secs(4),
+        )?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut procs = Vec::new();
+        let mut parents = HashMap::new();
+        self.total = 0;
+        for line in text.lines() {
+            let Some((stat, uid, cpu, cmd, mem, lstart)) = parse_macos_ps_line(line) else {
+                continue;
+            };
+            parents.insert(stat.pid, stat.ppid);
+            if stat.pid == 0 {
+                continue;
+            }
+            self.total += 1;
+            if self.mine_only && uid != self.me {
+                continue;
+            }
+            procs.push(Proc {
+                mem,
+                stat,
+                uid,
+                user: self
+                    .users
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| uid.to_string()),
+                cmd: sanitize(&cmd),
+                cpu: Some(cpu),
+                started: lstart,
+            });
+            if procs.len() >= LISTING_CAP {
+                break;
+            }
+        }
+        self.ancestors.clear();
+        let mut at = std::process::id();
+        while let Some(&pp) = parents.get(&at) {
+            if pp == 0 || self.ancestors.contains(&pp) {
+                break;
+            }
+            self.ancestors.push(pp);
+            at = pp;
+        }
         self.procs = procs;
         self.sort_and_build();
         Ok(())
@@ -503,6 +674,7 @@ impl Provider for ProcessesProvider {
             .iter()
             .find(|q| q.stat.pid == s.ppid)
             .map_or(String::new(), |q| format!(" ({})", sanitize(&q.stat.comm)));
+        #[cfg(not(target_os = "macos"))]
         let started = self
             .boot
             .map(|b| b + (s.start / self.tck) as i64)
@@ -513,6 +685,11 @@ impl Provider for ProcessesProvider {
                     .to_string()
             })
             .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let started = {
+            let _ = (self.boot, self.tck);
+            sanitize(&p.started)
+        };
         let state = match s.state {
             'R' => "running",
             'S' => "sleeping",
@@ -539,6 +716,7 @@ impl Provider for ProcessesProvider {
     }
 
     /// Links that need permission to read: other users' processes say so instead.
+    #[cfg(not(target_os = "macos"))]
     fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
         let Some(p) = self.procs.get(idx) else {
             return vec![];
@@ -556,6 +734,33 @@ impl Provider for ProcessesProvider {
             ("Folder".into(), link("cwd")),
             ("Open files".into(), fds),
         ]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
+        let Some(p) = self.procs.get(idx) else {
+            return vec![];
+        };
+        let cwd = crate::caps::output_within(
+            std::process::Command::new("lsof").args([
+                "-a",
+                "-p",
+                &p.stat.pid.to_string(),
+                "-d",
+                "cwd",
+                "-Fn",
+            ]),
+            Duration::from_secs(2),
+        )
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix('n'))
+                .map(sanitize)
+        })
+        .unwrap_or_else(|| "(unavailable)".into());
+        vec![("Folder".into(), cwd)]
     }
 
     fn refresh_every(&self) -> Option<Duration> {
@@ -598,7 +803,25 @@ mod tests {
             cmd: comm.into(),
             cpu: None,
             mem: 0,
+            #[cfg(target_os = "macos")]
+            started: String::new(),
         }
+    }
+
+    #[test]
+    fn parses_macos_ps_line_with_full_path_and_args() {
+        let line = "  4242     1   501 Ss    1.5  12345 Sun Dec 13 10:15:22 2026 /bin/sleep 60";
+        let (st, uid, cpu, cmd, mem, lstart) = parse_macos_ps_line(line).unwrap();
+        assert_eq!(st.pid, 4242);
+        assert_eq!(st.ppid, 1);
+        assert_eq!(st.comm, "sleep");
+        assert_eq!(st.state, 'S');
+        assert_eq!(uid, 501);
+        assert!((cpu - 1.5).abs() < 0.01);
+        assert_eq!(cmd, "/bin/sleep 60");
+        assert_eq!(mem, 12345 * 1024);
+        assert_eq!(lstart, "Sun Dec 13 10:15:22 2026");
+        assert_ne!(st.start, 0);
     }
 
     #[test]

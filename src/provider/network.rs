@@ -57,14 +57,8 @@ pub struct NetworkProvider {
     dns_servers: Vec<String>,
 }
 
-fn gvfs_dir() -> PathBuf {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    PathBuf::from(format!("/run/user/{}/gvfs", unsafe { libc::getuid() }))
-}
-
 fn read_mounted() -> Vec<Mounted> {
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    net::list_mounted(&mounts, Some(&gvfs_dir()))
+    net::read_mounted()
 }
 
 fn fmt_rate(bps: f64) -> String {
@@ -99,9 +93,9 @@ fn mount_space(path: &Path) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut vfs) } != 0 {
         return None;
     }
-    let fr = vfs.f_frsize;
-    let total = vfs.f_blocks.saturating_mul(fr);
-    let avail = vfs.f_bavail.saturating_mul(fr);
+    let fr = vfs.f_frsize as u64;
+    let total = (vfs.f_blocks as u64).saturating_mul(fr);
+    let avail = (vfs.f_bavail as u64).saturating_mul(fr);
     (total > 0).then_some((total, avail))
 }
 

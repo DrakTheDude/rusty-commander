@@ -36,6 +36,7 @@ pub struct CpuTimes {
 }
 
 /// `/proc/stat`: the aggregate `cpu` line first, then `cpu0`, `cpu1`, ...
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_stat(text: &str) -> Vec<CpuTimes> {
     text.lines()
         .filter(|l| l.starts_with("cpu"))
@@ -77,6 +78,7 @@ pub struct Mem {
 
 /// `/proc/meminfo`, in bytes. "Used" is total minus available, as `free` reports it: cache
 /// the kernel will hand back is not counted as used.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_meminfo(text: &str) -> Mem {
     let mut m = Mem::default();
     for l in text.lines() {
@@ -106,6 +108,7 @@ pub fn parse_loadavg(text: &str) -> Option<[f64; 3]> {
 }
 
 /// `/proc/net/dev`: (interface, received bytes, sent bytes). Loopback is left out.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_net_dev(text: &str) -> Vec<(String, u64, u64)> {
     text.lines()
         .filter_map(|l| {
@@ -125,6 +128,7 @@ pub fn parse_net_dev(text: &str) -> Vec<(String, u64, u64)> {
 
 /// WSL and Docker leave a dozen links around that never carry anything. Show a link that is
 /// not down and has moved at least one byte since boot.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn link_worth_showing(name: &str, rx: u64, tx: u64) -> bool {
     if rx == 0 && tx == 0 {
         return false;
@@ -135,6 +139,7 @@ fn link_worth_showing(name: &str, rx: u64, tx: u64) -> bool {
 
 /// `/proc/diskstats`: (device, bytes read, bytes written) for whole disks. `is_disk` says
 /// which names are disks (in practice: listed in /sys/block); partitions would count twice.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_diskstats(text: &str, is_disk: impl Fn(&str) -> bool) -> Vec<(String, u64, u64)> {
     text.lines()
         .filter_map(|l| {
@@ -209,6 +214,7 @@ pub struct Mount {
 
 /// `/proc/mounts`: real block-device filesystems, one per device (bind mounts and the same
 /// disk mounted twice show once). Snaps' squashfs loop images are left out.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
     let mut seen = HashSet::new();
     text.lines()
@@ -231,6 +237,7 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
 }
 
 /// /proc/mounts writes space, tab, newline and backslash as `\040` style octal.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn unescape_mount(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -746,8 +753,164 @@ pub struct PerfProvider {
     gpu_fixture: Option<Vec<GpuReading>>,
 }
 
+/// Parse macOS `vm_stat` output + total RAM bytes into `Mem` (leaving swap zeroed for caller).
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_vm_stat(text: &str, total_bytes: u64) -> Mem {
+    let mut page_size: u64 = 16384;
+    let mut active = 0u64;
+    let mut wired = 0u64;
+    let mut compressed = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.split("page size of ").nth(1)
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(ps) = num.parse::<u64>()
+        {
+            page_size = ps;
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let pages = v
+            .trim()
+            .trim_end_matches('.')
+            .parse::<u64>()
+            .unwrap_or(0);
+        match k.trim() {
+            "Pages active" => active = pages,
+            "Pages wired down" => wired = pages,
+            "Pages occupied by compressor" => compressed = pages,
+            _ => {}
+        }
+    }
+    let used = (active + wired + compressed).saturating_mul(page_size);
+    Mem {
+        total: total_bytes,
+        available: total_bytes.saturating_sub(used),
+        swap_total: 0,
+        swap_free: 0,
+    }
+}
+
+/// Parse macOS `sysctl -n vm.swapusage` (e.g. `total = 2048.00M  used = 512.00M  free = 1536.00M`).
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_swapusage(text: &str) -> (u64, u64) {
+    let parse_mb = |key: &str| -> u64 {
+        let Some(after) = text.split(key).nth(1) else {
+            return 0;
+        };
+        let tok = after.split_whitespace().next().unwrap_or("");
+        let (num, mult) = if let Some(n) = tok.strip_suffix('G') {
+            (n, 1024.0 * 1024.0 * 1024.0)
+        } else if let Some(n) = tok.strip_suffix('M') {
+            (n, 1024.0 * 1024.0)
+        } else if let Some(n) = tok.strip_suffix('K') {
+            (n, 1024.0)
+        } else {
+            (tok, 1.0)
+        };
+        (num.parse::<f64>().unwrap_or(0.0) * mult) as u64
+    };
+    (parse_mb("total = "), parse_mb("free = "))
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_str(name: &str) -> Option<String> {
+    let out = crate::caps::output_within(
+        Command::new("sysctl").args(["-n", name]),
+        Duration::from_secs(1),
+    )
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_mem() -> Mem {
+    let total = sysctl_str("hw.memsize")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let vm_text = crate::caps::output_within(&mut Command::new("vm_stat"), Duration::from_secs(1))
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut mem = parse_macos_vm_stat(&vm_text, total);
+    if let Some(swap) = sysctl_str("vm.swapusage") {
+        let (st, sf) = parse_macos_swapusage(&swap);
+        mem.swap_total = st;
+        mem.swap_free = sf;
+    }
+    mem
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_loadavg() -> Option<[f64; 3]> {
+    let raw = sysctl_str("vm.loadavg")?;
+    let trimmed = raw.trim_matches(&['{', '}', ' '][..]);
+    parse_loadavg(trimmed)
+}
+
+/// Summary tuple `(loadavg_str, mem_total_mb, mem_avail_mb, swap_total_mb, swap_free_mb)` for tools.
+#[cfg(target_os = "macos")]
+pub fn macos_system_summary() -> (String, u64, u64, u64, u64) {
+    let loadavg = read_macos_loadavg()
+        .map(|l| format!("{:.2} {:.2} {:.2}", l[0], l[1], l[2]))
+        .unwrap_or_default();
+    let m = read_macos_mem();
+    (
+        loadavg,
+        m.total / (1024 * 1024),
+        m.available / (1024 * 1024),
+        m.swap_total / (1024 * 1024),
+        m.swap_free / (1024 * 1024),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_local_mounts() -> Vec<Mount> {
+    let mut mounts = vec![Mount {
+        device: "/dev/disk0".into(),
+        point: "/".into(),
+        fstype: "apfs".into(),
+    }];
+    if let Ok(o) = crate::caps::output_within(&mut Command::new("mount"), Duration::from_secs(1)) {
+        let text = String::from_utf8_lossy(&o.stdout);
+        for line in text.lines() {
+            let Some((dev, rest)) = line.split_once(" on ") else {
+                continue;
+            };
+            let Some((point, opts)) = rest.rsplit_once(" (") else {
+                continue;
+            };
+            let fstype = opts.split(',').next().unwrap_or("").trim();
+            if dev.starts_with("/dev/")
+                && (point == "/" || point.starts_with("/Volumes/"))
+                && !matches!(fstype, "devfs" | "autofs")
+            {
+                if point == "/" {
+                    mounts[0] = Mount {
+                        device: dev.to_string(),
+                        point: "/".into(),
+                        fstype: fstype.to_string(),
+                    };
+                } else {
+                    mounts.push(Mount {
+                        device: dev.to_string(),
+                        point: point.to_string(),
+                        fstype: fstype.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    mounts
+}
+
 impl PerfProvider {
     pub fn new() -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
         let cpu_model = fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|t| {
@@ -756,6 +919,10 @@ impl PerfProvider {
                     .and_then(|l| l.split_once(':'))
                     .map(|(_, v)| super::sanitize(v.trim()))
             })
+            .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let cpu_model = sysctl_str("machdep.cpu.brand_string")
+            .map(|v| super::sanitize(&v))
             .unwrap_or_default();
         let mut p = Self {
             items: Vec::new(),
@@ -1181,6 +1348,7 @@ impl PerfProvider {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn sample() -> Result<Sample> {
         let stat = fs::read_to_string("/proc/stat")?;
         let diskstats = fs::read_to_string("/proc/diskstats").unwrap_or_default();
@@ -1198,6 +1366,29 @@ impl PerfProvider {
                 .filter(|(n, r, t)| link_worth_showing(n, *r, *t))
                 .map(|(n, r, t)| (n, (r, t)))
                 .collect(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample() -> Result<Sample> {
+        let ncores = sysctl_str("hw.ncpu")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 256);
+        let net = crate::net::read_interfaces()
+            .into_iter()
+            .filter(|i| {
+                i.name != "lo0"
+                    && i.state == "up"
+                    && (i.counters.rx_bytes > 0 || i.counters.tx_bytes > 0)
+            })
+            .map(|i| (i.name, (i.counters.rx_bytes, i.counters.tx_bytes)))
+            .collect();
+        Ok(Sample {
+            at: Instant::now(),
+            cpu: vec![CpuTimes::default(); ncores + 1],
+            disks: HashMap::new(),
+            net,
         })
     }
 
@@ -1676,15 +1867,24 @@ impl Provider for PerfProvider {
             return Ok(());
         }
         let now = Self::sample()?;
-        let mem = parse_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
-        let load = fs::read_to_string("/proc/loadavg")
-            .ok()
-            .and_then(|t| parse_loadavg(&t));
-        let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
-        if self.wsl || self.host_fixture.is_some() {
-            self.drives = super::winhost::drvfs_drives(&mounts_text);
-        }
-        let mounts = parse_mounts(&mounts_text);
+        #[cfg(not(target_os = "macos"))]
+        let (mem, load, mounts) = {
+            let mem = parse_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
+            let load = fs::read_to_string("/proc/loadavg")
+                .ok()
+                .and_then(|t| parse_loadavg(&t));
+            let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
+            if self.wsl || self.host_fixture.is_some() {
+                self.drives = super::winhost::drvfs_drives(&mounts_text);
+            }
+            (mem, load, parse_mounts(&mounts_text))
+        };
+        #[cfg(target_os = "macos")]
+        let (mem, load, mounts) = (
+            read_macos_mem(),
+            read_macos_loadavg(),
+            read_macos_local_mounts(),
+        );
         self.build(&now, mem, load, mounts);
         Ok(())
     }
@@ -2120,5 +2320,27 @@ mod tests {
         assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
         assert_eq!(gpus[0].mem_label, "VRAM");
         assert_eq!(gpus[0].carveout_vram, None);
+    }
+
+    #[test]
+    fn parses_macos_vm_stat_and_swapusage() {
+        let vm = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages active:                             200000.
+Pages inactive:                           150000.
+Pages wired down:                          50000.
+Pages occupied by compressor:              50000.
+";
+        let total = 16u64 * 1024 * 1024 * 1024;
+        let m = parse_macos_vm_stat(vm, total);
+        assert_eq!(m.total, total);
+        // (200000 + 50000 + 50000) * 16384 = 4_915_200_000 bytes used
+        assert_eq!(m.total - m.available, 300_000 * 16384);
+
+        let swap = "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)";
+        let (st, sf) = parse_macos_swapusage(swap);
+        assert_eq!(st, 2048 * 1024 * 1024);
+        assert_eq!(sf, 1536 * 1024 * 1024);
     }
 }

@@ -473,11 +473,7 @@ fn tar_extract_dir(tar_path: &Path, raw_member: &str, clean: &str, dest_dir: &Pa
             .arg(tar_path)
             .arg("-C")
             .arg(dest_dir)
-            .args([
-                "--keep-old-files",
-                "--no-same-owner",
-                "--no-same-permissions",
-            ]);
+            .args(["-k", "--no-same-owner", "--no-same-permissions"]);
         if *strip > 0 {
             cmd.arg(format!("--strip-components={strip}"));
         }

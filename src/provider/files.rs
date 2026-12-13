@@ -89,17 +89,9 @@ pub struct FilesProvider {
     loader: Option<Loader>,
 }
 
-/// Filesystems where a stat is a network round trip (statfs f_type): 9p (WSL drives and
-/// shares), CIFS/SMB, NFS, FUSE (GVfs, sshfs).
+/// Filesystems where a stat is a network round trip: 9p (WSL drives and shares),
+/// CIFS/SMB, NFS, AFP, WebDAV, FUSE (GVfs, sshfs, macFUSE).
 fn is_slow_fs(dir: &Path) -> bool {
-    const SLOW: [i64; 6] = [
-        0x0102_1997,
-        0xFF53_4D42,
-        0xFE53_4D42,
-        0x517B,
-        0x6969,
-        0x6573_5546,
-    ];
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
         return false;
     };
@@ -108,7 +100,29 @@ fn is_slow_fs(dir: &Path) -> bool {
     if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
         return false;
     }
-    SLOW.contains(&(s.f_type as i64))
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `f_fstypename` is a NUL-terminated fixed-size char array on Darwin.
+        let fs_type = unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        matches!(
+            fs_type.as_str(),
+            "smbfs" | "nfs" | "afpfs" | "webdav" | "macfuse" | "osxfuse" | "fuse-t"
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        const SLOW: [i64; 6] = [
+            0x0102_1997,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x517B,
+            0x6969,
+            0x6573_5546,
+        ];
+        SLOW.contains(&(s.f_type as i64))
+    }
 }
 
 impl FilesProvider {
@@ -522,7 +536,7 @@ fn shown_as(e: &Entry, dst: &Path) -> String {
 fn delete_entry(e: &Entry) -> Result<()> {
     if e.is_dir && !e.is_link {
         fs::remove_dir(&e.path).map_err(|err| {
-            if err.raw_os_error() == Some(39) {
+            if err.raw_os_error() == Some(libc::ENOTEMPTY) {
                 anyhow::anyhow!(
                     "{} is not empty; recursive delete needs the cost dialog (not built yet)",
                     sanitize(&e.name)
@@ -1035,7 +1049,7 @@ impl Provider for FilesProvider {
                     Ok(()) => Ok(Outcome::Done(format!("Moved {name} → {}", dst.display()))),
                     // EXDEV: a different filesystem, so rename cannot work. Copy, then remove
                     // the source only once the copy is proven complete.
-                    Err(err) if err.raw_os_error() == Some(18) => {
+                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
                         let (src, is_dir) = (e.path.clone(), e.is_dir && !e.is_link);
                         let label = format!("Move {name} → {}/", short_dir(&dst));
                         if !cfg!(test) {
@@ -1215,7 +1229,7 @@ impl Provider for FilesProvider {
                         match fs::rename(src, dst) {
                             Ok(()) => Ok(0),
                             // EXDEV: copy, prove it, then remove the source.
-                            Err(err) if err.raw_os_error() == Some(18) => {
+                            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
                                 copy_into_place_part(src, dst, ctx, bytes, None).and_then(|b| {
                                     if *is_dir {
                                         fs::remove_dir_all(src)?;
@@ -1357,7 +1371,7 @@ pub(crate) fn move_to_trash_in(src: &Path, trash_root: &Path) -> Result<PathBuf>
     let dest = files_dir.join(&chosen);
     match fs::rename(&abs_src, &dest) {
         Ok(()) => Ok(dest),
-        Err(err) if err.raw_os_error() == Some(18) => {
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
             // Cross-filesystem move to Trash: copy, then remove original; roll back `.trashinfo` on failure.
             let ctx = JobCtx::detached(None);
             if let Err(e) = copy_into_place(&abs_src, &dest, &ctx) {

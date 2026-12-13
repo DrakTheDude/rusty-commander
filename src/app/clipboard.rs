@@ -82,6 +82,10 @@ pub fn read_system_clipboard() -> Option<String> {
     use std::process::Command;
     let timeout = Duration::from_millis(1500);
     let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if crate::caps::in_path("pbpaste") {
+        candidates.push(("pbpaste", &[]));
+    }
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::caps::in_path("wl-paste") {
         candidates.push(("wl-paste", &["--no-newline"]));
     }
@@ -120,8 +124,11 @@ pub fn write_system_clipboard(text: String) {
     std::thread::spawn(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let target: Option<(&str, &[&str])> =
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::caps::in_path("wl-copy") {
+        let target: Option<(&str, &[&str])> = if cfg!(target_os = "macos")
+            && crate::caps::in_path("pbcopy")
+        {
+            Some(("pbcopy", &[]))
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::caps::in_path("wl-copy") {
                 Some(("wl-copy", &[]))
             } else if std::env::var_os("DISPLAY").is_some() && crate::caps::in_path("xclip") {
                 Some(("xclip", &["-selection", "clipboard"]))

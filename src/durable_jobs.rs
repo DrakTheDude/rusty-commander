@@ -260,7 +260,23 @@ pub fn load_job(path: &Path) -> Result<DurableJob> {
     Ok(job)
 }
 
+/// Read a process start-time token to uniquely identify a process instance across PID reuse.
+#[cfg(target_os = "macos")]
+fn read_pid_start_time(pid: u32) -> Option<String> {
+    let out = crate::caps::output_within(
+        Command::new("ps").args(["-p", &pid.to_string(), "-o", "lstart="]),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// Read `/proc/<pid>/stat` start-time ticks (field 22) to uniquely identify a process instance.
+#[cfg(not(target_os = "macos"))]
 fn read_pid_start_time(pid: u32) -> Option<String> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let close = stat.rfind(')')?;
@@ -622,7 +638,7 @@ fn execute_spec(job: &DurableJob, ctx: &JobCtx) -> Result<String> {
                 ctx.check()?;
                 match fs::rename(src, dst) {
                     Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(18) => cross_fs.push((src, dst)),
+                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => cross_fs.push((src, dst)),
                     Err(err) => {
                         return Err(err)
                             .with_context(|| format!("move {} → {}", src.display(), dst.display()));

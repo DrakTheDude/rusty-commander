@@ -25,9 +25,12 @@ const PROTECTED_UNITS: [&str; 13] = [
     "systemd-resolved",
 ];
 
-const PROTECTED_DAEMON_COMMS: [&str; 12] = [
+const PROTECTED_DAEMON_COMMS: [&str; 15] = [
     "init",
     "systemd",
+    "launchd",
+    "windowserver",
+    "loginwindow",
     "sshd",
     "systemd-journal",
     "systemd-logind",
@@ -40,8 +43,20 @@ const PROTECTED_DAEMON_COMMS: [&str; 12] = [
     "networkmanager",
 ];
 
-const PROTECTED_DIR_PREFIXES: [&str; 12] = [
-    "/etc", "/boot", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/root",
+const PROTECTED_DIR_PREFIXES: [&str; 14] = [
+    "/etc",
+    "/private/etc",
+    "/System",
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/root",
     "/run",
 ];
 
@@ -632,6 +647,7 @@ pub(super) struct ProcEntry {
     pub(super) rss_mb: u64,
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn read_proc_identity(pid: u32) -> Option<ProcEntry> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let open = stat.find('(')?;
@@ -654,6 +670,36 @@ pub(super) fn read_proc_identity(pid: u32) -> Option<ProcEntry> {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn read_proc_identity(pid: u32) -> Option<ProcEntry> {
+    let out = output_within(
+        Command::new("ps").args([
+            "-p",
+            &pid.to_string(),
+            "-o",
+            "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
+        ]),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (st, _, _, _, mem, lstart) = text
+        .lines()
+        .find_map(crate::provider::processes::parse_macos_ps_line)?;
+    Some(ProcEntry {
+        pid: st.pid,
+        ppid: st.ppid,
+        state: st.state,
+        start_time: lstart,
+        name: st.comm,
+        rss_mb: mem / (1024 * 1024),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
     let Ok(rd) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -664,6 +710,32 @@ pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
+    let Ok(out) = output_within(
+        Command::new("ps").args([
+            "-axo",
+            "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
+        ]),
+        Duration::from_secs(4),
+    ) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(crate::provider::processes::parse_macos_ps_line)
+        .map(|(st, _, _, _, mem, lstart)| ProcEntry {
+            pid: st.pid,
+            ppid: st.ppid,
+            state: st.state,
+            start_time: lstart,
+            name: st.comm,
+            rss_mb: mem / (1024 * 1024),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_proc_tgid(pid: u32) -> Option<u32> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in status.lines() {
@@ -671,6 +743,11 @@ fn read_proc_tgid(pid: u32) -> Option<u32> {
             return rest.trim().parse().ok();
         }
     }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_proc_tgid(_pid: u32) -> Option<u32> {
     None
 }
 
