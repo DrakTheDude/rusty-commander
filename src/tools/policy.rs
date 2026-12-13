@@ -9,17 +9,35 @@ use std::time::Duration;
 use crate::caps::output_within;
 use crate::provider::sanitize;
 
-const PROTECTED_UNITS: [&str; 10] = [
+const PROTECTED_UNITS: [&str; 13] = [
     "sshd",
     "ssh",
     "systemd-journald",
     "dbus",
+    "dbus-broker",
     "systemd-udevd",
     "systemd-logind",
     "init",
     "networkmanager",
     "networking",
     "systemd-networkd",
+    "polkit",
+    "systemd-resolved",
+];
+
+const PROTECTED_DAEMON_COMMS: [&str; 12] = [
+    "init",
+    "systemd",
+    "sshd",
+    "systemd-journal",
+    "systemd-logind",
+    "systemd-udevd",
+    "systemd-resolve",
+    "systemd-network",
+    "dbus-daemon",
+    "dbus-broker",
+    "polkitd",
+    "networkmanager",
 ];
 
 const PROTECTED_DIR_PREFIXES: [&str; 12] = [
@@ -102,6 +120,32 @@ pub(super) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Return Rusty's own config, state, and data directories so Agent mutating tools can never
+/// rewrite `config.toml` (e.g. injecting an un-gated MCP server) or tamper with the audit log.
+fn app_private_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let add_xdg = |dirs: &mut Vec<PathBuf>, env_key: &str, home_sub: &[&str]| {
+        if let Some(base) = std::env::var_os(env_key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            dirs.push(normalize_lexical(&base.join("rusty-commander")));
+        }
+        if let Some(h) = home_dir() {
+            let mut p = h;
+            for seg in home_sub {
+                p.push(seg);
+            }
+            p.push("rusty-commander");
+            dirs.push(normalize_lexical(&p));
+        }
+    };
+    add_xdg(&mut dirs, "XDG_CONFIG_HOME", &[".config"]);
+    add_xdg(&mut dirs, "XDG_STATE_HOME", &[".local", "state"]);
+    add_xdg(&mut dirs, "XDG_DATA_HOME", &[".local", "share"]);
+    dirs
+}
+
 /// Check if a single normalized path sits on the protected deny list.
 pub(super) fn check_single_protected_path(norm: &Path) -> Option<String> {
     if norm == Path::new("/") {
@@ -111,6 +155,19 @@ pub(super) fn check_single_protected_path(norm: &Path) -> Option<String> {
         let nh = normalize_lexical(&h);
         if norm == nh || fs::canonicalize(&h).ok().is_some_and(|ch| norm == ch) {
             return Some(format!("home directory `{}` is protected", norm.display()));
+        }
+    }
+    for app_dir in app_private_dirs() {
+        if norm == app_dir
+            || norm.starts_with(&app_dir)
+            || fs::canonicalize(&app_dir)
+                .ok()
+                .is_some_and(|cd| norm == cd || norm.starts_with(&cd))
+        {
+            return Some(format!(
+                "rusty-commander config/state path `{}` is protected from Agent modification",
+                norm.display()
+            ));
         }
     }
     for prefix in PROTECTED_DIR_PREFIXES {
@@ -125,7 +182,98 @@ pub(super) fn check_single_protected_path(norm: &Path) -> Option<String> {
     None
 }
 
-pub(super) fn protected_path_reason(path: &Path) -> Option<String> {
+fn check_single_sensitive_read_path(norm: &Path) -> Option<String> {
+    let s = norm.to_string_lossy();
+    // Kernel / system credential stores.
+    if matches!(
+        s.as_ref(),
+        "/etc/shadow" | "/etc/gshadow" | "/etc/sudoers" | "/proc/kcore"
+    ) || norm.starts_with("/etc/sudoers.d")
+        || (norm.starts_with("/etc/ssh")
+            && norm
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("ssh_host_")))
+        || (norm.starts_with("/proc")
+            && norm
+                .file_name()
+                .is_some_and(|n| n == "environ" || n == "mem"))
+    {
+        return Some(format!(
+            "sensitive system secret path `{}` cannot be read by the Agent",
+            norm.display()
+        ));
+    }
+    // User credential directories and secret dotfiles under $HOME.
+    if let Some(h) = home_dir() {
+        let mut bases = vec![normalize_lexical(&h)];
+        if let Ok(ch) = fs::canonicalize(&h)
+            && !bases.contains(&ch)
+        {
+            bases.push(ch);
+        }
+        const SECRET_SUBPATHS: [&str; 12] = [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".docker/config.json",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".config/gh",
+        ];
+        for base in &bases {
+            for rel in SECRET_SUBPATHS {
+                let target = base.join(rel);
+                if norm == target || norm.starts_with(&target) {
+                    return Some(format!(
+                        "sensitive credential path `{}` cannot be read by the Agent",
+                        norm.display()
+                    ));
+                }
+            }
+        }
+    }
+    // Rusty's own config/state/audit dirs can hold session history and MCP settings.
+    for app_dir in app_private_dirs() {
+        if norm == app_dir
+            || norm.starts_with(&app_dir)
+            || fs::canonicalize(&app_dir)
+                .ok()
+                .is_some_and(|cd| norm == cd || norm.starts_with(&cd))
+        {
+            return Some(format!(
+                "rusty-commander private config/state path `{}` cannot be read by the Agent",
+                norm.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Hard-deny reading or searching high-risk credential/secret files so they can never be
+/// exfiltrated to an external LLM endpoint (including via symlinks).
+pub(super) fn sensitive_read_path_reason(path: &Path) -> Option<String> {
+    let norm = normalize_lexical(path);
+    if let Some(why) = check_single_sensitive_read_path(&norm) {
+        return Some(why);
+    }
+    let real = canonicalize_existing_prefix(&norm);
+    if real != norm
+        && let Some(why) = check_single_sensitive_read_path(&real)
+    {
+        return Some(format!(
+            "{why} (resolved via symlink from `{}`)",
+            norm.display()
+        ));
+    }
+    None
+}
+
+pub(crate) fn protected_path_reason(path: &Path) -> Option<String> {
     let norm = normalize_lexical(path);
     if let Some(why) = check_single_protected_path(&norm) {
         return Some(why);
@@ -183,8 +331,16 @@ pub(super) fn is_same_file(a: &Path, b: &Path) -> bool {
 /// Read up to `max_bytes` from a regular file (never hangs on FIFOs or OOMs on huge files).
 pub(super) fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, bool), String> {
     use std::io::Read;
-    let file =
-        fs::File::open(path).map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat `{}`: {e}", path.display()))?;
@@ -202,8 +358,9 @@ pub(super) fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<(Vec<u8
     Ok((buf, truncated))
 }
 
-/// Write bytes safely: refuses symlinks, uses atomic `create_new` when `!overwrite`.
-pub(super) fn write_file_safely(path: &Path, bytes: &[u8], overwrite: bool) -> std::io::Result<()> {
+/// Write bytes safely: refuses symlinks and special files (FIFOs/devices/sockets),
+/// uses atomic `create_new` when `!overwrite`, and opens with `O_NOFOLLOW | O_NONBLOCK`.
+pub(crate) fn write_file_safely(path: &Path, bytes: &[u8], overwrite: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -211,6 +368,11 @@ pub(super) fn write_file_safely(path: &Path, bytes: &[u8], overwrite: bool) -> s
         }
         if meta.is_dir() {
             return Err(std::io::Error::other("target is a directory"));
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::other(
+                "refusing to write to a special file (FIFO/device/socket)",
+            ));
         }
         if !overwrite {
             return Err(std::io::Error::new(
@@ -229,9 +391,15 @@ pub(super) fn write_file_safely(path: &Path, bytes: &[u8], overwrite: bool) -> s
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut f = opts.open(path)?;
+    let fd_meta = f.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(std::io::Error::other(
+            "refusing to write to a non-regular file",
+        ));
+    }
     f.write_all(bytes)
 }
 
@@ -371,6 +539,10 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<(u64
 
 pub(super) fn is_protected_unit(unit: &str) -> bool {
     let lower = unit.trim().to_ascii_lowercase();
+    // Never allow stopping/restarting systemd targets (e.g. reboot.target, poweroff.target).
+    if lower.ends_with(".target") {
+        return true;
+    }
     let without_type = [
         ".service", ".socket", ".target", ".timer", ".path", ".mount", ".scope", ".slice",
     ]
@@ -492,6 +664,16 @@ pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
         .collect()
 }
 
+fn read_proc_tgid(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
+}
+
 pub(super) fn protected_pid_reason(pid: u32) -> Option<String> {
     if pid <= 1 {
         return Some(format!(
@@ -501,13 +683,27 @@ pub(super) fn protected_pid_reason(pid: u32) -> Option<String> {
     if pid == 2 {
         return Some("PID 2 (kthreadd kernel thread) is protected and cannot be signaled".into());
     }
-    if let Some(target) = read_proc_identity(pid)
-        && target.ppid == 2
+    if let Some(tgid) = read_proc_tgid(pid)
+        && tgid != pid
     {
         return Some(format!(
-            "PID {pid} ({}) is a kernel thread and cannot be signaled",
-            sanitize(&target.name)
+            "PID {pid} is a thread (TID of TGID {tgid}); only process leaders can be signaled"
         ));
+    }
+    if let Some(target) = read_proc_identity(pid) {
+        if target.ppid == 2 {
+            return Some(format!(
+                "PID {pid} ({}) is a kernel thread and cannot be signaled",
+                sanitize(&target.name)
+            ));
+        }
+        let comm = target.name.to_ascii_lowercase();
+        if PROTECTED_DAEMON_COMMS.contains(&comm.as_str()) {
+            return Some(format!(
+                "PID {pid} ({}) is a protected critical system daemon and cannot be signaled",
+                sanitize(&target.name)
+            ));
+        }
     }
     let me = std::process::id();
     if pid == me {

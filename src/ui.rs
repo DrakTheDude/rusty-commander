@@ -184,7 +184,7 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
             '●' | '✓' => "*",
             '✗' | '×' => "x",
             '≡' => "=",
-            '►' | '»' | '▸' | '›' | '→' => ">",
+            '►' | '»' | '▸' | '›' | '→' | '↪' => ">",
             '◄' | '←' => "<",
             '↑' => "^",
             '↓' => "v",
@@ -2383,14 +2383,27 @@ fn draw_popup(
     help_max: &mut u16,
 ) -> Option<(Rect, usize)> {
     let mut first_row: Option<usize> = None;
-    // Help scrolls when the terminal is shorter than it, and carries the about line.
-    let mut help_scroll: Option<u16> = None;
+    // Scrollable popups (Help and Approve): (scroll_offset, show_about_footer).
+    let mut popup_scroll: Option<(u16, bool)> = None;
     let (title, lines): (String, Vec<Line>) = match popup {
         Popup::Settings(_) | Popup::Transfer(_) | Popup::FileView(_) => return None, // drawn by their own functions
-        Popup::Approve { approval, .. } => {
+        Popup::Approve {
+            approval, scroll, ..
+        } => {
             use crate::provider::sanitize;
+            popup_scroll = Some((*scroll, false));
             let rem = approval.remaining().as_secs();
             let title = format!(" Approve gated action · {rem}s ");
+            let wrap_chars = |s: &str, max_w: usize| -> Vec<String> {
+                let chars: Vec<char> = s.chars().collect();
+                if chars.is_empty() {
+                    return vec![String::new()];
+                }
+                chars
+                    .chunks(max_w.max(1))
+                    .map(|c| c.iter().collect())
+                    .collect()
+            };
             let mut lines = vec![
                 Line::from(vec![
                     Span::styled(" Action  ", t.popup_label),
@@ -2412,39 +2425,48 @@ fn draw_popup(
                 .map(|(k, _)| k.chars().count())
                 .max()
                 .unwrap_or(0);
+            let arg_pad = " ".repeat(kw + 5);
             for (k, v) in &approval.normalized_args {
-                let cut: String = sanitize(v).chars().take(60).collect();
-                lines.push(Line::from(vec![
-                    Span::styled(format!("   {k:<kw$}  "), t.popup_label),
-                    Span::raw(cut),
-                ]));
+                let clean_v = sanitize(v);
+                let chunks = wrap_chars(&clean_v, 68);
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    if idx == 0 {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("   {k:<kw$}  "), t.popup_label),
+                            Span::raw(chunk),
+                        ]));
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::styled(arg_pad.clone(), t.popup_dim),
+                            Span::raw(chunk),
+                        ]));
+                    }
+                }
             }
-            if let Some(preview) = approval.content_preview(8) {
+            if let Some(preview) = approval.content_preview(500) {
                 let lang =
                     crate::highlight::Lang::detect(approval.preview_hint(), preview.lines().next());
                 let pop_bg = t.popup.bg.unwrap_or_default();
                 lines.push(Line::raw(""));
-                lines.push(Line::styled(" Preview:", t.popup_label));
+                lines.push(Line::styled(" Preview (full, scrollable):", t.popup_label));
                 for raw in preview.lines() {
-                    let cut: String = if raw.chars().count() > 64 {
-                        raw.chars().take(63).chain(['…']).collect()
-                    } else {
-                        raw.to_string()
-                    };
-                    let mut spans = vec![Span::styled("   │ ", t.popup_dim)];
-                    if t.popup_dark {
-                        spans.extend(
-                            crate::highlight::highlight_line(&cut, lang, t.popup, t)
-                                .into_iter()
-                                .map(|mut s| {
-                                    s.style = s.style.bg(pop_bg);
-                                    s
-                                }),
-                        );
-                    } else {
-                        spans.push(Span::raw(cut));
+                    for (idx, chunk) in wrap_chars(raw, 72).into_iter().enumerate() {
+                        let gutter = if idx == 0 { "   │ " } else { "   ↪ " };
+                        let mut spans = vec![Span::styled(gutter, t.popup_dim)];
+                        if t.popup_dark {
+                            spans.extend(
+                                crate::highlight::highlight_line(&chunk, lang, t.popup, t)
+                                    .into_iter()
+                                    .map(|mut s| {
+                                        s.style = s.style.bg(pop_bg);
+                                        s
+                                    }),
+                            );
+                        } else {
+                            spans.push(Span::raw(chunk));
+                        }
+                        lines.push(Line::from(spans));
                     }
-                    lines.push(Line::from(spans));
                 }
             }
             if !approval.preconditions.is_empty() {
@@ -2473,7 +2495,7 @@ fn draw_popup(
                 Span::styled(" A ", t.armed),
                 Span::raw(" approve and run     "),
                 Span::styled(" D / Esc ", t.cursor),
-                Span::raw(" deny   (Enter ignored)"),
+                Span::raw(" deny   (↑↓ scroll · Enter ignored)"),
             ]));
             (title, lines)
         }
@@ -2546,7 +2568,7 @@ fn draw_popup(
             ("Delete".into(), lines)
         }
         Popup::Help { scroll } => {
-            help_scroll = Some(*scroll);
+            popup_scroll = Some((*scroll, true));
             let rule = if t.ascii { "-" } else { "─" };
             let section = |title: &str| {
                 let tail = rule.repeat(56usize.saturating_sub(title.chars().count() + 4));
@@ -2797,7 +2819,7 @@ fn draw_popup(
         " rusty-commander {} · {AUTHOR} · {REPO} ",
         env!("CARGO_PKG_VERSION")
     );
-    let w = if help_scroll.is_some() {
+    let w = if matches!(popup_scroll, Some((_, true))) {
         w.max(about.chars().count() as u16 + 4)
     } else {
         w
@@ -2816,7 +2838,7 @@ fn draw_popup(
     )
     .intersection(area);
     let mut para = Paragraph::new(lines.clone());
-    if let Some(scroll) = help_scroll {
+    if let Some((scroll, show_about)) = popup_scroll {
         // Taller than the screen: scroll, and say so in the top border.
         let room = area.height.saturating_sub(2);
         let max = (lines.len() as u16).saturating_sub(room);
@@ -2826,7 +2848,25 @@ fn draw_popup(
         }
         *help_max = max;
         para = para.scroll((scroll.min(max), 0));
-        block = block.title_bottom(Line::styled(about, t.popup_label).centered());
+        if show_about {
+            block = block.title_bottom(Line::styled(about, t.popup_label).centered());
+        } else if max > 0 {
+            block = block.title_bottom(
+                Line::styled(
+                    format!(
+                        " {} more line{} below · ↑↓/PgUp/PgDn scroll · A approve · D/Esc deny ",
+                        max.saturating_sub(scroll.min(max)),
+                        if max.saturating_sub(scroll.min(max)) == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ),
+                    t.popup_warn,
+                )
+                .centered(),
+            );
+        }
     }
     f.render_widget(para.block(block), area);
     first_row.map(|first| (rows, first))

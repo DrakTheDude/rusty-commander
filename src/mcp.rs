@@ -155,17 +155,10 @@ impl StdioSession {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && tx.send(trimmed.to_string()).is_err() {
-                            break;
-                        }
-                    }
+            while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && tx.send(trimmed.to_string()).is_err() {
+                    break;
                 }
             }
         });
@@ -765,6 +758,25 @@ pub fn handle_server_request(line: &str, ctx: &WorkspaceCtx) -> Option<String> {
     Some(resp.to_string())
 }
 
+/// Hard cap on one stdio JSON-RPC line so a misbehaving MCP peer cannot OOM the process.
+const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut raw)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("JSON-RPC line exceeded {max_bytes} byte safety cap"),
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
 /// Entry point for `rusty-commander --mcp-server`: serve read-only tools over stdio JSON-RPC 2.0.
 pub fn run_mcp_server() -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
@@ -785,9 +797,9 @@ pub fn run_mcp_server() -> Result<()> {
     };
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    while let Some(line) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

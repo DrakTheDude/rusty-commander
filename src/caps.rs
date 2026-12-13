@@ -187,14 +187,20 @@ impl Probe {
     }
 }
 
-/// Run a command, but give up after `limit`: a hung daemon must not hang the UI or a worker.
+/// Maximum stdout/stderr captured from any child command (prevents archive-bomb / CLI OOM).
+const MAX_CMD_STDOUT: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_CMD_STDERR: u64 = 2 * 1024 * 1024; // 2 MiB
+
+/// Run a command with both a wall-clock timeout and bounded stdout/stderr capture (`take(cap)`).
+/// A hung or flooding child (e.g. archive bomb) has its process group killed immediately.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
+    use std::io::Read;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -202,15 +208,60 @@ pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
     let pid = child.id() as libc::pid_t;
     let reaped = Arc::new(AtomicBool::new(false));
     let reaped_bg = reaped.clone();
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let overflowed_out = overflowed.clone();
+    let overflowed_err = overflowed.clone();
     let (tx, rx) = mpsc::channel();
-    // Reading output on a thread: a full pipe would otherwise block the child forever.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    // Drain stdout and stderr concurrently with strict byte caps so a full pipe never deadlocks
+    // and an unbounded stream (e.g. zip/tar bomb) cannot exhaust memory.
     std::thread::spawn(move || {
-        let out = child.wait_with_output();
+        let t_out = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(s) = stdout_pipe {
+                let _ = s.take(MAX_CMD_STDOUT + 1).read_to_end(&mut buf);
+                if buf.len() as u64 > MAX_CMD_STDOUT {
+                    overflowed_out.store(true, Ordering::Release);
+                    // SAFETY: kill child's own process group on output bomb overflow.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    buf.truncate(MAX_CMD_STDOUT as usize);
+                }
+            }
+            buf
+        });
+        let t_err = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr_pipe {
+                let _ = s.take(MAX_CMD_STDERR + 1).read_to_end(&mut buf);
+                if buf.len() as u64 > MAX_CMD_STDERR {
+                    overflowed_err.store(true, Ordering::Release);
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    buf.truncate(MAX_CMD_STDERR as usize);
+                }
+            }
+            buf
+        });
+        let stdout = t_out.join().unwrap_or_default();
+        let stderr = t_err.join().unwrap_or_default();
+        let status = child.wait();
         reaped_bg.store(true, Ordering::Release);
-        let _ = tx.send(out);
+        let res = status.map(|st| Output {
+            status: st,
+            stdout,
+            stderr,
+        });
+        let _ = tx.send(res);
     });
     match rx.recv_timeout(limit) {
-        Ok(out) => Ok(out?),
+        Ok(out) => {
+            let out = out?;
+            if overflowed.load(Ordering::Acquire) {
+                bail!("command output exceeded safety limit");
+            }
+            Ok(out)
+        }
         Err(_) => {
             if !reaped.load(Ordering::Acquire) {
                 // SAFETY: child is in its own process group (`-pid`), killing it and any

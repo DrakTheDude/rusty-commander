@@ -461,11 +461,36 @@ pub fn default_editor() -> String {
     crate::config::Config::default().resolved_editor().0
 }
 
+/// Returns true for Unicode Format (`Cf`) / bidi override / invisible spoofing characters
+/// (such as `U+202E` RLO) that can disguise filenames or paths in terminals and approval modals.
+fn is_unsafe_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 /// Text from the filesystem or a package database is untrusted: a file name can contain an
-/// escape sequence that repaints or retitles the terminal. Replace control characters.
+/// escape sequence that repaints or retitles the terminal, or a bidi override (`U+202E`) that
+/// spoofs a path extension. Replace control and invisible format characters.
 pub fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_unsafe_format_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 

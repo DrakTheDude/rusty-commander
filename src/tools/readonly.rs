@@ -315,6 +315,9 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                             }
                             let name = ent.file_name().to_string_lossy().into_owned();
                             let p = ent.path();
+                            if sensitive_read_path_reason(&p).is_some() {
+                                continue;
+                            }
                             let Ok(m) = fs::symlink_metadata(&p) else {
                                 continue;
                             };
@@ -1571,12 +1574,8 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                     .find(|e| e.path == clean)
                     .map(|e| e.raw_path.clone())
                     .unwrap_or_else(|| mem.clone());
-                let leaf = clean.rsplit('/').next().unwrap_or("preview.txt");
-                return match crate::archive::extract_member_to_temp(&archive_path, kind, &raw, leaf)
-                {
-                    Ok(tmp) => {
-                        let bytes = fs::read(&tmp).unwrap_or_default();
-                        let _ = fs::remove_file(&tmp);
+                return match crate::archive::read_member_preview(&archive_path, kind, &raw) {
+                    Ok(bytes) => {
                         let is_bin = bytes[..bytes.len().min(4096)].contains(&0);
                         if is_bin {
                             ToolExecution {

@@ -100,6 +100,9 @@ pub struct DurableJob {
     pub kind: String,
     pub status: DurableStatus,
     pub pid: Option<u32>,
+    /// `/proc/<pid>/stat` starttime ticks so cancel/reconcile never hits a reused PID.
+    #[serde(default)]
+    pub pid_start: Option<String>,
     pub done: u64,
     pub total: Option<u64>,
     pub unit: String,
@@ -186,6 +189,16 @@ pub fn default_dir() -> PathBuf {
     base.join("rusty-commander").join("jobs")
 }
 
+/// Strictly validate a durable job ID (`[A-Za-z0-9_-]`, 1..=64 bytes) so crafted JSON
+/// cannot escape the jobs state directory via `../` path traversal.
+pub fn valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn job_json_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
@@ -208,19 +221,50 @@ fn make_job_id() -> String {
 }
 
 pub fn save_atomic(path: &Path, job: &DurableJob) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    if !valid_job_id(&job.id) {
+        bail!("invalid durable job id");
     }
-    let tmp = path.with_extension("json.tmp");
+    let parent = path.parent().unwrap_or(Path::new("."));
+    crate::audit::ensure_private_dir(parent, false)
+        .with_context(|| format!("create {}", parent.display()))?;
     let data = serde_json::to_vec_pretty(job)?;
-    fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    let (tmp, mut f) = crate::audit::create_private_file(parent, ".job", ".tmp")
+        .with_context(|| format!("create temp in {}", parent.display()))?;
+    if let Err(e) = f.write_all(&data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace {}", path.display()));
+    }
     Ok(())
 }
 
 pub fn load_job(path: &Path) -> Result<DurableJob> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+    let mut job: DurableJob =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    if !valid_job_id(&job.id) {
+        bail!("refusing durable job with unsafe id `{}`", sanitize(&job.id));
+    }
+    // Always derive the log path deterministically from `(state_dir, job.id)` — never trust
+    // an arbitrary `log_path` written into the JSON file.
+    if matches!(job.spec, DurableSpec::Shell { .. }) {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        job.log_path = Some(job_log_path(dir, &job.id));
+    } else {
+        job.log_path = None;
+    }
+    Ok(job)
+}
+
+/// Read `/proc/<pid>/stat` start-time ticks (field 22) to uniquely identify a process instance.
+fn read_pid_start_time(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    stat[close + 2..].split_whitespace().nth(19).map(str::to_string)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -233,6 +277,17 @@ fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Verify that `pid` is alive AND still belongs to the same process start time (when recorded).
+fn pid_matches(pid: u32, expected_start: Option<&str>) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    match expected_start {
+        Some(want) => read_pid_start_time(pid).is_some_and(|live| live == want),
+        None => true,
+    }
 }
 
 /// List all durable jobs in `dir`, reconciling any dead workers, sorted active-first then newest.
@@ -253,7 +308,7 @@ pub fn list_jobs(dir: &Path) -> Vec<DurableJob> {
         // Reconcile orphaned workers (e.g. SIGKILL / OOM / reboot) after a brief startup grace window.
         if job.status.is_active() {
             let dead = match job.pid {
-                Some(pid) => !pid_alive(pid),
+                Some(pid) => !pid_matches(pid, job.pid_start.as_deref()),
                 None => now.saturating_sub(job.started_epoch) > 10,
             };
             if dead {
@@ -280,7 +335,8 @@ pub fn list_jobs(dir: &Path) -> Vec<DurableJob> {
 
 /// Spawn a fully detached durable worker (`setsid`) that survives closing Rusty or SSH disconnect.
 pub fn spawn_detached(dir: &Path, label: impl Into<String>, spec: DurableSpec) -> Result<DurableJob> {
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::audit::ensure_private_dir(dir, false)
+        .with_context(|| format!("create {}", dir.display()))?;
     let id = make_job_id();
     let now = now_epoch();
     let log_path = matches!(spec, DurableSpec::Shell { .. }).then(|| job_log_path(dir, &id));
@@ -290,6 +346,7 @@ pub fn spawn_detached(dir: &Path, label: impl Into<String>, spec: DurableSpec) -
         kind: spec.kind().into(),
         status: DurableStatus::Queued,
         pid: None,
+        pid_start: None,
         done: 0,
         total: match &spec {
             DurableSpec::Delete { expected_items, .. } if *expected_items > 0 => {
@@ -325,24 +382,40 @@ pub fn spawn_detached(dir: &Path, label: impl Into<String>, spec: DurableSpec) -
         });
     }
     let child = cmd.spawn().context("spawn durable job worker")?;
-    job.pid = Some(child.id());
+    let child_pid = child.id();
+    job.pid = Some(child_pid);
+    job.pid_start = read_pid_start_time(child_pid);
     let _ = save_atomic(&json_path, &job);
     Ok(job)
 }
 
 /// Request clean cancellation of a running durable job.
 pub fn cancel_job(dir: &Path, id: &str) -> Result<String> {
+    if !valid_job_id(id) {
+        bail!("invalid durable job id");
+    }
     let json_path = job_json_path(dir, id);
     let job = load_job(&json_path)?;
     if !job.status.is_active() {
         bail!("{} is already {}", job.label, job.status.label());
     }
-    let _ = fs::write(job_cancel_path(dir, id), b"cancel\n");
-    if let Some(pid) = job.pid
-        && pid_alive(pid)
+    let cancel_path = job_cancel_path(dir, id);
     {
-        // Signal both the worker and (for shell jobs) its session process group cleanly.
-        // SAFETY: SIGTERM asks the worker to stop cleanly and clean up any `.drax-partial`.
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut f) = opts.open(&cancel_path) {
+            let _ = f.write_all(b"cancel\n");
+        }
+    }
+    if let Some(pid) = job.pid
+        && pid_matches(pid, job.pid_start.as_deref())
+    {
+        // SAFETY: SIGTERM asks the verified worker PID (matching recorded start time) to stop cleanly.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
@@ -352,6 +425,9 @@ pub fn cancel_job(dir: &Path, id: &str) -> Result<String> {
 
 /// Remove a finished/cancelled/failed durable job record and its log from disk.
 pub fn remove_job(dir: &Path, id: &str) -> Result<String> {
+    if !valid_job_id(id) {
+        bail!("invalid durable job id");
+    }
     let json_path = job_json_path(dir, id);
     let job = load_job(&json_path)?;
     if job.status.is_active() {
@@ -367,7 +443,7 @@ pub fn remove_job(dir: &Path, id: &str) -> Result<String> {
 pub fn clear_finished(dir: &Path) -> usize {
     let mut removed = 0;
     for job in list_jobs(dir) {
-        if !job.status.is_active() {
+        if !job.status.is_active() && valid_job_id(&job.id) {
             let _ = fs::remove_file(job_json_path(dir, &job.id));
             let _ = fs::remove_file(job_cancel_path(dir, &job.id));
             let _ = fs::remove_file(job_log_path(dir, &job.id));
@@ -408,8 +484,10 @@ pub fn run_worker(json_path: &Path) -> Result<()> {
     let dir = json_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut job = load_job(json_path)?;
     let cancel_file = job_cancel_path(&dir, &job.id);
+    let my_pid = std::process::id();
     job.status = DurableStatus::Running;
-    job.pid = Some(std::process::id());
+    job.pid = Some(my_pid);
+    job.pid_start = read_pid_start_time(my_pid);
     job.updated_epoch = now_epoch();
     save_atomic(json_path, &job)?;
 
@@ -665,7 +743,16 @@ fn execute_shell_job(
     let t_err = stderr.map(|s| spawn_reader(Box::new(s), ltx.clone()));
     drop(ltx);
 
-    let mut log_file = log_path.and_then(|p| fs::File::create(p).ok());
+    let mut log_file = log_path.and_then(|p| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(p).ok()
+    });
     let mut lines_count = 0u64;
     let mut last_line = String::new();
 
@@ -828,6 +915,7 @@ mod tests {
             kind: "copy".into(),
             status: DurableStatus::Queued,
             pid: None,
+            pid_start: None,
             done: 0,
             total: None,
             unit: "bytes".into(),
@@ -865,6 +953,7 @@ mod tests {
             kind: "shell".into(),
             status: DurableStatus::Queued,
             pid: None,
+            pid_start: None,
             done: 0,
             total: None,
             unit: "lines".into(),
@@ -905,6 +994,7 @@ mod tests {
             kind: "copy".into(),
             status: DurableStatus::Queued,
             pid: None,
+            pid_start: None,
             done: 0,
             total: None,
             unit: "bytes".into(),
@@ -943,6 +1033,7 @@ mod tests {
             kind: "copy".into(),
             status: DurableStatus::Running,
             pid: Some(999_999_991),
+            pid_start: None,
             done: 100,
             total: Some(1000),
             unit: "bytes".into(),
@@ -962,5 +1053,40 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, DurableStatus::Failed);
         assert!(jobs[0].verdict.contains("unexpectedly"));
+    }
+
+    #[test]
+    fn rejects_traversal_job_ids_and_derives_log_path_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!valid_job_id("../../evil"));
+        assert!(!valid_job_id("a/b"));
+        assert!(!valid_job_id(""));
+        assert!(valid_job_id("20261213-150000-abcd"));
+        assert!(cancel_job(dir.path(), "../../evil").is_err());
+        assert!(remove_job(dir.path(), "../outside").is_err());
+
+        // Even if a JSON file specifies an arbitrary log_path outside state dir, load_job
+        // overrides it with the derived `<state_dir>/<id>.log` path.
+        let jp = job_json_path(dir.path(), "good-1");
+        let crafted = serde_json::json!({
+            "id": "good-1",
+            "label": "bg: echo hi",
+            "kind": "shell",
+            "status": "queued",
+            "pid": null,
+            "done": 0,
+            "total": null,
+            "unit": "lines",
+            "rate_bps": null,
+            "started_epoch": 1,
+            "updated_epoch": 1,
+            "finished_epoch": null,
+            "verdict": "",
+            "spec": {"type": "shell", "cmd": "echo hi", "cwd": "/tmp"},
+            "log_path": "/etc/passwd"
+        });
+        fs::write(&jp, serde_json::to_vec(&crafted).unwrap()).unwrap();
+        let loaded = load_job(&jp).unwrap();
+        assert_eq!(loaded.log_path, Some(job_log_path(dir.path(), "good-1")));
     }
 }

@@ -271,8 +271,16 @@ impl ProcessesProvider {
         };
         if p.uid != self.me && self.me != 0 {
             let verify: Verify = Box::new(move || gone_verdict(&name, pid, start, sig));
+            // Re-verify `/proc/<pid>/stat` start time AFTER sudo authenticates so a PID reused
+            // during the password prompt can never be signaled.
+            let inner = format!(
+                "s=$(sed 's/.*) //' /proc/{pid}/stat 2>/dev/null | cut -d' ' -f20); \
+                 if [ \"$s\" = \"{start}\" ]; then kill -{signame} {pid}; \
+                 else echo 'PID {pid} exited or was reused before signal; aborted' >&2; exit 1; fi"
+            );
             return Ok(Outcome::RunInTerminal(
-                TerminalRun::new(format!("sudo kill -{signame} {pid}"), "/").verify(verify),
+                TerminalRun::new(format!("sudo sh -c {}", super::shell_quote(&inner)), "/")
+                    .verify(verify),
             ));
         }
         Ok(Outcome::Job(JobSpec::new(

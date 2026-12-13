@@ -24,10 +24,18 @@ use super::{
 use crate::caps::output_within;
 use crate::jobs::JobEnd;
 
-const LIST_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}\t\
-{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}\t\
-{{.Label \"com.docker.compose.project.working_dir\"}}\t\
-{{.Label \"com.docker.compose.project.config_files\"}}";
+const LIST_FORMAT: &str = "{\"id\":{{json .ID}},\"name\":{{json .Names}},\"image\":{{json .Image}},\
+\"state\":{{json .State}},\"status\":{{json .Status}},\"ports\":{{json .Ports}},\
+\"project\":{{json (.Label \"com.docker.compose.project\")}},\
+\"service\":{{json (.Label \"com.docker.compose.service\")}},\
+\"workdir\":{{json (.Label \"com.docker.compose.project.working_dir\")}},\
+\"config_files\":{{json (.Label \"com.docker.compose.project.config_files\")}}}";
+
+const IMAGES_FORMAT: &str = "{\"repo\":{{json .Repository}},\"tag\":{{json .Tag}},\
+\"id\":{{json .ID}},\"size\":{{json .Size}},\"created\":{{json .CreatedSince}}}";
+
+const VOLUMES_FORMAT: &str = "{\"name\":{{json .Name}},\"driver\":{{json .Driver}},\
+\"mountpoint\":{{json .Mountpoint}}}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Container {
@@ -94,12 +102,31 @@ impl Container {
         }
     }
 
-    /// First compose file, if the container came from compose.
+    /// First safe compose YAML file, if the container came from compose.
+    /// Rejects relative paths, `..` traversal, control characters, symlinks, non-YAML files,
+    /// and protected system/config paths so a crafted image label cannot open an arbitrary file.
     fn compose_file(&self) -> Option<&str> {
-        self.config_files
-            .split(',')
-            .map(str::trim)
-            .find(|s| !s.is_empty())
+        use std::path::{Component, Path};
+        self.config_files.split(',').map(str::trim).find(|s| {
+            if s.is_empty() || s.chars().any(char::is_control) {
+                return false;
+            }
+            let p = Path::new(s);
+            if !p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return false;
+            }
+            let is_yaml = p.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            });
+            if !is_yaml || crate::tools::policy::protected_path_reason(p).is_some() {
+                return false;
+            }
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        })
     }
 }
 
@@ -110,8 +137,51 @@ pub fn exit_code(status: &str) -> Option<i32> {
 }
 
 pub fn parse_ps(text: &str) -> Vec<Container> {
+    #[derive(serde::Deserialize)]
+    struct RowJson {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        image: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        ports: String,
+        #[serde(default)]
+        project: String,
+        #[serde(default)]
+        service: String,
+        #[serde(default)]
+        workdir: String,
+        #[serde(default)]
+        config_files: String,
+    }
     text.lines()
         .filter_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with('{') {
+                let r: RowJson = serde_json::from_str(trimmed).ok()?;
+                return Some(Container {
+                    id: r.id,
+                    name: r.name,
+                    image: r.image,
+                    state: r.state,
+                    status: r.status,
+                    ports: r.ports,
+                    project: r.project,
+                    service: r.service,
+                    workdir: r.workdir,
+                    config_files: r.config_files,
+                });
+            }
+            // Legacy tab-separated fallback (only when line is not JSON).
             let f: Vec<&str> = l.split('\t').collect();
             if f.len() < 10 {
                 return None;
@@ -278,8 +348,31 @@ pub struct DockerVolume {
 }
 
 pub fn parse_images(text: &str) -> Vec<DockerImage> {
+    #[derive(serde::Deserialize)]
+    struct ImgJson {
+        #[serde(default)]
+        repo: String,
+        #[serde(default)]
+        tag: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        size: String,
+        #[serde(default)]
+        created: String,
+    }
     text.lines()
         .filter_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.starts_with('{') {
+                let r: ImgJson = serde_json::from_str(trimmed).ok()?;
+                return Some(DockerImage {
+                    repo_tag: format!("{}:{}", r.repo, r.tag),
+                    id: r.id,
+                    size: r.size,
+                    created: r.created,
+                });
+            }
             let f: Vec<&str> = l.split('\t').collect();
             if f.len() < 5 {
                 return None;
@@ -300,8 +393,26 @@ pub fn parse_images(text: &str) -> Vec<DockerImage> {
 }
 
 pub fn parse_volumes(text: &str) -> Vec<DockerVolume> {
+    #[derive(serde::Deserialize)]
+    struct VolJson {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        driver: String,
+        #[serde(default)]
+        mountpoint: String,
+    }
     text.lines()
         .filter_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.starts_with('{') {
+                let r: VolJson = serde_json::from_str(trimmed).ok()?;
+                return Some(DockerVolume {
+                    name: r.name,
+                    driver: r.driver,
+                    mountpoint: r.mountpoint,
+                });
+            }
             let f: Vec<&str> = l.split('\t').collect();
             if f.len() < 3 {
                 return None;
@@ -395,21 +506,8 @@ impl ContainersProvider {
         std::thread::spawn(move || {
             let (ps_res, img_res, vol_res) = std::thread::scope(|s| {
                 let h1 = s.spawn(|| docker(&["ps", "-a", "--no-trunc", "--format", LIST_FORMAT]));
-                let h2 = s.spawn(|| {
-                    docker(&[
-                        "images",
-                        "--format",
-                        "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.Size}}\t{{.CreatedSince}}",
-                    ])
-                });
-                let h3 = s.spawn(|| {
-                    docker(&[
-                        "volume",
-                        "ls",
-                        "--format",
-                        "{{.Name}}\t{{.Driver}}\t{{.Mountpoint}}",
-                    ])
-                });
+                let h2 = s.spawn(|| docker(&["images", "--format", IMAGES_FORMAT]));
+                let h3 = s.spawn(|| docker(&["volume", "ls", "--format", VOLUMES_FORMAT]));
                 (
                     h1.join()
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("docker ps worker panicked"))),
@@ -1325,5 +1423,30 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
         assert_eq!(p.items[1].name, "pgdata");
         assert_eq!(p.action(7, 1).unwrap().verb, crate::provider::Verb::Destructive);
         assert!(matches!(p.back().unwrap(), Nav::Moved(3)));
+    }
+
+    #[test]
+    fn json_ps_resists_newline_tab_label_injection_and_validates_compose_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_yml = dir.path().join("docker-compose.yml");
+        std::fs::write(&good_yml, "services: {}\n").unwrap();
+        let link_yml = dir.path().join("link.yml");
+        std::os::unix::fs::symlink(&good_yml, &link_yml).unwrap();
+
+        let row = serde_json::json!({
+            "id": "aaa",
+            "name": "web",
+            "image": "nginx",
+            "state": "running",
+            "status": "Up 1m",
+            "ports": "",
+            "project": "evil\tproject\ninjected",
+            "service": "web",
+            "workdir": dir.path().display().to_string(),
+            "config_files": format!("/etc/passwd,relative.yml,{},{}", link_yml.display(), good_yml.display()),
+        });
+        let parsed = parse_ps(&row.to_string());
+        assert_eq!(parsed.len(), 1, "embedded newline/tab must not forge a 2nd row");
+        assert_eq!(parsed[0].compose_file(), Some(good_yml.to_str().unwrap()));
     }
 }

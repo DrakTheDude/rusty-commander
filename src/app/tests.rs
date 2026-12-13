@@ -3355,6 +3355,7 @@ fn jobs_panel_and_durable_headline_bar_render_cleanly() {
         kind: "copy".into(),
         status: durable_jobs::DurableStatus::Running,
         pid: Some(std::process::id()),
+        pid_start: None,
         done: 512 * 1024 * 1024,
         total: Some(1024 * 1024 * 1024),
         unit: "bytes".into(),

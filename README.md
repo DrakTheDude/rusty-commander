@@ -15,7 +15,7 @@ Manage **files, durable background jobs, systemd services, Docker containers, Ku
 
 ## Highlights
 
-- **Pure Rust, single binary:** No Tokio/async runtime or OpenSSL/C libraries — even HTTPS/TLS uses pure-Rust `rustls-rustcrypto`. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
+- **Single static binary:** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
 - **Works on every terminal:** Automatically adapts between 24-bit Truecolor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling).
 - **Safety-first & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive folder deletes measure file/byte cost first and require `D`; every mutating action verifies real system state afterwards instead of trusting exit codes.
 - **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects.

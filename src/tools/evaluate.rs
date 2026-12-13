@@ -235,6 +235,14 @@ pub fn evaluate_with_mcp(
                 Some(p) => resolve_path(&p, &ctx.default_dir),
                 None => ctx.default_dir.clone(),
             };
+            if let Some(why) = sensitive_read_path_reason(&root) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(root.display().to_string()),
+                };
+            }
             let glob = str_arg("glob");
             let case_sensitive = bool_arg("case_sensitive", false);
             let max_matches = usize_arg("max_matches", 30, 1, 50);
@@ -260,6 +268,14 @@ pub fn evaluate_with_mcp(
                 };
             };
             let path = resolve_path(&raw_p, &ctx.default_dir);
+            if let Some(why) = sensitive_read_path_reason(&path) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(path.display().to_string()),
+                };
+            }
             let start_line = usize_arg("start_line", 1, 1, 100_000);
             let max_lines = usize_arg("max_lines", 120, 1, MAX_READ_LINES);
             GateDecision::AllowReadOnly {

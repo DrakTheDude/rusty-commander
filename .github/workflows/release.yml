@@ -104,15 +104,21 @@ jobs:
             arch: aarch64
             linker: rust-lld
             rustflags: -C linker-flavor=ld.lld
+            cc: aarch64-linux-gnu-gcc
+            cross_pkg: gcc-aarch64-linux-gnu
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Cross C compiler (for ring asm/C)
+        if: matrix.cross_pkg != ''
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.cross_pkg }}
       - name: Build static musl binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: ${{ matrix.rustflags }}
+          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
           bin="target/${{ matrix.target }}/release/rusty-commander"

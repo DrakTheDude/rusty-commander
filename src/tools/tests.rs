@@ -1109,3 +1109,71 @@ fn chmod_path_and_list_durable_jobs_work_and_protect_system_paths() {
     let jobs_exec = execute_read_only(plan);
     assert!(jobs_exec.ok, "{}", jobs_exec.summary);
 }
+
+#[test]
+fn security_hardening_protects_units_targets_app_config_secret_reads_and_bidi() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = test_ctx(dir.path());
+
+    // F-06: polkit, systemd-resolved, dbus-broker, and any .target unit are protected.
+    for unit in [
+        "polkit.service",
+        "systemd-resolved.service",
+        "dbus-broker.service",
+        "reboot.target",
+        "poweroff.target",
+    ] {
+        let d = evaluate(
+            "u1",
+            "restart_service",
+            &format!(r#"{{"unit":"{unit}"}}"#),
+            &ctx,
+        );
+        assert!(
+            matches!(d, GateDecision::Deny { code: "PROTECTED_TARGET", .. }),
+            "{unit} must be protected: {d:?}"
+        );
+    }
+
+    // F-07: Rusty's own config.toml and audit log cannot be modified by Agent tools.
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        let cfg = h.join(".config/rusty-commander/config.toml");
+        let d = evaluate(
+            "c1",
+            "write_text_file",
+            &json!({"path": cfg.display().to_string(), "content": "x", "overwrite": true})
+                .to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d, GateDecision::Deny { code: "PROTECTED_TARGET", .. }),
+            "config.toml must be protected: {d:?}"
+        );
+    }
+
+    // F-08: Sensitive credential paths are hard-denied for read_file and search_file_content.
+    for secret in ["/etc/shadow", "/proc/self/environ", "~/.ssh/id_ed25519"] {
+        let d1 = evaluate("r1", "read_file", &json!({"path": secret}).to_string(), &ctx);
+        assert!(
+            matches!(d1, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "read_file must deny {secret}: {d1:?}"
+        );
+        let d2 = evaluate(
+            "s1",
+            "search_file_content",
+            &json!({"path": secret, "query": "a"}).to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d2, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "search_file_content must deny {secret}: {d2:?}"
+        );
+    }
+
+    // F-04: Unicode bidi override (U+202E RLO) is stripped by sanitize().
+    let spoofed = "report_\u{202E}gpj.sh";
+    let clean = crate::provider::sanitize(spoofed);
+    assert!(!clean.contains('\u{202E}'), "bidi RLO must be stripped: {clean:?}");
+    assert!(clean.contains('?'), "bidi RLO replaced visibly: {clean:?}");
+}

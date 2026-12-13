@@ -195,9 +195,10 @@ pub fn mount_command(
                     shell_quote(&share.unc())
                 )
             } else {
-                // mount.cifs asks for the password itself; files belong to you, not root.
+                // mount.cifs asks for the password itself; files belong to you, not root,
+                // and nosuid,nodev prevents remote servers from presenting SUID or device nodes.
                 format!(
-                    "mount -t cifs {} {at_q} -o username={},uid={uid},gid={gid}",
+                    "mount -t cifs {} {at_q} -o username={},uid={uid},gid={gid},nosuid,nodev",
                     shell_quote(&format!("//{}/{}", share.server, share.share)),
                     shell_quote(user)
                 )

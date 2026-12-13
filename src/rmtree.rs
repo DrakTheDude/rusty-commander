@@ -162,54 +162,264 @@ struct Progress<'a> {
     failed: Vec<String>,
 }
 
-/// Iterative post-order removal (heap stack, never overflows OS stack on deep trees).
+/// Iterative post-order removal using dirfd-relative `openat(O_DIRECTORY|O_NOFOLLOW)` and
+/// `unlinkat` (mitigates CVE-2022-21658 path-based TOCTOU races without overflowing the stack).
 fn remove(root: &Path, dev: u64, p: &mut Progress) -> Result<()> {
-    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
-    while let Some((path, children_done)) = stack.pop() {
-        p.ctx.check()?;
-        if children_done {
-            if let Err(e) = std::fs::remove_dir(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                p.failed.push(format!("{}: {e}", path.display()));
-            }
-            p.done += 1;
-            if p.done.is_multiple_of(256) {
-                p.ctx.progress(p.done, Some(p.total));
-            }
-            continue;
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                p.failed.push(format!("{}: {e}", path.display()));
-                continue;
-            }
+    use std::ffi::{CStr, CString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_at(parent_fd: libc::c_int, name: &CStr) -> io::Result<OwnedFd> {
+        let fd = unsafe {
+            libc::openat(
+                parent_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         };
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            if meta.dev() != dev {
-                p.failed
-                    .push(format!("{}: a mount appeared; skipped", path.display()));
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is a newly opened, valid file descriptor owned solely by us.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn fstat_dev(fd: libc::c_int) -> io::Result<u64> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st.st_dev as u64)
+    }
+
+    fn fstatat_nofollow(dir_fd: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn unlink_at(dir_fd: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_dir_names(dir_fd: libc::c_int) -> io::Result<Vec<CString>> {
+        let dup = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Reset offset to 0 on the duplicated descriptor before fdopendir.
+        let _ = unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
+        let dp = unsafe { libc::fdopendir(dup) };
+        if dp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(err);
+        }
+        let mut names = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside the dirent returned by readdir.
+            let cstr = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = cstr.to_bytes();
+            if bytes == b"." || bytes == b".." {
                 continue;
             }
-            stack.push((path.clone(), true));
-            match std::fs::read_dir(&path) {
-                Ok(rd) => {
-                    for e in rd {
-                        match e {
-                            Ok(ent) => stack.push((ent.path(), false)),
-                            Err(err) => p.failed.push(format!("{}: {err}", path.display())),
+            names.push(cstr.to_owned());
+        }
+        unsafe { libc::closedir(dp) };
+        Ok(names)
+    }
+
+    let Some(parent_path) = root.parent().filter(|pp| !pp.as_os_str().is_empty()) else {
+        p.failed.push(format!("{}: missing parent directory", root.display()));
+        return Ok(());
+    };
+    let Some(root_leaf_os) = root.file_name() else {
+        p.failed.push(format!("{}: missing leaf name", root.display()));
+        return Ok(());
+    };
+    let parent_c = CString::new(parent_path.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid NUL in parent path"))?;
+    let root_leaf = CString::new(root_leaf_os.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid NUL in target name"))?;
+
+    let parent_fd = {
+        let fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                p.failed.push(format!("{}: {e}", root.display()));
+            }
+            return Ok(());
+        }
+        // SAFETY: `fd` was just opened by us.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+
+    let root_stat = match fstatat_nofollow(parent_fd.as_raw_fd(), &root_leaf) {
+        Ok(st) => st,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            p.failed.push(format!("{}: {e}", root.display()));
+            return Ok(());
+        }
+    };
+    if (root_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        if let Err(e) = unlink_at(parent_fd.as_raw_fd(), &root_leaf, 0)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            p.failed.push(format!("{}: {e}", root.display()));
+        }
+        p.done += 1;
+        return Ok(());
+    }
+
+    let root_fd = match open_dir_at(parent_fd.as_raw_fd(), &root_leaf) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            p.failed.push(format!("{}: {e}", root.display()));
+            return Ok(());
+        }
+    };
+    match fstat_dev(root_fd.as_raw_fd()) {
+        Ok(d) if d == dev => {}
+        Ok(_) => {
+            p.failed
+                .push(format!("{}: a mount appeared; skipped", root.display()));
+            return Ok(());
+        }
+        Err(e) => {
+            p.failed.push(format!("{}: {e}", root.display()));
+            return Ok(());
+        }
+    }
+    let root_entries = match read_dir_names(root_fd.as_raw_fd()) {
+        Ok(v) => v,
+        Err(e) => {
+            p.failed.push(format!("{}: {e}", root.display()));
+            return Ok(());
+        }
+    };
+
+    struct DirFrame {
+        fd: OwnedFd,
+        leaf: CString,
+        display: PathBuf,
+        entries: Vec<CString>,
+    }
+
+    let mut stack = vec![DirFrame {
+        fd: root_fd,
+        leaf: root_leaf,
+        display: root.to_path_buf(),
+        entries: root_entries,
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        p.ctx.check()?;
+        if let Some(entry_name) = top.entries.pop() {
+            let cur_fd = top.fd.as_raw_fd();
+            let entry_display = top
+                .display
+                .join(std::ffi::OsStr::from_bytes(entry_name.as_bytes()));
+            let st = match fstatat_nofollow(cur_fd, &entry_name) {
+                Ok(st) => st,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    p.failed.push(format!("{}: {e}", entry_display.display()));
+                    continue;
+                }
+            };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                match open_dir_at(cur_fd, &entry_name) {
+                    Ok(child_fd) => {
+                        match fstat_dev(child_fd.as_raw_fd()) {
+                            Ok(d) if d == dev => {}
+                            Ok(_) => {
+                                p.failed.push(format!(
+                                    "{}: a mount appeared; skipped",
+                                    entry_display.display()
+                                ));
+                                continue;
+                            }
+                            Err(e) => {
+                                p.failed.push(format!("{}: {e}", entry_display.display()));
+                                continue;
+                            }
+                        }
+                        match read_dir_names(child_fd.as_raw_fd()) {
+                            Ok(children) => {
+                                stack.push(DirFrame {
+                                    fd: child_fd,
+                                    leaf: entry_name,
+                                    display: entry_display,
+                                    entries: children,
+                                });
+                            }
+                            Err(e) => {
+                                p.failed.push(format!("{}: {e}", entry_display.display()));
+                            }
                         }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ELOOP | libc::ENOTDIR)
+                        ) =>
+                    {
+                        // Swapped from dir to symlink/file after fstatat: unlink directly.
+                        if let Err(ue) = unlink_at(cur_fd, &entry_name, 0)
+                            && ue.kind() != io::ErrorKind::NotFound
+                        {
+                            p.failed.push(format!("{}: {ue}", entry_display.display()));
+                        }
+                        p.done += 1;
+                    }
+                    Err(e) => {
+                        p.failed.push(format!("{}: {e}", entry_display.display()));
+                    }
                 }
-                Err(e) => p.failed.push(format!("{}: {e}", path.display())),
+            } else {
+                if let Err(e) = unlink_at(cur_fd, &entry_name, 0)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    p.failed.push(format!("{}: {e}", entry_display.display()));
+                }
+                p.done += 1;
+                if p.done.is_multiple_of(256) {
+                    p.ctx.progress(p.done, Some(p.total));
+                }
             }
         } else {
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
+            let finished = stack.pop().unwrap();
+            drop(finished.fd);
+            let pfd = stack
+                .last()
+                .map_or(parent_fd.as_raw_fd(), |f| f.fd.as_raw_fd());
+            if let Err(e) = unlink_at(pfd, &finished.leaf, libc::AT_REMOVEDIR)
+                && e.kind() != io::ErrorKind::NotFound
             {
-                p.failed.push(format!("{}: {e}", path.display()));
+                p.failed
+                    .push(format!("{}: {e}", finished.display.display()));
             }
             p.done += 1;
             if p.done.is_multiple_of(256) {

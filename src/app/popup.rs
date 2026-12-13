@@ -46,6 +46,7 @@ pub enum Popup {
     Approve {
         side: usize,
         approval: Box<crate::tools::PendingApproval>,
+        scroll: u16,
     },
 }
 
@@ -53,11 +54,27 @@ impl App {
 
     pub(super) fn popup_key(&mut self, key: KeyEvent) {
         // Ephemeral approval gate: ONLY `A` approves; Enter is deliberately not a yes.
-        if let Some(Popup::Approve { side, approval }) = &self.popup {
+        // Arrow/Page keys scroll the full argument + diff/content preview before deciding.
+        if let Some(Popup::Approve {
+            side,
+            approval,
+            scroll,
+        }) = &mut self.popup
+        {
             let side = *side;
             let expired = approval.is_expired();
             let summary = crate::provider::sanitize(&approval.summary);
             match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(self.hit.help_max);
+                }
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(self.hit.help_max);
+                }
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = self.hit.help_max,
                 KeyCode::Char('a' | 'A') => {
                     self.popup = None;
                     if expired {

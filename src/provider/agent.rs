@@ -93,14 +93,22 @@ struct SavedSession {
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    crate::audit::ensure_private_dir(parent, false)?;
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let (tmp, mut file) = crate::audit::create_private_file(parent, ".state", ".tmp")?;
+    if let Err(e) = file.write_all(&bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Compact a bulky tool result payload into a strictly smaller JSON summary.
@@ -352,7 +360,7 @@ impl AgentProvider {
         let audit = if cfg!(test) {
             AuditLog::disabled()
         } else {
-            AuditLog::open(Some(audit::default_path()))
+            AuditLog::open(audit::default_path())
         };
         let gpu_sampler = (!cfg!(test)).then(GpuSampler::start);
         let bench_results = bench_path
@@ -2119,6 +2127,28 @@ impl Provider for AgentProvider {
                 }
             };
             if let Some((label, spec)) = durable_transfer {
+                if let Err(why) = tools::validate_durable_transfer(&approval) {
+                    let exec = ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("Transfer denied on re-validation: {why}"),
+                        result_json: json!({
+                            "status": "denied",
+                            "code": "REVALIDATION_FAILED",
+                            "reason": why,
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    };
+                    self.finish_tool_execution(
+                        call_id,
+                        tool_name,
+                        Some(approval_id),
+                        preview,
+                        exec,
+                    );
+                    return;
+                }
                 let dir = crate::durable_jobs::default_dir();
                 let exec = match crate::durable_jobs::spawn_detached(&dir, &label, spec) {
                     Ok(job) => ToolExecution {

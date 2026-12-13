@@ -295,19 +295,25 @@ fn own_shell(cwd: &Path) -> String {
     // A banner scrolls away (or `clear` wipes it), so for bash the reminder goes into the
     // prompt: a small rc file loads the person's own ~/.bashrc, then prefixes PS1. Other
     // shells get the banner only.
+    let mut temp_rc: Option<std::path::PathBuf> = None;
     if Path::new(&shell).file_name().is_some_and(|n| n == "bash")
         && let Ok(rc) = write_bash_rc()
     {
-        command.arg("--rcfile").arg(rc);
+        command.arg("--rcfile").arg(&rc);
+        temp_rc = Some(rc);
     }
     command
         .arg("-i")
         .current_dir(cwd)
         .env("RUSTY_COMMANDER", "1");
-    match with_interrupts_for_child_only(&mut command) {
+    let out = match with_interrupts_for_child_only(&mut command) {
         Ok(_) => "Back from the shell".into(),
         Err(e) => format!("{shell} could not start: {e}"),
+    };
+    if let Some(rc) = temp_rc {
+        let _ = std::fs::remove_file(rc);
     }
+    out
 }
 
 /// The prompt marker for Ctrl+O's bash, in the Rusty skin's orange.
@@ -315,46 +321,33 @@ const BASH_RC: &str = r#"[ -f ~/.bashrc ] && . ~/.bashrc
 PS1="\[\e[38;2;233;84;32m\](rusty-commander: Ctrl+D)\[\e[0m\] $PS1"
 "#;
 
-/// Write the rc file where only this user can read it: the runtime dir, else the temp dir.
+/// Write the rc file atomically (`O_CREAT|O_EXCL|O_NOFOLLOW`, `0600`) inside a verified `0700`
+/// directory owned by the current effective UID so shared `/tmp` can never be hijacked.
 fn write_bash_rc() -> io::Result<std::path::PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(std::env::temp_dir);
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let dir = base.join(format!("rusty-commander-{}", unsafe { libc::getuid() }));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let path = dir.join("bashrc");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?
-        .write_all(BASH_RC.as_bytes())?;
+    let dir = audit::secure_runtime_dir()?;
+    let (path, mut file) = audit::create_private_file(&dir, "bashrc", "")?;
+    file.write_all(BASH_RC.as_bytes())?;
     Ok(path)
 }
 
-/// Runs `cmd` in the person's shell. Pauses for Enter when asked, and always after a failure,
-/// so an error never flashes past.
+/// Runs `cmd` via POSIX `/bin/sh -c` so `shell_quote` single-quoting is always honored even when
+/// the user's login `$SHELL` is non-POSIX (such as `fish`). Pauses for Enter when asked, and
+/// always after a failure, so an error never flashes past.
 fn run_in_shell(cmd: &str, cwd: &Path, pause: bool) -> String {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-    println!("\n{}$ {cmd}", cwd.display());
-    let mut command = Command::new(&shell);
+    let safe_cwd = provider::sanitize(&cwd.display().to_string());
+    let safe_cmd = provider::sanitize(cmd);
+    println!("\n{safe_cwd}$ {safe_cmd}");
+    let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(cmd).current_dir(cwd);
     let status = with_interrupts_for_child_only(&mut command);
     let ok = matches!(&status, Ok(s) if s.success());
     let result = match status {
-        Ok(s) if s.success() => format!("`{cmd}` exited 0"),
+        Ok(s) if s.success() => format!("`{safe_cmd}` exited 0"),
         Ok(s) => format!(
-            "`{cmd}` exited {}",
+            "`{safe_cmd}` exited {}",
             s.code().map_or("by signal".into(), |c| c.to_string())
         ),
-        Err(e) => format!("`{cmd}` could not start: {e}"),
+        Err(e) => format!("`{safe_cmd}` could not start: {e}"),
     };
     if !pause && ok {
         return result;

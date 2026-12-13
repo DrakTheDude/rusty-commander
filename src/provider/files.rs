@@ -377,6 +377,7 @@ struct Copier<'a> {
 
 impl Copier<'_> {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         self.ctx.check()?;
         let meta = fs::symlink_metadata(src)?;
         if meta.file_type().is_symlink() {
@@ -384,21 +385,44 @@ impl Copier<'_> {
             std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         } else if meta.is_dir() {
             fs::create_dir(dst).with_context(|| format!("create {}", dst.display()))?;
-            fs::set_permissions(dst, meta.permissions()).ok();
+            let safe_mode = meta.permissions().mode() & !0o6000;
+            fs::set_permissions(dst, fs::Permissions::from_mode(safe_mode)).ok();
             for child in fs::read_dir(src)? {
                 let child = child?;
                 self.copy(&child.path(), &dst.join(child.file_name()))?;
             }
-        } else {
+        } else if meta.file_type().is_file() {
             self.copy_file(src, dst, &meta)?;
+        } else {
+            bail!("refusing to copy special file {}", src.display());
         }
         Ok(())
     }
 
-    fn copy_file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<()> {
+    fn copy_file(&mut self, src: &Path, dst: &Path, _meta: &fs::Metadata) -> Result<()> {
         use std::io::{Read, Write};
-        let mut from = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-        let mut to = fs::File::create(dst).with_context(|| format!("create {}", dst.display()))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Open source without following symlinks and without blocking on FIFOs/devices.
+        let mut from = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(src)
+            .with_context(|| format!("open {}", src.display()))?;
+        let fd_meta = from
+            .metadata()
+            .with_context(|| format!("stat {}", src.display()))?;
+        if !fd_meta.file_type().is_file() {
+            bail!("{} is not a regular file", src.display());
+        }
+        // Strip setuid/setgid bits so a privileged copy can never mint a setuid-root binary.
+        let safe_mode = fd_meta.permissions().mode() & !0o6000;
+        let mut to = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(safe_mode & 0o777)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)
+            .with_context(|| format!("create {}", dst.display()))?;
         let mut buf = vec![0u8; 1 << 20];
         loop {
             self.ctx.check()?;
@@ -410,7 +434,7 @@ impl Copier<'_> {
             self.done += n as u64;
             self.ctx.progress(self.done, Some(self.total));
         }
-        to.set_permissions(meta.permissions()).ok();
+        to.set_permissions(fs::Permissions::from_mode(safe_mode)).ok();
         Ok(())
     }
 }
@@ -517,13 +541,22 @@ fn delete_entry(e: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// Where a copy is written before it is renamed into place: next to the target, hidden.
-/// A failed or cancelled copy then removes only this, never a file it was replacing.
+/// Where a copy is written before it is renamed into place: next to the target, hidden,
+/// with an unpredictable suffix so pre-planted symlinks in shared directories cannot be hit.
 fn partial_path(dst: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = dst
         .file_name()
         .map_or_else(|| "copy".into(), |n| n.to_string_lossy().into_owned());
-    dst.with_file_name(format!(".{name}.drax-partial"))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(
+        ".{name}.rusty-{}-{nanos:x}-{seq:x}.partial",
+        std::process::id()
+    ))
 }
 
 /// Copy to the side, prove it, then rename over the target in one step.

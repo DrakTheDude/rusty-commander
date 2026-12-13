@@ -18,6 +18,96 @@ use super::{
     execute_read_only,
 };
 
+/// Re-validate a large approved file/directory transfer right before handing it off to a
+/// detached durable worker so the `>= 64 MiB` fast path enforces the exact same policy, symlink,
+/// self-copy, and non-overwrite invariants as `execute_approved`.
+pub fn validate_durable_transfer(approval: &PendingApproval) -> Result<(), String> {
+    if approval.is_expired() {
+        return Err("approval TTL expired before durable handoff".into());
+    }
+    match &approval.action {
+        GatedAction::CopyFile {
+            source,
+            destination,
+            overwrite,
+        }
+        | GatedAction::MoveFile {
+            source,
+            destination,
+            overwrite,
+        } => {
+            if let Some(why) = protected_path_reason(source) {
+                return Err(why);
+            }
+            if let Some(why) = protected_path_reason(destination) {
+                return Err(why);
+            }
+            if is_same_file(source, destination) {
+                return Err("source and destination refer to the same file".into());
+            }
+            let src_meta = fs::symlink_metadata(source)
+                .map_err(|e| format!("source `{}` unavailable: {e}", source.display()))?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                return Err(format!("source `{}` is not a regular file", source.display()));
+            }
+            if let Ok(dst_meta) = fs::symlink_metadata(destination) {
+                if dst_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symlink `{}`",
+                        destination.display()
+                    ));
+                }
+                if dst_meta.is_dir() {
+                    return Err(format!(
+                        "destination `{}` is a directory",
+                        destination.display()
+                    ));
+                }
+                if !*overwrite {
+                    return Err(format!(
+                        "destination `{}` already exists (overwrite=false)",
+                        destination.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        GatedAction::CopyDirectory {
+            source,
+            destination,
+            ..
+        } => {
+            if let Some(why) = protected_path_reason(source) {
+                return Err(why);
+            }
+            if let Some(why) = protected_path_reason(destination) {
+                return Err(why);
+            }
+            let src_meta = fs::symlink_metadata(source)
+                .map_err(|e| format!("source `{}` unavailable: {e}", source.display()))?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+                return Err(format!(
+                    "source `{}` is not a regular directory",
+                    source.display()
+                ));
+            }
+            let real_src = canonicalize_existing_prefix(source);
+            let real_dst = canonicalize_existing_prefix(destination);
+            if real_dst == real_src || real_dst.starts_with(&real_src) {
+                return Err("cannot copy a directory into itself".into());
+            }
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(format!(
+                    "destination `{}` already exists",
+                    destination.display()
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Execute an explicitly human-approved `Gated` action after verifying TTL, single-use
 /// token, and target identity, then run post-action verification claims.
 pub fn execute_approved(
@@ -1002,19 +1092,50 @@ pub fn execute_approved(
                                 )
                             })?;
                         } else if src_meta.file_type().is_file() {
-                            let expected = src_meta.len();
+                            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                            let mut src_f = fs::OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                                .open(source)
+                                .map_err(|err| format!("open source failed: {err}"))?;
+                            let fd_meta = src_f
+                                .metadata()
+                                .map_err(|err| format!("stat source failed: {err}"))?;
+                            if !fd_meta.file_type().is_file() {
+                                return Err("source is not a regular file".into());
+                            }
+                            let expected = fd_meta.len();
+                            let safe_mode = fd_meta.permissions().mode() & !0o6000;
                             if let Ok(dm) = fs::symlink_metadata(destination)
                                 && dm.file_type().is_symlink()
                             {
                                 fs::remove_file(destination).map_err(|err| err.to_string())?;
                             }
-                            let tmp_dst = destination
-                                .with_extension(format!("rusty-mv-{}.tmp", std::process::id()));
-                            fs::copy(source, &tmp_dst)
-                                .map_err(|err| format!("cross-device copy failed: {err}"))?;
-                            let copied = fs::metadata(&tmp_dst)
-                                .map(|m| m.len())
-                                .map_err(|err| err.to_string())?;
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_nanos());
+                            let base_name = destination
+                                .file_name()
+                                .map_or_else(|| "mv".into(), |n| n.to_string_lossy().into_owned());
+                            let tmp_dst = destination.with_file_name(format!(
+                                ".{base_name}.rusty-mv-{}-{nanos:x}.tmp",
+                                std::process::id()
+                            ));
+                            let mut dst_f = fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(safe_mode & 0o777)
+                                .custom_flags(libc::O_NOFOLLOW)
+                                .open(&tmp_dst)
+                                .map_err(|err| format!("create temp failed: {err}"))?;
+                            let copied = std::io::copy(&mut src_f, &mut dst_f).map_err(|err| {
+                                let _ = fs::remove_file(&tmp_dst);
+                                format!("cross-device copy failed: {err}")
+                            })?;
+                            dst_f
+                                .set_permissions(fs::Permissions::from_mode(safe_mode))
+                                .ok();
+                            drop(dst_f);
                             if copied != expected {
                                 let _ = fs::remove_file(&tmp_dst);
                                 return Err(format!(

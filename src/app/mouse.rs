@@ -54,7 +54,7 @@ impl App {
                         fv.scroll.saturating_add(3).min(self.hit.help_max)
                     };
                 }
-                Some(Popup::Help { scroll }) => {
+                Some(Popup::Help { scroll } | Popup::Approve { scroll, .. }) => {
                     *scroll = if up {
                         scroll.saturating_sub(3)
                     } else {

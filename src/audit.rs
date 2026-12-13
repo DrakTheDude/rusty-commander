@@ -56,29 +56,51 @@ impl Level {
 #[derive(Clone, Debug)]
 pub struct AuditLog {
     path: Option<PathBuf>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl AuditLog {
     pub fn open(path: Option<PathBuf>) -> Self {
-        Self { path }
+        Self {
+            path,
+            last_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     pub fn disabled() -> Self {
-        Self { path: None }
+        Self {
+            path: None,
+            last_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Emit one structured JSONL event. Never returns an error or panics.
+    /// Returns the most recent audit sink I/O error, if any write failed.
+    #[allow(dead_code)]
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn record_error(&self, msg: String) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(msg);
+        }
+    }
+
+    /// Emit one structured JSONL event. Never panics; records sink I/O failures in `last_error`.
     pub fn emit(&self, level: Level, event: &str, fields: Value) {
         let Some(path) = &self.path else {
             return;
         };
         let line = format_event(level, event, fields);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(e) = ensure_private_dir(parent, false)
+        {
+            self.record_error(format!("audit dir {}: {e}", parent.display()));
+            return;
         }
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
@@ -87,30 +109,169 @@ impl AuditLog {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        if let Ok(mut f) = opts.open(path) {
-            let _ = writeln!(f, "{line}");
+        match opts.open(path) {
+            Ok(mut f) => {
+                if let Err(e) = writeln!(f, "{line}") {
+                    self.record_error(format!("audit write {}: {e}", path.display()));
+                }
+            }
+            Err(e) => {
+                self.record_error(format!("audit open {}: {e}", path.display()));
+            }
         }
     }
 }
 
-pub fn default_path() -> PathBuf {
+/// Ensure `dir` exists as a real (non-symlink) directory owned by the current effective UID with
+/// mode `0700`.
+/// - When `strict_existing` is `true` (e.g. under shared `/tmp`), any pre-existing directory with
+///   group/other bits (`mode & 0o077 != 0`) is refused immediately.
+/// - When `strict_existing` is `false` (e.g. `~/.local/state/rusty-commander`), an existing
+///   user-owned non-symlink directory with looser legacy permissions is tightened to `0700`.
+pub fn ensure_private_dir(dir: &Path, strict_existing: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a real directory", dir.display()),
+            ));
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is owned by uid {}, expected {euid}", dir.display(), meta.uid()),
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            if strict_existing {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} has unsafe permissions {:o} (expected 0700)",
+                        dir.display(),
+                        meta.mode() & 0o777
+                    ),
+                ));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            let after = fs::symlink_metadata(dir)?;
+            if after.file_type().is_symlink() || after.uid() != euid || (after.mode() & 0o077) != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("could not enforce 0700 on {}", dir.display()),
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = strict_existing;
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Return a verified `0700` per-user runtime directory (`$XDG_RUNTIME_DIR/rusty-commander-<uid>`,
+/// or `<temp_dir>/rusty-commander-<uid>` only if owned by the current EUID with mode `0700`).
+pub fn secure_runtime_dir() -> std::io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let dir = base.join(format!("rusty-commander-{uid}"));
+    ensure_private_dir(&dir, true)?;
+    Ok(dir)
+}
+
+/// Create a new private file (`0600`, `O_CREAT|O_EXCL|O_NOFOLLOW`) inside `dir` using a unique
+/// random-ish name so pre-planted symlinks or files in shared dirs can never be followed/clobbered.
+pub fn create_private_file(dir: &Path, prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    ensure_private_dir(dir, true)?;
+    let pid = std::process::id();
+    for attempt in 0..32u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{prefix}-{pid}-{nanos:x}-{seq:x}-{attempt}{suffix}");
+        let path = dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique private temp file",
+    ))
+}
+
+pub fn default_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
+        .or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .map(|h| h.join(".local").join("state"))
-                .unwrap_or_else(std::env::temp_dir)
-        });
-    base.join("rusty-commander").join("agent.jsonl")
+        })?;
+    Some(base.join("rusty-commander").join("agent.jsonl"))
 }
 
 fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    // Note: `gate_id` / `approval_id` / `tool_call_id` are identifiers, not secrets.
-    SECRET_KEYS.iter().any(|k| lower.contains(k))
+    // Exact full-name match or delimiter-bounded token match so `"passed"` is NOT matched by `"pass"`.
+    if SECRET_KEYS.iter().any(|&k| lower == k) {
+        return true;
+    }
+    lower.split(['_', '-', '.']).any(|seg| {
+        matches!(
+            seg,
+            "pass"
+                | "passwd"
+                | "password"
+                | "secret"
+                | "token"
+                | "apikey"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "authorization"
+                | "cookie"
+        )
+    })
 }
 
 fn sanitize_value(v: Value, depth: usize) -> Value {
@@ -234,8 +395,39 @@ mod tests {
         assert!(text.len() <= MAX_LINE_BYTES + 2);
         assert!(text.contains("truncated"));
 
-        // Writing to an impossible path stays silent and never panics.
+        // Writing to an impossible path records an error without panicking.
         let bad = AuditLog::open(Some(PathBuf::from("/dev/null/cannot-create/agent.jsonl")));
         bad.emit(Level::Info, "noop", json!({}));
+        assert!(bad.last_error().is_some());
+    }
+
+    #[test]
+    fn redaction_preserves_passed_field_and_private_dir_rejects_symlinks_and_loose_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(!is_secret_key("passed"), "`passed` must not be redacted");
+        assert!(!is_secret_key("approval_id"));
+        assert!(is_secret_key("password"));
+        assert!(is_secret_key("db_pass"));
+        assert!(is_secret_key("api_key"));
+        assert!(is_secret_key("bearer_token"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_dir(&real, true).is_err(),
+            "strict mode must refuse 0755 dir"
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            ensure_private_dir(&link, true).is_err(),
+            "must refuse symlinked runtime dir"
+        );
+        assert!(
+            ensure_private_dir(&link, false).is_err(),
+            "non-strict mode must still refuse symlinks"
+        );
     }
 }

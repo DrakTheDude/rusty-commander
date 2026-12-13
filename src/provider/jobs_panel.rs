@@ -364,6 +364,7 @@ mod tests {
             kind: "copy".into(),
             status,
             pid: (status == DurableStatus::Running).then_some(std::process::id()),
+            pid_start: None,
             done: 50,
             total: Some(100),
             unit: "bytes".into(),

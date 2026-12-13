@@ -3,6 +3,29 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.10.2] - 2026-12-13
+
+### Security Hardening (19-finding static audit remediation)
+- **Runtime Temp & File Safety (`F-01`, `F-03`, `F-09`, `F-10`, `F-11`, `F-17`):**
+  - Enforced `lstat` UID + `0700` checks on private runtime/state directories and `O_CREAT|O_EXCL|O_NOFOLLOW` `0600` files for bash `Ctrl+O` rcfiles, archive previews, and `.deb` helper files; kept Agent `inspect_archive` previews purely in memory and removed the `/tmp` fallback from the audit log.
+  - Hardened `extract_archive` (`F5 Extract` & Agent) with `protected_path_reason` on final paths, `O_EXCL|O_NOFOLLOW` single-file writes (no silent overwrite or symlink following), `unzip -n`, and `tar --keep-old-files --no-same-owner --no-same-permissions`.
+  - Rewrote recursive deletion (`src/rmtree.rs`) using dirfd-relative `openat(O_DIRECTORY|O_NOFOLLOW)` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `unlinkat` (`AT_REMOVEDIR`) to eliminate path-based TOCTOU races (CVE-2022-21658 pattern).
+  - Hardened file copies & cross-device moves: open sources with `O_NOFOLLOW|O_NONBLOCK` + `fstat` regular-file checks, strip setuid/setgid bits (`mode & !0o6000`), write via unpredictable `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, and reject FIFOs/devices/sockets in `write_file_safely` and `read_bounded_file`.
+- **Shell, Terminal & Approval Modal Hardening (`F-02`, `F-04`, `F-12`):**
+  - Executed all `shell_quote`-built TUI commands (`F4`, SMB mounts, Containers, K8s, SSH, Apps) via POSIX `/bin/sh -c` instead of `$SHELL -c` (preventing quoting mismatches under `fish`), sanitized printed `run_in_shell` headers, and added `nosuid,nodev` to CIFS mounts.
+  - Made the Agent approval modal (`Popup::Approve`) scrollable (`↑↓`/`PgUp`/`PgDn`/mouse wheel) with full wrapped arguments, full preview, and explicit overflow indicators; stripped Unicode format/bidi override characters (`Cf`, including `U+202E`) in `provider::sanitize`.
+- **Agent Policy, Secrets, Durable Jobs & Audit (`F-05`, `F-06`, `F-07`, `F-08`, `F-14`, `F-15`, `F-18`):**
+  - Re-validated `>= 64 MiB` approved transfers (`validate_durable_transfer`) before detaching into durable workers.
+  - Synced `PROTECTED_UNITS` with `SECURITY.md` (`polkit`, `systemd-resolved`, `dbus-broker`), blocked all `.target` units, and enforced `Tgid == pid` + critical daemon `comm` protection in `signal_process`.
+  - Protected Rusty's own config/state/data directories from Agent modification and hard-denied sensitive credential paths (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `/etc/shadow`, `/proc/*/environ`, `~/.cargo/credentials*`, `~/.netrc`, etc.) in `read_file` and `search_file_content`.
+  - Enforced `0700`/`0600` permissions on history, Agent session, and durable job state; validated durable job IDs (`[A-Za-z0-9_-]`), derived shell `log_path` deterministically from job ID, and verified `(pid, start_time)` before durable cancellation and `sudo kill`.
+  - Fixed audit key redaction to use exact/delimiter-bounded matches (stopping `"passed"` from being redacted) and recorded sink I/O errors in `AuditLog::last_error()`.
+- **TLS, DoS Bounds & Docker Parsing (`F-13`, `F-16`, `F-19`):**
+  - Switched HTTPS/TLS crypto provider from `rustls-rustcrypto` to audited `ring` (`rustls` `ring` feature) and refused sending Bearer tokens over unencrypted non-loopback `http://` endpoints.
+  - Replaced unbounded `wait_with_output()` with bounded concurrent `take()` readers (16 MiB stdout / 2 MiB stderr) killing overflowing process groups, and capped LLM/MCP line reads at 4 MiB.
+  - Switched `docker ps` / `images` / `volume ls` parsing to RFC 8259 JSON (`{{json ...}}` + `serde_json`) and validated compose file paths before opening an editor.
+  - Aligned `SECURITY.md` and `README.md` with the hardened invariants.
+
 ## [1.10.1] - 2026-12-13
 
 ### Improved

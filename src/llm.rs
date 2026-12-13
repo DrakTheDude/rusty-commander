@@ -226,7 +226,8 @@ fn tls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>> {
     let cfg = CONFIG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls_rustcrypto::provider());
+        #[allow(deprecated)] // ring is audited, compact, and builds cleanly on static musl & macOS
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("valid TLS protocol versions")
@@ -305,6 +306,37 @@ impl HttpUrl {
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+
+    fn is_loopback(&self) -> bool {
+        let h = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if h == "localhost" || h.ends_with(".localhost") || h == "::1" {
+            return true;
+        }
+        h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Build the `Authorization: Bearer ...` header line for LLM calls.
+    /// Refuses sending a real Bearer secret over unencrypted non-loopback `http://`.
+    fn llm_auth_header_line(&self) -> Result<String> {
+        let token = resolve_api_key();
+        let has_real_secret = !token.is_empty() && token != "local";
+        if !self.tls && !self.is_loopback() {
+            if has_real_secret {
+                bail!(
+                    "refusing to send Bearer token over unencrypted remote http://{} (use https://)",
+                    self.host
+                );
+            }
+            return Ok(String::new());
+        }
+        Ok(format!("Authorization: Bearer {token}\r\n"))
     }
 
     fn path_for(&self, suffix: &str) -> String {
@@ -428,6 +460,9 @@ fn is_timeout_err(e: &std::io::Error) -> bool {
     )
 }
 
+/// Hard cap on a single HTTP header / SSE / JSON line so a hostile endpoint cannot OOM the app.
+const MAX_HTTP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 fn read_line_cancellable<R: BufRead>(
     reader: &mut R,
     buf: &mut String,
@@ -440,7 +475,11 @@ fn read_line_cancellable<R: BufRead>(
         if cancel.load(Ordering::Acquire) {
             bail!("__CANCELLED__");
         }
-        match reader.read_until(b'\n', &mut raw) {
+        let remaining = (MAX_HTTP_LINE_BYTES + 1).saturating_sub(raw.len()) as u64;
+        if remaining == 0 {
+            bail!("server line exceeded {MAX_HTTP_LINE_BYTES} byte safety cap");
+        }
+        match reader.take(remaining).read_until(b'\n', &mut raw) {
             Ok(0) => {
                 if !raw.is_empty() {
                     buf.push_str(&String::from_utf8_lossy(&raw));
@@ -448,6 +487,9 @@ fn read_line_cancellable<R: BufRead>(
                 return Ok(raw.len());
             }
             Ok(_) => {
+                if raw.len() > MAX_HTTP_LINE_BYTES {
+                    bail!("server line exceeded {MAX_HTTP_LINE_BYTES} byte safety cap");
+                }
                 if raw.last() == Some(&b'\n') {
                     buf.push_str(&String::from_utf8_lossy(&raw));
                     return Ok(raw.len());
@@ -581,6 +623,16 @@ pub(crate) fn http_post_json(
     timeout: Duration,
 ) -> Result<HttpJsonReply> {
     let url = HttpUrl::parse(endpoint_url)?;
+    if let Some(tok) = bearer_token
+        && !tok.trim().is_empty()
+        && !url.tls
+        && !url.is_loopback()
+    {
+        bail!(
+            "refusing to send Bearer token over unencrypted remote http://{} (use https://)",
+            url.host
+        );
+    }
     let mut stream = url.connect(timeout)?;
     stream.set_read_timeout(Some(READ_SLICE))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -598,6 +650,12 @@ pub(crate) fn http_post_json(
     if let Some(tok) = bearer_token
         && !tok.trim().is_empty()
     {
+        if !url.tls && !url.is_loopback() {
+            bail!(
+                "refusing to send Bearer token over unencrypted remote http://{} (use https://)",
+                url.host
+            );
+        }
         req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
     }
     if let Some(sid) = mcp_session_id
@@ -633,9 +691,9 @@ pub fn list_models(base_url: &str, timeout: Duration) -> Result<Vec<String>> {
     stream.set_write_timeout(Some(timeout))?;
 
     let path = url.path_for("/models");
-    let token = resolve_api_key();
+    let auth = url.llm_auth_header_line()?;
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n{auth}Connection: close\r\n\r\n",
         url.host_header()
     );
     stream.write_all(req.as_bytes())?;
@@ -681,9 +739,11 @@ pub fn loaded_models(base_url: &str, timeout: Duration) -> Vec<String> {
         {
             return Ok(None);
         }
-        let token = resolve_api_key();
+        let Ok(auth) = url.llm_auth_header_line() else {
+            return Ok(None);
+        };
         let req = format!(
-            "GET {raw_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+            "GET {raw_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n{auth}Connection: close\r\n\r\n",
             url.host_header()
         );
         if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
@@ -766,9 +826,9 @@ pub fn model_context_limit(base_url: &str, model: &str, timeout: Duration) -> Op
     stream.set_write_timeout(Some(timeout)).ok()?;
 
     let path = url.path_for("/models");
-    let token = resolve_api_key();
+    let auth = url.llm_auth_header_line().ok()?;
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n{auth}Connection: close\r\n\r\n",
         url.host_header()
     );
     stream.write_all(req.as_bytes()).ok()?;
@@ -904,13 +964,13 @@ fn stream_chat_inner(
     }
     let body = serde_json::to_vec(&payload)?;
     let path = url.path_for("/chat/completions");
-    let token = resolve_api_key();
+    let auth = url.llm_auth_header_line()?;
     let header = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {}\r\n\
          Content-Type: application/json\r\n\
          Accept: text/event-stream\r\n\
-         Authorization: Bearer {token}\r\n\
+         {auth}\
          Connection: close\r\n\
          Content-Length: {}\r\n\r\n",
         url.host_header(),
@@ -2062,5 +2122,30 @@ mod tests {
         assert!(!check_ops_reasoning_answer(
             r#"{"service":"worker","available_gib":0}"#
         ));
+    }
+
+    #[test]
+    fn refuses_bearer_token_over_remote_plaintext_http() {
+        let local = HttpUrl::parse("http://127.0.0.1:9292/v1").unwrap();
+        assert!(local.is_loopback());
+        let remote_http = HttpUrl::parse("http://10.0.0.5:8080/v1").unwrap();
+        assert!(!remote_http.is_loopback());
+        let remote_https = HttpUrl::parse("https://api.example.com/v1").unwrap();
+        assert!(!remote_https.is_loopback() && remote_https.tls);
+
+        // Sending an explicit Bearer token to remote plain http:// must fail closed before connecting.
+        let Err(err) = http_post_json(
+            "http://10.0.0.5:8080/mcp",
+            b"{}",
+            Some("sk-secret"),
+            None,
+            Duration::from_millis(50),
+        ) else {
+            panic!("expected Bearer over remote http:// to fail");
+        };
+        assert!(
+            format!("{err:#}").contains("refusing to send Bearer token"),
+            "{err:#}"
+        );
     }
 }

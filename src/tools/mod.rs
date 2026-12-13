@@ -11,7 +11,7 @@
 
 mod evaluate;
 mod gated;
-mod policy;
+pub(crate) mod policy;
 mod readonly;
 mod schema;
 #[cfg(test)]
@@ -24,7 +24,7 @@ use crate::caps::Caps;
 use crate::provider::sanitize;
 
 pub use evaluate::{evaluate, evaluate_with_mcp};
-pub use gated::execute_approved;
+pub use gated::{execute_approved, validate_durable_transfer};
 pub use policy::{normalize_lexical_pub, resolve_path};
 pub use readonly::execute_read_only;
 pub use schema::{

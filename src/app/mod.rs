@@ -1294,7 +1294,7 @@ impl App {
         // Check TTL expiry if an ephemeral approval modal is currently open.
         // Paused gated actions stay inline in the Agent chat until the operator opens the gate
         // via Enter / F6 (so they can read the explanation & file preview first).
-        if let Some(Popup::Approve { side, approval }) = &self.popup
+        if let Some(Popup::Approve { side, approval, .. }) = &self.popup
             && approval.is_expired()
         {
             let side = *side;
@@ -1310,6 +1310,7 @@ impl App {
             self.popup = Some(Popup::Approve {
                 side,
                 approval: Box::new(approval),
+                scroll: 0,
             });
         }
     }

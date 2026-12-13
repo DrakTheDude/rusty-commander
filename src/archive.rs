@@ -388,20 +388,17 @@ fn read_member_bytes(
             Ok(out.stdout)
         }
         ArchiveKind::Deb => {
+            use std::io::Write;
             let mut deb = Command::new("dpkg-deb");
             deb.args(["--fsys-tarfile"]).arg(archive).stdin(Stdio::null());
             let deb_out = output_within(&mut deb, ARCHIVE_TIMEOUT)?;
             if !deb_out.status.success() {
                 bail!("dpkg-deb --fsys-tarfile failed");
             }
-            let tmp_tar = std::env::temp_dir().join(format!(
-                "rusty-deb-{}-{}.tar",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            fs::write(&tmp_tar, &deb_out.stdout)?;
+            let rt_dir = crate::audit::secure_runtime_dir()?;
+            let (tmp_tar, mut f) = crate::audit::create_private_file(&rt_dir, "deb-read", ".tar")?;
+            f.write_all(&deb_out.stdout)?;
+            drop(f);
             let res = tar_read(&tmp_tar);
             let _ = fs::remove_file(&tmp_tar);
             res
@@ -409,19 +406,32 @@ fn read_member_bytes(
     }
 }
 
-/// Extract a single file member to a temp preview file (capped to 512 KiB) so `F3 View` can
-/// render syntax highlighting, Markdown, image headers, or hex dump with `/` search.
+/// Read a single file member purely in memory (capped to `MAX_PREVIEW_BYTES`) with no `/tmp` file.
+pub fn read_member_preview(
+    archive: &Path,
+    kind: ArchiveKind,
+    raw_member: &str,
+) -> Result<Vec<u8>> {
+    let Some((clean, _)) = clean_member_path(raw_member) else {
+        bail!("refusing unsafe archive member path");
+    };
+    let mut bytes = read_member_bytes(archive, kind, raw_member, &clean)?;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        bytes.truncate(MAX_PREVIEW_BYTES);
+    }
+    Ok(bytes)
+}
+
+/// Extract a single file member to a private `0600` preview file (`O_CREAT|O_EXCL|O_NOFOLLOW`)
+/// inside a verified `0700` per-user runtime directory so `F3 View` can render it safely.
 pub fn extract_member_to_temp(
     archive: &Path,
     kind: ArchiveKind,
     raw_member: &str,
     display_name: &str,
 ) -> Result<PathBuf> {
-    let Some((clean, _)) = clean_member_path(raw_member) else {
-        bail!("refusing unsafe archive member path");
-    };
-    let bytes = read_member_bytes(archive, kind, raw_member, &clean)?;
-
+    use std::io::Write;
+    let bytes = read_member_preview(archive, kind, raw_member)?;
     let safe_name: String = Path::new(display_name)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -435,11 +445,10 @@ pub fn extract_member_to_temp(
             }
         })
         .collect();
-    let dir = std::env::temp_dir().join(format!("rusty-archive-preview-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    let out_path = dir.join(safe_name);
-    let take = bytes.len().min(MAX_PREVIEW_BYTES);
-    fs::write(&out_path, &bytes[..take])?;
+    let dir = crate::audit::secure_runtime_dir()?;
+    let (out_path, mut f) =
+        crate::audit::create_private_file(&dir, "preview", &format!("-{safe_name}"))?;
+    f.write_all(&bytes)?;
     Ok(out_path)
 }
 
@@ -464,7 +473,11 @@ fn tar_extract_dir(tar_path: &Path, raw_member: &str, clean: &str, dest_dir: &Pa
             .arg(tar_path)
             .arg("-C")
             .arg(dest_dir)
-            .arg("--no-same-owner");
+            .args([
+                "--keep-old-files",
+                "--no-same-owner",
+                "--no-same-permissions",
+            ]);
         if *strip > 0 {
             cmd.arg(format!("--strip-components={strip}"));
         }
@@ -488,9 +501,10 @@ fn tar_extract_dir(tar_path: &Path, raw_member: &str, clean: &str, dest_dir: &Pa
     bail!("extract failed: {}", sanitize(&last_err));
 }
 
-/// Safely extract `raw_member` from `archive` into `dest_dir` (used by `F5 Extract`).
-/// - Single files extract cleanly to `<dest_dir>/<filename>` (no nested ancestor dirs).
-/// - Folders extract cleanly to `<dest_dir>/<folder_name>/...`.
+/// Safely extract `raw_member` from `archive` into `dest_dir` (used by `F5 Extract` and Agent).
+/// - Single files extract cleanly to `<dest_dir>/<filename>` via `O_CREAT|O_EXCL|O_NOFOLLOW`
+///   (refuses symlinks, existing files, and protected target paths).
+/// - Folders extract cleanly without clobbering existing files or preserving setuid/owner bits.
 pub fn extract_member_to_dir(
     archive: &Path,
     kind: ArchiveKind,
@@ -504,13 +518,19 @@ pub fn extract_member_to_dir(
     if !dest_dir.is_dir() {
         bail!("destination {} is not a directory", dest_dir.display());
     }
+    if let Some(why) = crate::tools::policy::protected_path_reason(dest_dir) {
+        bail!("refusing to extract into protected path: {why}");
+    }
     let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+    let final_target = dest_dir.join(leaf);
+    if let Some(why) = crate::tools::policy::protected_path_reason(&final_target) {
+        bail!("refusing to extract to protected path: {why}");
+    }
     if !is_dir {
         let bytes = read_member_bytes(archive, kind, raw_member, &clean)?;
-        let out_path = dest_dir.join(leaf);
-        fs::write(&out_path, &bytes)
-            .with_context(|| format!("write {}", out_path.display()))?;
-        return Ok(format!("Extracted {leaf} → {}", out_path.display()));
+        crate::tools::policy::write_file_safely(&final_target, &bytes, false)
+            .with_context(|| format!("write {}", final_target.display()))?;
+        return Ok(format!("Extracted {leaf} → {}", final_target.display()));
     }
     match kind {
         ArchiveKind::Tar => {
@@ -518,7 +538,7 @@ pub fn extract_member_to_dir(
         }
         ArchiveKind::Zip => {
             let mut cmd = Command::new("unzip");
-            cmd.args(["-o", "-q"])
+            cmd.args(["-n", "-q"])
                 .arg(archive)
                 .arg(format!("{clean}/*"))
                 .arg("-d")
@@ -533,20 +553,17 @@ pub fn extract_member_to_dir(
             }
         }
         ArchiveKind::Deb => {
+            use std::io::Write;
             let mut deb = Command::new("dpkg-deb");
             deb.args(["--fsys-tarfile"]).arg(archive).stdin(Stdio::null());
             let deb_out = output_within(&mut deb, ARCHIVE_TIMEOUT)?;
             if !deb_out.status.success() {
                 bail!("dpkg-deb --fsys-tarfile failed");
             }
-            let tmp_tar = std::env::temp_dir().join(format!(
-                "rusty-deb-ext-{}-{}.tar",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            ));
-            fs::write(&tmp_tar, &deb_out.stdout)?;
+            let rt_dir = crate::audit::secure_runtime_dir()?;
+            let (tmp_tar, mut f) = crate::audit::create_private_file(&rt_dir, "deb-ext", ".tar")?;
+            f.write_all(&deb_out.stdout)?;
+            drop(f);
             let res = tar_extract_dir(&tmp_tar, raw_member, &clean, dest_dir);
             let _ = fs::remove_file(&tmp_tar);
             res?;
@@ -646,5 +663,37 @@ mod tests {
             fs::read_to_string(out_dir.join("hello.txt")).unwrap(),
             "inside archive!\n"
         );
+
+        // Re-extracting over an existing file must fail cleanly (no silent overwrite).
+        assert!(
+            extract_member_to_dir(
+                &archive,
+                ArchiveKind::Tar,
+                &sub_children[0].raw_path,
+                sub_children[0].is_dir,
+                &out_dir,
+            )
+            .is_err(),
+            "must refuse overwriting existing file"
+        );
+
+        // Extracting over a pre-planted symlink must fail and leave target untouched.
+        let out_sym = dir.path().join("out_sym");
+        fs::create_dir_all(&out_sym).unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "untouched\n").unwrap();
+        std::os::unix::fs::symlink(&victim, out_sym.join("hello.txt")).unwrap();
+        assert!(
+            extract_member_to_dir(
+                &archive,
+                ArchiveKind::Tar,
+                &sub_children[0].raw_path,
+                sub_children[0].is_dir,
+                &out_sym,
+            )
+            .is_err(),
+            "must refuse writing through symlink"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
     }
 }

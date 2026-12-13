@@ -71,19 +71,37 @@ impl History {
     }
 
     /// Append one line; rewrite the whole file only when the oldest entry fell off.
+    /// Enforces `0700` dir and `0600` file permissions (`O_NOFOLLOW`) so command history stays private.
     fn save(&self, cmd: &str, rewrite: bool) {
         let Some(f) = &self.file else { return };
-        if let Some(dir) = f.parent() {
-            let _ = fs::create_dir_all(dir);
+        if let Some(dir) = f.parent()
+            && crate::audit::ensure_private_dir(dir, false).is_err()
+        {
+            return;
         }
         let _ = if rewrite {
-            fs::write(f, self.entries.join("\n") + "\n")
+            if let Some(dir) = f.parent()
+                && let Ok((tmp, mut h)) = crate::audit::create_private_file(dir, ".history", ".tmp")
+            {
+                let res = h
+                    .write_all((self.entries.join("\n") + "\n").as_bytes())
+                    .and_then(|_| fs::rename(&tmp, f));
+                if res.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                res
+            } else {
+                Ok(())
+            }
         } else {
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(f)
-                .and_then(|mut h| writeln!(h, "{cmd}"))
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            opts.open(f).and_then(|mut h| writeln!(h, "{cmd}"))
         };
     }
 
