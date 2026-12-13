@@ -3,23 +3,23 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 [![crates.io](https://img.shields.io/crates/v/rusty-commander.svg)](https://crates.io/crates/rusty-commander)
 [![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander)](https://github.com/DrakTheDude/rusty-commander/releases/latest)
-[![CI](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml/badge.svg)](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/DrakTheDude/rusty-commander/ci.yml?label=CI)](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml)
 
-A fast, open-source two-panel terminal workspace for Linux in the Norton Commander tradition — built in pure Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL/C dependencies, and zero desktop requirements.
+A fast, security-hardened two-panel terminal workspace for Linux in the Norton Commander tradition — built in Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL dependency, and zero desktop requirements.
 
-Manage **files, durable background jobs, systemd services, Docker containers, Kubernetes clusters, network interfaces & SSH hosts, processes, AMD/NVIDIA GPU & system telemetry, and a safety-gated local LLM agent** from a single keyboard- and mouse-driven TUI.
+Manage **files & archives, durable background jobs, systemd services, Docker containers/images/volumes, Kubernetes clusters, network interfaces & SSH hosts, processes, AMD/NVIDIA GPU & system telemetry, and a safety-gated MCP-enabled LLM agent** from a single keyboard- and mouse-driven TUI.
 
-![Agent Detail cockpit with live tool calls, GPU/VRAM/context gauges, decode-speed graph, and F7 benchmark leaderboard](screenshots/agent-detail-ubuntu.jpg)
+![Agent Detail cockpit in Rusty skin with live tool calls, GPU/VRAM/context gauges, decode-speed graph, F7 benchmark leaderboard, and paused approval gate](screenshots/agent-detail-rusty.jpg)
 
 ---
 
 ## Highlights
 
-- **Single static binary:** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Runs natively as a `.deb` on Ubuntu/Debian or a zero-dependency static `musl` binary on RHEL, Rocky, Alma, Alpine, and rescue ISOs.
-- **Works on every terminal:** Automatically adapts between 24-bit Truecolor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling).
-- **Safety-first & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive folder deletes measure file/byte cost first and require `D`; every mutating action verifies real system state afterwards instead of trusting exit codes.
-- **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects.
-- **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`), **35 Rust-enforced tools** + external MCP servers, fail-closed safety guards, inline previews, ephemeral single-use approval gates, auto-context compaction, and a built-in `F7` model benchmark suite.
+- **Single static binary:** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Ships as a signed APT repository / `.deb` (`amd64` & `arm64`), zero-dependency static `musl` binaries (`x86_64` & `aarch64`), `cargo install rusty-commander`, and an Arch AUR `PKGBUILD`.
+- **Works on every terminal:** Automatically adapts between 24-bit TrueColor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling). Toggle anytime between the **Rusty** and **Classic Norton Commander** skins (`Ctrl+T`), and inspect host/subsystem/MCP health from the top-bar **`● Status`** button.
+- **Security-hardened & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive deletes measure file/byte cost first, require `D`, and use dirfd-relative `openat(O_NOFOLLOW)` + `unlinkat` traversal; file copies strip setuid/setgid bits and write atomically via unpredictable `O_EXCL|O_NOFOLLOW` temp files; every mutating action verifies real system state afterwards instead of trusting exit codes.
+- **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects, with `(pid, start_time)` identity checks on cancellation.
+- **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`, refused over non-loopback `http://`), **35 Rust-enforced tools** + native **MCP client & read-only `--mcp-server`**, fail-closed secret-path and protected-target guards, scrollable single-use approval modals, auto-context compaction, and a built-in `F7` model benchmark suite.
 
 ---
 
@@ -29,10 +29,10 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 
 | Panel | What it shows | Key actions |
 |---|---|---|
-| **Agent** | Local LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
+| **Agent** | Local/HTTPS LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
 | **Applications** | Installed `.desktop` launchers across system & user dirs | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
 | **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |
-| **Files** | Classic dual-pane file manager with archive browsing (`.tar*`/`.zip`/`.deb`), configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), `chmod` (`Alt+P`), optional XDG Trash & Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `Enter` open/browse archive, `F3` View, `F4` Edit, `F5` Copy/Extract, `F6` Move, `F7` Mkdir, `F8` Delete/Trash, `Alt+S` Sort, `Alt+P` chmod, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
+| **Files** | Dual-pane file manager with read-only archive browsing (`.tar*`/`.zip`/`.deb`), configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), `chmod` (`Alt+P`), optional XDG Trash & Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `Enter` open/browse archive, `F3` View, `F4` Edit, `F5` Copy/Extract, `F6` Move, `F7` Mkdir, `F8` Delete/Trash, `Alt+S` Sort, `Alt+P` chmod, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
 | **Jobs** | Detached durable background jobs with live progress, MB/s, and ETA | `Enter` jump to destination / inspect, `F3` view shell log, `F7` Clear done, `F8` Cancel / Remove |
 | **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads** (Deployments, StatefulSets, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps) **→ Pods** via `kubectl` | `Enter` drill / pod logs, `F3` Info & live YAML, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
 | **Network** | Live **Interfaces** (2-min RX/TX graphs), SMB/NFS **Shares**, `~/.ssh/config` **SSH Hosts**, and listening **Ports** | `Enter` open share / launch `ssh`, `F4` Active/All, `F5` Mount, `F6` Probe, `F7` Ping, `F8` Unmount / Forget |
@@ -46,41 +46,50 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 
 ## Screenshots
 
-### Dual-Pane Files & Rolling Headline Bar
-Two-pane navigation with `F3 View` (syntax-highlighted code, rendered Markdown, image dimensions, hex dump), non-clobbering copy/move, recursive `Ctrl+F` find, and a bottom headline ticker that turns into live job progress bars and verdicts without jumping the layout.
+### Safety-Gated Agent Actions (Scrollable Approval Gate & Auto-Compacting Tool Loops)
+Mutating tools never execute silently. Rusty pauses inline with a hazard-stripe banner and opens a scrollable, single-use 60-second approval modal showing full wrapped arguments, preconditions, and previews where **`Enter` is deliberately ignored** — only **`A`** approves.
 
-![Dual-pane Files panel](screenshots/files-dual-pane.jpg)
+![Scrollable single-use approval modal showing wrapped delete scope, preconditions, and token TTL](screenshots/agent-approval-modal.jpg)
 
-### Agent (`Rusty`) + Systemd Services
-Streaming Markdown tables and multi-tool diagnostics side-by-side with live `systemd` units.
+![Agent split beside Files with multi-step read-only find_files calls and automatic context compaction](screenshots/agent-files-split.jpg)
 
-![Agent panel with Markdown table beside systemd Services panel](screenshots/agent-services.jpg)
+### Dual-Pane Files, Classic Skin & Live Settings
+Two-pane navigation with `F3 View`, archive browsing, non-clobbering copy/move, top-bar **`● Status`** & **`≡ Settings`**, and instant `Ctrl+T` switching between **Rusty** and **Classic Norton Commander** skins across TrueColor, 256-color, 16-color, and pure ASCII modes.
 
-### Safety-Gated Agent Actions (Inline Pause → Ephemeral Modal → Verified Result)
-Mutating tools never execute silently. Rusty pauses inline with a hazard-stripe banner and preview, then opens a single-use 60-second approval modal where **`Enter` is deliberately ignored** — only **`A`** approves.
+![Dual-pane Files panel in Rusty skin with Status and Settings top bar](screenshots/files-dual-pane.jpg)
 
-![Agent paused inline before delete_path approval gate with hazard-stripe banner](screenshots/agent-gate-paused.jpg)
+![Classic Norton Commander skin showing Performance Detail GPU graph and live Settings overlay](screenshots/classic-settings.jpg)
 
-![Ephemeral single-use approval modal showing measured scope and preconditions](screenshots/agent-approval-modal.jpg)
+### Performance Telemetry & Network Diagnostics (`F9 Detail`)
+Live 2-minute graphs for NVIDIA/AMD GPUs, per-core CPU, memory, WSL2 Windows host telemetry, and network RX/TX rates alongside listening ports and SSH/SMB discovery.
 
-Toggle anytime with **`Ctrl+T`** between the **Rusty** and **Classic Norton Commander** skins — here showing the verified postcondition result alongside live `F9` telemetry and the persistent `F7` benchmark leaderboard:
+![Performance Detail panel showing WSL2 Windows host, RTX 4090 GPU/VRAM live graph, and F3 Info](screenshots/performance-detail.jpg)
 
-![Agent Detail cockpit in Classic Norton Commander skin with verified tool result](screenshots/agent-detail-classic.jpg)
+![Network Detail panel showing 10GbE interface, live RX/TX graph, listening ports, and F3 Info](screenshots/network-detail.jpg)
 
-### Kubernetes + Docker Containers
-Drill from contexts down to pods on the left while managing Compose stacks and containers on the right.
+### Containers, Kubernetes & Durable Background Jobs
+Manage Compose projects, images, and volumes alongside 4-level Kubernetes drill-down and detached `setsid` background jobs that survive quitting Rusty or dropping SSH.
 
-![Kubernetes contexts panel beside Docker Containers grouped by Compose project](screenshots/kubernetes-containers.png)
+![Containers Detail panel showing Compose stacks, images and volumes folders, and F3 Info](screenshots/containers-detail.png)
 
-### Network + Processes
-Live interfaces, listening sockets, SMB/NFS shares, and SSH hosts next to a direct `/proc` process manager.
+![Kubernetes contexts panel beside Durable Background Jobs panel](screenshots/kubernetes-jobs.png)
 
-![Network interfaces and listening ports beside Processes sorted by CPU](screenshots/network-processes.jpg)
+<details>
+<summary><strong>More panels: Services, Processes, Applications &amp; Sectioned F1 Help</strong></summary>
 
-### Durable Background Jobs + Applications
-Long copies, cross-filesystem moves, recursive deletes, and `bg <cmd>` shell tasks continue running even after you quit `rusty-commander` or drop SSH.
+#### Systemd Services (`F9 Detail` + `F3 Info`)
+![Systemd Services Detail panel with unit inspector](screenshots/services-detail.jpg)
 
-![Durable Jobs panel beside installed Applications panel](screenshots/jobs-applications.png)
+#### Processes (`F9 Detail` + Self-Protection & `F3 Info`)
+![Processes Detail panel sorted by CPU with self-protection guard](screenshots/processes-detail.jpg)
+
+#### Applications (`F9 Detail` + `.desktop` Launcher Info)
+![Applications Detail panel with launcher and deb package details](screenshots/applications-detail.jpg)
+
+#### Built-in Scrollable Help (`F1`)
+![Sectioned scrollable F1 Help overlay](screenshots/help-overlay.jpg)
+
+</details>
 
 ---
 
@@ -89,9 +98,9 @@ Long copies, cross-filesystem moves, recursive deletes, and `bg <cmd>` shell tas
 All **35 built-in tools** (plus any external MCP tools) are parsed, validated, and enforced in Rust outside the model:
 
 - **20 read-only tools** run automatically (and are also exposed over `--mcp-server`): workspace context, file listing, recursive `find_files`, recursive `search_file_content` (grep), file reading, `inspect_archive` (`.tar*`/`.zip`/`.deb`), `list_durable_jobs` (+ log tail), system summary, processes, systemd status/logs, Docker containers/images/volumes/logs, disk usage, AMD/NVIDIA GPU status, LLM/benchmark status, network interfaces, listening ports, and Kubernetes workloads/CronJobs/Services/Ingresses/ConfigMaps/pod logs.
-- **15 gated mutating tools** require explicit human approval (`A` in the ephemeral 60 s modal) and run TOCTOU + postcondition checks: `write_text_file`, `edit_text_file` (unified diff preview), `copy_file`, `copy_directory`, `move_file` (cross-filesystem), `delete_path` (measured scope + optional XDG Trash), `chmod_path`, `extract_archive`, `mkdir`, `diagnostic_snapshot`, `signal_process`, `restart_service`, `restart_container`, `scale_k8s_workload`, and `rollout_restart_k8s`.
-- **Fail-closed protections:** Unknown tools and critical targets (PID 1/2, kernel threads, this app & ancestors, `sshd`/`dbus`, `/`, `$HOME`, mount points, scaling `kube-system` to 0) are hard-denied before any gate opens. All actions log redacted JSONL to `~/.local/state/rusty-commander/agent.jsonl`.
-- **Companion docs & stack:** See [docs/local-llm.md](docs/local-llm.md) for measured 8 GB–24 GB GPU model benchmarks and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose stack + optional Windows WSL2 tray monitor.
+- **15 gated mutating tools** require explicit human approval (`A` in the scrollable 60 s modal) and run TOCTOU + postcondition checks: `write_text_file`, `edit_text_file` (unified diff preview), `copy_file`, `copy_directory`, `move_file` (cross-filesystem), `delete_path` (measured scope + optional XDG Trash), `chmod_path`, `extract_archive`, `mkdir`, `diagnostic_snapshot`, `signal_process`, `restart_service`, `restart_container`, `scale_k8s_workload`, and `rollout_restart_k8s`.
+- **Fail-closed protections:** Unknown tools, sensitive secret paths (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `/etc/shadow`, `/proc/*/environ`, `~/.cargo/credentials*`, `~/.netrc`, Rusty's own config/state/audit dirs), and critical targets (PID 1/2, kernel threads, non-leader TIDs, `sshd`/`dbus`/`polkit`/`systemd-resolved`, `.target` units, `/`, `$HOME`, mount points, scaling `kube-system` to 0) are hard-denied before any gate opens. All actions log redacted `0600` JSONL to `~/.local/state/rusty-commander/agent.jsonl`.
+- **Companion docs & stack:** See [SECURITY.md](SECURITY.md) for the full threat model, [docs/local-llm.md](docs/local-llm.md) for measured 8 GB–24 GB GPU model benchmarks, and [examples/llm-stack/](examples/llm-stack/) for a ready-to-run `llama-swap` Docker Compose stack + optional Windows WSL2 tray monitor.
 
 ### Native MCP Client & Read-Only `--mcp-server`
 
@@ -194,7 +203,7 @@ rusty-commander [OPTIONS]
 | `Tab` | Switch active panel |
 | `Enter` | Open folder / launch app / view logs / run command line / submit chat or open approval gate |
 | `Backspace` | Go up one level |
-| `F1` | Built-in scrollable help |
+| `F1` | Built-in sectioned scrollable help |
 | `F2` | Switch panel source (alphabetical) |
 | `F3` | **View** regular files (syntax, Markdown, image, hex, `/` search + `n`/`N` jumps) or show item **Info** / live K8s YAML |
 | `F4`–`F8` | Context-sensitive actions for the active panel and item |
@@ -208,6 +217,7 @@ rusty-commander [OPTIONS]
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
 | `Ctrl+T` | Toggle skin (**Rusty** / **Classic**) |
 | `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
+| `● Status` (top bar) | Click to toggle **System Status** (host, uptime, display mode, all 5 subsystem checks, LLM & MCP servers, durable jobs) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 
 ---
