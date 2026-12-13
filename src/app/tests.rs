@@ -269,7 +269,7 @@ fn use_editor(app: &mut App, cmd: &str) {
 #[test]
 fn f4_edits_a_file_and_the_verdict_comes_from_the_file() {
     let (dir, mut app) = setup();
-    use_editor(&mut app, "sed -i s/hello/bye/");
+    use_editor(&mut app, "sh -c 'printf bye > \"$1\"' _");
     select(&mut app, "a.txt");
     app.handle_key(key(KeyCode::F(4)));
     let run = run_pending(&mut app);
@@ -532,7 +532,7 @@ fn a_share_path_mounts_or_explains_but_never_runs_as_a_command() {
     match app.pending_terminal.take() {
         Some(run) => {
             assert!(
-                run.cmd.contains("mount"),
+                run.cmd.contains("mount") || run.cmd.starts_with("open 'smb://"),
                 "a mount, not the path: {}",
                 run.cmd
             );
@@ -1890,7 +1890,7 @@ fn the_network_view_lists_recent_shares_and_forgets_them() {
     let went = app
         .pending_terminal
         .take()
-        .is_some_and(|r| r.cmd.contains("mount"))
+        .is_some_and(|r| r.cmd.contains("mount") || r.cmd.starts_with("open 'smb://"))
         || app
             .message
             .as_ref()

@@ -111,36 +111,55 @@ fn short_archive_date(raw: &str) -> String {
     sanitize(raw)
 }
 
-/// Parse `tar -tvf` or `dpkg-deb -c` lines:
-/// `drwxr-xr-x root/root         0 2026-12-12 19:00 ./usr/bin/`
-/// `-rw-r--r-- root/root      1234 2026-12-12 19:00 usr/bin/foo`
+/// Skip `count` whitespace-delimited tokens from `line`, returning `(tokens, rest_after_last)`.
+fn split_leading_tokens(line: &str, count: usize) -> Option<(Vec<&str>, &str)> {
+    let mut tokens = Vec::with_capacity(count);
+    let mut idx = 0usize;
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    for _ in 0..count {
+        while idx < len && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let start = idx;
+        while idx < len && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if start == idx {
+            return None;
+        }
+        tokens.push(&line[start..idx]);
+    }
+    Some((tokens, line[idx..].trim_start()))
+}
+
+/// Parse `tar -tvf` or `dpkg-deb -c` lines across both GNU tar and macOS BSD tar (`libarchive`):
+/// - GNU: `drwxr-xr-x root/root         0 2026-12-12 19:00 ./usr/bin/`
+/// - BSD: `-rw-r--r--  0 user   group    1234 Dec 13 10:15 path/to/file`
 pub fn parse_tar_verbose(stdout: &str) -> Vec<ArchiveEntry> {
     let mut out = Vec::new();
     for line in stdout.lines().take(MAX_ARCHIVE_ENTRIES) {
-        let mut it = line.split_whitespace();
-        let Some(mode_str) = it.next() else {
+        let Some((head, _)) = split_leading_tokens(line, 2) else {
             continue;
         };
+        let mode_str = head[0];
         if mode_str.len() < 10 {
             continue;
         }
-        let Some(_owner) = it.next() else {
-            continue;
+        // BSD tar (macOS libarchive) puts numeric link count in column 2 (`-rw-r--r-- 0 user group size Mon DD HH:MM name`).
+        // GNU tar / dpkg-deb puts `owner/group` in column 2 (`-rw-r--r-- user/group size YYYY-MM-DD HH:MM name`).
+        let (size_s, date, time, rest) = if head[1].bytes().all(|b| b.is_ascii_digit()) {
+            let Some((t, rest)) = split_leading_tokens(line, 8) else {
+                continue;
+            };
+            (t[4], format!("{} {}", t[5], t[6]), t[7].to_string(), rest)
+        } else {
+            let Some((t, rest)) = split_leading_tokens(line, 5) else {
+                continue;
+            };
+            (t[2], short_archive_date(t[3]), t[4].to_string(), rest)
         };
-        let Some(size_s) = it.next() else {
-            continue;
-        };
-        let Some(date) = it.next() else {
-            continue;
-        };
-        let Some(time) = it.next() else {
-            continue;
-        };
-        // Find where the path starts right after the time field.
-        let Some(time_pos) = line.find(time) else {
-            continue;
-        };
-        let rest = line[time_pos + time.len()..].trim();
+        let rest = rest.trim();
         if rest.is_empty() {
             continue;
         }
@@ -164,8 +183,8 @@ pub fn parse_tar_verbose(stdout: &str) -> Vec<ArchiveEntry> {
             is_dir,
             size,
             mode_str: sanitize(mode_str),
-            date: short_archive_date(date),
-            time: sanitize(time),
+            date: sanitize(&date),
+            time: sanitize(&time),
         });
     }
     out
@@ -691,5 +710,21 @@ mod tests {
             "must refuse writing through symlink"
         );
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    }
+
+    #[test]
+    fn parses_bsd_tar_verbose_output() {
+        let sample = "\
+drwxr-xr-x  0 runner staff       0 Dec 13 10:15 sub/
+-rw-r--r--  0 runner staff      12 Dec 13 10:15 sub/hello world.txt
+lrwxr-xr-x  0 runner staff       0 Dec 13  2025 sub/link -> hello world.txt
+";
+        let entries = parse_tar_verbose(sample);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].path, "sub");
+        assert_eq!(entries[1].path, "sub/hello world.txt");
+        assert_eq!(entries[1].size, 12);
+        assert_eq!(entries[2].path, "sub/link");
     }
 }

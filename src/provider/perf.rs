@@ -869,6 +869,79 @@ pub fn macos_system_summary() -> (String, u64, u64, u64, u64) {
 }
 
 #[cfg(target_os = "macos")]
+fn read_macos_cpu_times() -> Vec<CpuTimes> {
+    const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
+    const CPU_STATE_USER: usize = 0;
+    const CPU_STATE_SYSTEM: usize = 1;
+    const CPU_STATE_IDLE: usize = 2;
+    const CPU_STATE_NICE: usize = 3;
+    const CPU_STATE_MAX: usize = 4;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_processor_info(
+            host: u32,
+            flavor: libc::c_int,
+            out_processor_count: *mut u32,
+            out_processor_info: *mut *mut i32,
+            out_processor_info_cnt: *mut u32,
+        ) -> i32;
+        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
+    }
+
+    let mut num_cpus: u32 = 0;
+    let mut info_ptr: *mut i32 = std::ptr::null_mut();
+    let mut info_cnt: u32 = 0;
+    // SAFETY: `host_processor_info` allocates `info_ptr` of `info_cnt` i32s on success (rc == 0),
+    // which we always release with `vm_deallocate` before returning.
+    let rc = unsafe {
+        host_processor_info(
+            mach_host_self(),
+            PROCESSOR_CPU_LOAD_INFO,
+            &mut num_cpus,
+            &mut info_ptr,
+            &mut info_cnt,
+        )
+    };
+    if rc != 0 || info_ptr.is_null() || num_cpus == 0 {
+        let ncores = sysctl_str("hw.ncpu")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 256);
+        return vec![CpuTimes::default(); ncores + 1];
+    }
+    let count = (num_cpus as usize).min(info_cnt as usize / CPU_STATE_MAX);
+    // SAFETY: `info_ptr` is valid for `info_cnt` elements until `vm_deallocate`.
+    let slice = unsafe { std::slice::from_raw_parts(info_ptr, count * CPU_STATE_MAX) };
+    let mut cores = Vec::with_capacity(count + 1);
+    let mut agg_busy = 0u64;
+    let mut agg_total = 0u64;
+    cores.push(CpuTimes::default());
+    for i in 0..count {
+        let base = i * CPU_STATE_MAX;
+        let user = slice[base + CPU_STATE_USER] as u32 as u64;
+        let sys = slice[base + CPU_STATE_SYSTEM] as u32 as u64;
+        let idle = slice[base + CPU_STATE_IDLE] as u32 as u64;
+        let nice = slice[base + CPU_STATE_NICE] as u32 as u64;
+        let busy = user + sys + nice;
+        let total = busy + idle;
+        agg_busy += busy;
+        agg_total += total;
+        cores.push(CpuTimes { busy, total });
+    }
+    cores[0] = CpuTimes {
+        busy: agg_busy,
+        total: agg_total,
+    };
+    let byte_len = (info_cnt as usize) * std::mem::size_of::<i32>();
+    // SAFETY: releases the Mach VM buffer returned by `host_processor_info`.
+    unsafe {
+        vm_deallocate(libc::mach_task_self(), info_ptr as usize, byte_len);
+    }
+    cores
+}
+
+#[cfg(target_os = "macos")]
 fn read_macos_local_mounts() -> Vec<Mount> {
     let mut mounts = vec![Mount {
         device: "/dev/disk0".into(),
@@ -1371,10 +1444,7 @@ impl PerfProvider {
 
     #[cfg(target_os = "macos")]
     fn sample() -> Result<Sample> {
-        let ncores = sysctl_str("hw.ncpu")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .clamp(1, 256);
+        let cpu = read_macos_cpu_times();
         let net = crate::net::read_interfaces()
             .into_iter()
             .filter(|i| {
@@ -1386,7 +1456,7 @@ impl PerfProvider {
             .collect();
         Ok(Sample {
             at: Instant::now(),
-            cpu: vec![CpuTimes::default(); ncores + 1],
+            cpu,
             disks: HashMap::new(),
             net,
         })
