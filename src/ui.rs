@@ -188,6 +188,13 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
             '◄' | '←' => "<",
             '↑' => "^",
             '↓' => "v",
+            '°' => " ",
+            '≥' => ">",
+            '≤' => "<",
+            '±' => "+",
+            '≈' => "~",
+            '“' | '”' => "\"",
+            '‘' | '’' => "'",
             '▗' | '▛' | '▘' | '▟' => "/",
             _ => "?",
         };
@@ -1548,7 +1555,11 @@ fn draw_agent_details(
         let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
         let mut gpu_info = format!(" {:>3.0}%", gpu.util_pct);
         if let Some(c) = gpu.temp_c {
-            gpu_info.push_str(&format!(" · {c}°C"));
+            if t.ascii {
+                gpu_info.push_str(&format!(" . {c}C"));
+            } else {
+                gpu_info.push_str(&format!(" · {c}°C"));
+            }
         }
         if let Some(w) = gpu.power_w {
             gpu_info.push_str(&format!(" · {w:.0}W"));
