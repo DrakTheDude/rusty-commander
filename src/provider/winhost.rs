@@ -152,6 +152,7 @@ impl Drop for Sampler {
 }
 
 /// The Windows drives WSL mounted (drvfs): ("C:", "/mnt/c"), from /proc/mounts.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn drvfs_drives(mounts: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = mounts
         .lines()

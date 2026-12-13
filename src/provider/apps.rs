@@ -18,6 +18,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Origin {
     /// A system launcher; the owning .deb is looked up with dpkg on demand.
     System,
