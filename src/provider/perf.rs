@@ -935,6 +935,7 @@ fn read_macos_cpu_times() -> Vec<CpuTimes> {
     };
     let byte_len = (info_cnt as usize) * std::mem::size_of::<i32>();
     // SAFETY: releases the Mach VM buffer returned by `host_processor_info`.
+    #[allow(deprecated)]
     unsafe {
         vm_deallocate(libc::mach_task_self(), info_ptr as usize, byte_len);
     }
