@@ -168,7 +168,7 @@ pub fn render(input: &str, max_w: usize, t: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-/// Sanitize control chars from model output while keeping newlines and tabs readable.
+/// Sanitize control and invisible bidi/format chars from model output while keeping newlines and tabs readable.
 pub fn sanitize_multiline(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -176,7 +176,7 @@ pub fn sanitize_multiline(s: &str) -> String {
             '\n' => out.push('\n'),
             '\r' => {}
             '\t' => out.push_str("  "),
-            c if c.is_control() => out.push('?'),
+            c if c.is_control() || crate::provider::is_unsafe_format_char(c) => out.push('?'),
             c => out.push(c),
         }
     }

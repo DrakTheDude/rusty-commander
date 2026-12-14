@@ -463,7 +463,7 @@ pub fn default_editor() -> String {
 
 /// Returns true for Unicode Format (`Cf`) / bidi override / invisible spoofing characters
 /// (such as `U+202E` RLO) that can disguise filenames or paths in terminals and approval modals.
-fn is_unsafe_format_char(c: char) -> bool {
+pub(crate) fn is_unsafe_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

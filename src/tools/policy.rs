@@ -43,10 +43,14 @@ const PROTECTED_DAEMON_COMMS: [&str; 15] = [
     "networkmanager",
 ];
 
-const PROTECTED_DIR_PREFIXES: [&str; 14] = [
+const PROTECTED_DIR_PREFIXES: [&str; 18] = [
     "/etc",
     "/private/etc",
     "/System",
+    "/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+    "/private/var/root",
+    "/private/var/db",
     "/boot",
     "/proc",
     "/sys",
@@ -135,24 +139,83 @@ pub(super) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Return Rusty's own config, state, and data directories so Agent mutating tools can never
-/// rewrite `config.toml` (e.g. injecting an un-gated MCP server) or tamper with the audit log.
+/// Produce normalized path spellings that collapse macOS APFS firmlink (`/System/Volumes/Data/...`)
+/// and `/private/{etc,var,tmp}` aliases so path-policy checks cannot be bypassed by alternate spellings.
+fn platform_alias_spellings(norm: &Path) -> Vec<PathBuf> {
+    let mut out = vec![norm.to_path_buf()];
+    if let Ok(rest) = norm.strip_prefix("/System/Volumes/Data") {
+        let stripped = Path::new("/").join(rest);
+        if !out.contains(&stripped) {
+            out.push(stripped);
+        }
+    }
+    let snapshot = out.clone();
+    for p in snapshot {
+        for (priv_prefix, canon_prefix) in [
+            ("/private/etc", "/etc"),
+            ("/private/var", "/var"),
+            ("/private/tmp", "/tmp"),
+        ] {
+            if let Ok(rest) = p.strip_prefix(priv_prefix) {
+                let mapped = Path::new(canon_prefix).join(rest);
+                if !out.contains(&mapped) {
+                    out.push(mapped);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Case-insensitive path prefix helper used on case-insensitive volumes (macOS APFS default).
+#[cfg(not(target_os = "macos"))]
+fn path_eq_or_starts_with(path: &Path, base: &Path) -> bool {
+    path == base || path.starts_with(base)
+}
+
+#[cfg(target_os = "macos")]
+fn path_eq_or_starts_with(path: &Path, base: &Path) -> bool {
+    if path == base || path.starts_with(base) {
+        return true;
+    }
+    let p_comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let b_comps: Vec<String> = base
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    p_comps.len() >= b_comps.len() && p_comps[..b_comps.len()] == b_comps[..]
+}
+
+/// Return Rusty's own config, state, and data directories (including the legacy `drax-commander`
+/// folder that `move_old_folders` migrates at startup) so Agent mutating tools can never rewrite
+/// `config.toml` or tamper with the audit log.
 fn app_private_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let add_xdg = |dirs: &mut Vec<PathBuf>, env_key: &str, home_sub: &[&str]| {
-        if let Some(base) = std::env::var_os(env_key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            dirs.push(normalize_lexical(&base.join("rusty-commander")));
-        }
-        if let Some(h) = home_dir() {
-            let mut p = h;
-            for seg in home_sub {
-                p.push(seg);
+        for app_name in ["rusty-commander", "drax-commander"] {
+            if let Some(base) = std::env::var_os(env_key)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                let p = normalize_lexical(&base.join(app_name));
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
             }
-            p.push("rusty-commander");
-            dirs.push(normalize_lexical(&p));
+            if let Some(h) = home_dir() {
+                let mut p = h;
+                for seg in home_sub {
+                    p.push(seg);
+                }
+                p.push(app_name);
+                let p = normalize_lexical(&p);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
         }
     };
     add_xdg(&mut dirs, "XDG_CONFIG_HOME", &[".config"]);
@@ -161,72 +224,159 @@ fn app_private_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Pre-create Rusty's config and state directories with mode `0700` at interactive startup so
+/// `fs::canonicalize` resolves every case-variant spelling on case-insensitive filesystems (APFS).
+pub fn ensure_app_private_dirs() {
+    if let Some(cfg_dir) = crate::config::default_path().parent() {
+        let _ = crate::audit::ensure_private_dir(cfg_dir, false);
+    }
+    if let Some(state_dir) = crate::audit::default_path()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        let _ = crate::audit::ensure_private_dir(state_dir, false);
+    }
+}
+
 /// Check if a single normalized path sits on the protected deny list.
 pub(super) fn check_single_protected_path(norm: &Path) -> Option<String> {
-    if norm == Path::new("/") {
-        return Some("root filesystem `/` is protected".into());
-    }
-    if let Some(h) = home_dir() {
-        let nh = normalize_lexical(&h);
-        if norm == nh || fs::canonicalize(&h).ok().is_some_and(|ch| norm == ch) {
-            return Some(format!("home directory `{}` is protected", norm.display()));
+    for candidate in platform_alias_spellings(norm) {
+        if candidate == Path::new("/") {
+            return Some("root filesystem `/` is protected".into());
         }
-    }
-    for app_dir in app_private_dirs() {
-        if norm == app_dir
-            || norm.starts_with(&app_dir)
-            || fs::canonicalize(&app_dir)
-                .ok()
-                .is_some_and(|cd| norm == cd || norm.starts_with(&cd))
-        {
-            return Some(format!(
-                "rusty-commander config/state path `{}` is protected from Agent modification",
-                norm.display()
-            ));
+        if let Some(h) = home_dir() {
+            let nh = normalize_lexical(&h);
+            if candidate == nh
+                || fs::canonicalize(&h)
+                    .ok()
+                    .is_some_and(|ch| candidate == ch)
+            {
+                return Some(format!("home directory `{}` is protected", norm.display()));
+            }
         }
-    }
-    for prefix in PROTECTED_DIR_PREFIXES {
-        let pp = Path::new(prefix);
-        if norm == pp || norm.starts_with(pp) {
-            return Some(format!(
-                "system path `{}` is on the protected-target deny list",
-                norm.display()
-            ));
+        for app_dir in app_private_dirs() {
+            // Bidirectional containment: deny modifying either inside `app_dir` OR an ancestor
+            // directory (such as `~/.config` or `~/.local/state`) that contains `app_dir`, so a
+            // recursive copy/move/delete on the parent cannot overwrite `config.toml` or audit logs.
+            let mut app_forms = platform_alias_spellings(&app_dir);
+            if let Ok(cd) = fs::canonicalize(&app_dir) {
+                for f in platform_alias_spellings(&cd) {
+                    if !app_forms.contains(&f) {
+                        app_forms.push(f);
+                    }
+                }
+            }
+            for af in &app_forms {
+                if path_eq_or_starts_with(&candidate, af)
+                    || path_eq_or_starts_with(af, &candidate)
+                {
+                    return Some(format!(
+                        "rusty-commander config/state path `{}` is protected from Agent modification",
+                        norm.display()
+                    ));
+                }
+            }
+        }
+        for prefix in PROTECTED_DIR_PREFIXES {
+            let pp = Path::new(prefix);
+            if path_eq_or_starts_with(&candidate, pp) {
+                return Some(format!(
+                    "system path `{}` is on the protected-target deny list",
+                    norm.display()
+                ));
+            }
         }
     }
     None
 }
 
-fn check_single_sensitive_read_path(norm: &Path) -> Option<String> {
-    let s = norm.to_string_lossy();
-    // Kernel / system credential stores.
+fn is_sensitive_filename(name_lower: &str) -> bool {
     if matches!(
-        s.as_ref(),
-        "/etc/shadow" | "/etc/gshadow" | "/etc/sudoers" | "/proc/kcore"
-    ) || norm.starts_with("/etc/sudoers.d")
-        || (norm.starts_with("/etc/ssh")
-            && norm
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("ssh_host_")))
-        || (norm.starts_with("/proc")
-            && norm
-                .file_name()
-                .is_some_and(|n| n == "environ" || n == "mem"))
-    {
-        return Some(format!(
-            "sensitive system secret path `{}` cannot be read by the Agent",
-            norm.display()
-        ));
+        name_lower,
+        ".env"
+            | ".netrc"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".vault-token"
+            | ".npmrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | ".lesshst"
+            | ".bash_history"
+            | ".zsh_history"
+            | ".sh_history"
+            | ".python_history"
+            | ".node_repl_history"
+            | ".psql_history"
+            | ".mysql_history"
+            | ".sqlite_history"
+            | ".gdb_history"
+    ) {
+        return true;
     }
-    // User credential directories and secret dotfiles under $HOME.
-    if let Some(h) = home_dir() {
-        let mut bases = vec![normalize_lexical(&h)];
-        if let Ok(ch) = fs::canonicalize(&h)
-            && !bases.contains(&ch)
+    if name_lower.starts_with(".env.")
+        && !matches!(
+            name_lower,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        )
+    {
+        return true;
+    }
+    name_lower.starts_with('.') && name_lower.ends_with("_history")
+}
+
+fn check_single_sensitive_read_path(norm: &Path) -> Option<String> {
+    let aliases = platform_alias_spellings(norm);
+    for candidate in &aliases {
+        let s = candidate.to_string_lossy();
+        let s_lower = s.to_ascii_lowercase();
+        // Kernel / system credential stores.
+        if matches!(
+            s_lower.as_str(),
+            "/etc/shadow"
+                | "/etc/gshadow"
+                | "/etc/sudoers"
+                | "/etc/master.passwd"
+                | "/proc/kcore"
+        ) || path_eq_or_starts_with(candidate, Path::new("/etc/sudoers.d"))
+            || (path_eq_or_starts_with(candidate, Path::new("/etc/ssh"))
+                && candidate.file_name().is_some_and(|n| {
+                    n.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("ssh_host_")
+                }))
+            || (candidate.starts_with("/proc")
+                && candidate
+                    .file_name()
+                    .is_some_and(|n| n == "environ" || n == "mem"))
         {
-            bases.push(ch);
+            return Some(format!(
+                "sensitive system secret path `{}` cannot be read by the Agent",
+                norm.display()
+            ));
         }
-        const SECRET_SUBPATHS: [&str; 12] = [
+        // High-risk secret dotfiles / shell histories at any directory depth.
+        if let Some(fname) = candidate.file_name() {
+            let lower = fname.to_string_lossy().to_ascii_lowercase();
+            if is_sensitive_filename(&lower) {
+                return Some(format!(
+                    "sensitive credential/history file `{}` cannot be read by the Agent",
+                    norm.display()
+                ));
+            }
+        }
+    }
+    // User credential directories, cloud CLI stores, keychains, and Trash dirs under $HOME.
+    if let Some(h) = home_dir() {
+        let mut bases = platform_alias_spellings(&normalize_lexical(&h));
+        if let Ok(ch) = fs::canonicalize(&h) {
+            for f in platform_alias_spellings(&ch) {
+                if !bases.contains(&f) {
+                    bases.push(f);
+                }
+            }
+        }
+        const SECRET_SUBPATHS: [&str; 25] = [
             ".ssh",
             ".gnupg",
             ".aws",
@@ -239,31 +389,68 @@ fn check_single_sensitive_read_path(norm: &Path) -> Option<String> {
             ".pypirc",
             ".git-credentials",
             ".config/gh",
+            ".config/git/credentials",
+            ".config/gcloud",
+            ".azure",
+            ".oci",
+            ".config/rclone",
+            ".terraform.d",
+            ".gem/credentials",
+            ".config/doctl",
+            ".zsh_sessions",
+            "Library/Keychains",
+            "Library/Application Support/com.apple.TCC",
+            ".Trash",
+            ".local/share/Trash",
         ];
-        for base in &bases {
-            for rel in SECRET_SUBPATHS {
-                let target = base.join(rel);
-                if norm == target || norm.starts_with(&target) {
-                    return Some(format!(
-                        "sensitive credential path `{}` cannot be read by the Agent",
-                        norm.display()
-                    ));
+        for candidate in &aliases {
+            for base in &bases {
+                for rel in SECRET_SUBPATHS {
+                    let target = base.join(rel);
+                    if path_eq_or_starts_with(candidate, &target) {
+                        return Some(format!(
+                            "sensitive credential path `{}` cannot be read by the Agent",
+                            norm.display()
+                        ));
+                    }
                 }
+            }
+        }
+    }
+    // Also deny reading $XDG_DATA_HOME/Trash (so trashed credentials can never be read back).
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let trash = normalize_lexical(&xdg_data.join("Trash"));
+        for candidate in &aliases {
+            if path_eq_or_starts_with(candidate, &trash) {
+                return Some(format!(
+                    "sensitive trash path `{}` cannot be read by the Agent",
+                    norm.display()
+                ));
             }
         }
     }
     // Rusty's own config/state/audit dirs can hold session history and MCP settings.
     for app_dir in app_private_dirs() {
-        if norm == app_dir
-            || norm.starts_with(&app_dir)
-            || fs::canonicalize(&app_dir)
-                .ok()
-                .is_some_and(|cd| norm == cd || norm.starts_with(&cd))
-        {
-            return Some(format!(
-                "rusty-commander private config/state path `{}` cannot be read by the Agent",
-                norm.display()
-            ));
+        let mut app_forms = platform_alias_spellings(&app_dir);
+        if let Ok(cd) = fs::canonicalize(&app_dir) {
+            for f in platform_alias_spellings(&cd) {
+                if !app_forms.contains(&f) {
+                    app_forms.push(f);
+                }
+            }
+        }
+        for candidate in &aliases {
+            for af in &app_forms {
+                if path_eq_or_starts_with(candidate, af) {
+                    return Some(format!(
+                        "rusty-commander private config/state path `{}` cannot be read by the Agent",
+                        norm.display()
+                    ));
+                }
+            }
         }
     }
     None
@@ -356,6 +543,24 @@ pub(super) fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<(Vec<u8
     let file = opts
         .open(path)
         .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+    // On macOS, re-check the kernel-resolved fd path via `fcntl(F_GETPATH)` so APFS firmlinks,
+    // `/.vol/<dev>/<ino>` volfs aliases, and Unicode case-variants can never bypass the deny list.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut path_buf = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `path_buf` has `PATH_MAX` bytes as required by `F_GETPATH`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) } == 0 {
+            let nul = path_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_buf.len());
+            let fd_path = PathBuf::from(String::from_utf8_lossy(&path_buf[..nul]).into_owned());
+            if let Some(why) = sensitive_read_path_reason(&fd_path) {
+                return Err(format!("SENSITIVE_PATH: {why}"));
+            }
+        }
+    }
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat `{}`: {e}", path.display()))?;
@@ -420,11 +625,151 @@ pub(crate) fn write_file_safely(path: &Path, bytes: &[u8], overwrite: bool) -> s
 
 pub(super) const MAX_COPY_TREE_ITEMS: u64 = 50_000;
 
+/// Copy a regular file with full hardening:
+/// - Opens source with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat().is_file()`.
+/// - Strips setuid/setgid bits (`mode & !0o6000`).
+/// - Writes into an `O_CREAT | O_EXCL | O_NOFOLLOW` random sibling temp file.
+/// - On macOS, preserves extended attributes (`com.apple.quarantine`, Finder tags) via
+///   `fcopyfile(..., COPYFILE_XATTR)` before re-applying the stripped mode.
+/// - Finalizes atomically without overwriting when `!overwrite`.
+pub(super) fn copy_file_hardened(
+    src: &Path,
+    dst: &Path,
+    overwrite: bool,
+) -> std::io::Result<u64> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut src_f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    let src_meta = src_f.metadata()?;
+    if !src_meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "refusing to copy non-regular source `{}`",
+            src.display()
+        )));
+    }
+    let expected = src_meta.len();
+    let safe_mode = src_meta.permissions().mode() & !0o6000;
+
+    if let Ok(dm) = fs::symlink_metadata(dst) {
+        if dm.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing to copy onto destination symlink `{}`",
+                dst.display()
+            )));
+        }
+        if dm.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "destination `{}` is a directory",
+                dst.display()
+            )));
+        }
+        if !overwrite {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("destination `{}` already exists", dst.display()),
+            ));
+        }
+    }
+
+    let base_name = dst
+        .file_name()
+        .map_or_else(|| "cp".into(), |n| n.to_string_lossy().into_owned());
+    let mut tmp_dst = None;
+    let mut dst_f = None;
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = NEXT_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let cand = dst.with_file_name(format!(".{base_name}.rusty-cp-{pid}-{seq:x}-{nanos:x}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(safe_mode & 0o777)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp_dst = Some(cand);
+                dst_f = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_dst, mut dst_f) = match (tmp_dst, dst_f) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(std::io::Error::other(
+                "could not allocate unique temp file for hardened copy",
+            ));
+        }
+    };
+
+    let copied = match std::io::copy(&mut src_f, &mut dst_f) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err(e);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const COPYFILE_XATTR: u32 = 1 << 2;
+        unsafe extern "C" {
+            fn fcopyfile(
+                from: libc::c_int,
+                to: libc::c_int,
+                state: *mut libc::c_void,
+                flags: u32,
+            ) -> libc::c_int;
+        }
+        // Preserve com.apple.quarantine and Finder xattrs on macOS without copying mode bits.
+        // SAFETY: both descriptors are open regular files; NULL state is allowed by copyfile(3).
+        let _ = unsafe {
+            fcopyfile(
+                src_f.as_raw_fd(),
+                dst_f.as_raw_fd(),
+                std::ptr::null_mut(),
+                COPYFILE_XATTR,
+            )
+        };
+    }
+    let _ = dst_f.set_permissions(fs::Permissions::from_mode(safe_mode));
+    drop(dst_f);
+    if copied != expected {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(std::io::Error::other(format!(
+            "copy size mismatch ({copied} != {expected})"
+        )));
+    }
+    let fin = if overwrite {
+        fs::rename(&tmp_dst, dst)
+    } else {
+        // Atomic no-overwrite finalize: `hard_link` fails with EEXIST if `dst` appeared concurrently.
+        fs::hard_link(&tmp_dst, dst).and_then(|()| fs::remove_file(&tmp_dst))
+    };
+    if let Err(e) = fin {
+        let _ = fs::remove_file(&tmp_dst);
+        return Err(e);
+    }
+    Ok(copied)
+}
+
 /// Measure a directory tree without following symlinks or crossing mount boundaries.
-/// Returns `(files_and_links, dirs, bytes)`. Rejects special files (FIFOs/sockets/devices).
+/// Returns `(files_and_links, dirs, bytes)`. Rejects special files and sensitive credential paths.
 pub(super) fn measure_copy_tree(root: &Path) -> Result<(u64, u64, u64), String> {
     use std::os::unix::fs::MetadataExt;
 
+    if let Some(why) = sensitive_read_path_reason(root) {
+        return Err(why);
+    }
     let root_meta = fs::symlink_metadata(root)
         .map_err(|e| format!("cannot inspect `{}`: {e}", root.display()))?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -446,6 +791,9 @@ pub(super) fn measure_copy_tree(root: &Path) -> Result<(u64, u64, u64), String> 
         for entry in rd {
             let entry = entry.map_err(|e| format!("read entry in `{}`: {e}", dir.display()))?;
             let path = entry.path();
+            if let Some(why) = sensitive_read_path_reason(&path) {
+                return Err(why);
+            }
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("stat `{}`: {e}", path.display()))?;
             let ft = meta.file_type();
@@ -473,11 +821,18 @@ pub(super) fn measure_copy_tree(root: &Path) -> Result<(u64, u64, u64), String> 
     Ok((files, dirs, bytes))
 }
 
-/// Recursively copy `src` into `dst` without following symlinks, crossing mounts, or copying FIFOs.
+/// Recursively copy `src` into `dst` without following symlinks, crossing mounts, copying FIFOs,
+/// touching sensitive credential files, or overwriting protected target paths.
 /// Returns `(files_and_links_copied, bytes_copied)`.
 pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
+    if let Some(why) = protected_path_reason(dst) {
+        return Err(std::io::Error::other(why));
+    }
+    if let Some(why) = sensitive_read_path_reason(src) {
+        return Err(std::io::Error::other(why));
+    }
     let root_meta = fs::symlink_metadata(src)?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
         return Err(std::io::Error::other("source is not a regular directory"));
@@ -500,6 +855,12 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<(u64
             let entry = entry?;
             let from = entry.path();
             let to = cur_dst.join(entry.file_name());
+            if let Some(why) = protected_path_reason(&to) {
+                return Err(std::io::Error::other(why));
+            }
+            if let Some(why) = sensitive_read_path_reason(&from) {
+                return Err(std::io::Error::other(why));
+            }
             let meta = fs::symlink_metadata(&from)?;
             let ft = meta.file_type();
             if files + dirs >= MAX_COPY_TREE_ITEMS {
@@ -538,7 +899,7 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<(u64
                 {
                     fs::remove_file(&to)?;
                 }
-                let copied = fs::copy(&from, &to)?;
+                let copied = copy_file_hardened(&from, &to, true)?;
                 files += 1;
                 bytes = bytes.saturating_add(copied);
             } else {
@@ -672,16 +1033,16 @@ pub(super) fn read_proc_identity(pid: u32) -> Option<ProcEntry> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn read_proc_identity(pid: u32) -> Option<ProcEntry> {
-    let out = output_within(
-        Command::new("ps").args([
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .args([
             "-p",
             &pid.to_string(),
             "-o",
             "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
-        ]),
-        Duration::from_secs(2),
-    )
-    .ok()?;
+        ]);
+    let out = output_within(&mut cmd, Duration::from_secs(2)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -712,13 +1073,11 @@ pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn list_proc_entries() -> Vec<ProcEntry> {
-    let Ok(out) = output_within(
-        Command::new("ps").args([
-            "-axo",
-            "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
-        ]),
-        Duration::from_secs(4),
-    ) else {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .args(["-axo", "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command="]);
+    let Ok(out) = output_within(&mut cmd, Duration::from_secs(4)) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);

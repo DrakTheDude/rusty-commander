@@ -17,9 +17,9 @@ optdepends=(
 )
 source_x86_64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-x86_64-linux-musl.tar.gz")
 source_aarch64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-aarch64-linux-musl.tar.gz")
-# Run packaging/aur/update-pkgbuild.sh <version> <SHA256SUMS> after release to stamp exact hashes.
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+# Stamped from verified v1.10.2 GitHub Release SHA256SUMS (update via packaging/aur/update-pkgbuild.sh).
+sha256sums_x86_64=('7bddce2dc4070f83842a7139b22fece2e7129d2361601cc5309a1df1eb27ced0')
+sha256sums_aarch64=('83c597b54fbad312f1bc565ba11a538274f01a98b483c8a3ca0243659a867e49')
 
 package() {
   local _arch="${CARCH}"

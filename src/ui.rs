@@ -2405,41 +2405,58 @@ fn draw_popup(
             popup_scroll = Some((*scroll, false));
             let rem = approval.remaining().as_secs();
             let title = format!(" Approve gated action · {rem}s ");
-            let wrap_chars = |s: &str, max_w: usize| -> Vec<String> {
-                let chars: Vec<char> = s.chars().collect();
-                if chars.is_empty() {
+            // Wrap by terminal display cell width against the actual inner popup width so zero
+            // characters (including on 80-col terminals or CJK/wide glyphs) are ever silently clipped.
+            let inner_w = f.area().width.saturating_sub(4).clamp(24, 96) as usize;
+            let wrap_cells = |s: &str, max_cells: usize| -> Vec<String> {
+                let cap = max_cells.max(8);
+                if s.is_empty() {
                     return vec![String::new()];
                 }
-                chars
-                    .chunks(max_w.max(1))
-                    .map(|c| c.iter().collect())
-                    .collect()
+                let mut chunks = Vec::new();
+                let mut cur = String::new();
+                let mut cur_w = 0usize;
+                let mut tmp = [0u8; 4];
+                for ch in s.chars() {
+                    let cw = Span::raw(ch.encode_utf8(&mut tmp) as &str).width().max(1);
+                    if !cur.is_empty() && cur_w + cw > cap {
+                        chunks.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+                if !cur.is_empty() {
+                    chunks.push(cur);
+                }
+                chunks
             };
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled(" Action  ", t.popup_label),
-                    Span::styled(sanitize(&approval.summary), t.popup_warn),
-                ]),
-                Line::from(vec![
-                    Span::styled(" Tool    ", t.popup_label),
-                    Span::raw(sanitize(&approval.tool_name)),
-                ]),
-                Line::from(vec![
-                    Span::styled(" Target  ", t.popup_label),
-                    Span::raw(sanitize(&approval.target_identity)),
-                ]),
-                Line::raw(""),
-            ];
+            let mut lines: Vec<Line> = Vec::new();
+            let hdr_w = inner_w.saturating_sub(9).max(12);
+            let mut push_labeled = |label: &str, val: String, style: Style| {
+                for (i, chunk) in wrap_cells(&val, hdr_w).into_iter().enumerate() {
+                    let prefix = if i == 0 { label } else { "         " };
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix.to_string(), t.popup_label),
+                        Span::styled(chunk, style),
+                    ]));
+                }
+            };
+            push_labeled(" Action  ", sanitize(&approval.summary), t.popup_warn);
+            push_labeled(" Tool    ", sanitize(&approval.tool_name), t.popup);
+            push_labeled(" Target  ", sanitize(&approval.target_identity), t.popup);
+            lines.push(Line::raw(""));
             let kw = approval
                 .normalized_args
                 .iter()
-                .map(|(k, _)| k.chars().count())
+                .map(|(k, _)| Span::raw(k.as_str()).width())
                 .max()
                 .unwrap_or(0);
             let arg_pad = " ".repeat(kw + 5);
+            let arg_w = inner_w.saturating_sub(kw + 5).max(12);
             for (k, v) in &approval.normalized_args {
                 let clean_v = sanitize(v);
-                let chunks = wrap_chars(&clean_v, 68);
+                let chunks = wrap_cells(&clean_v, arg_w);
                 for (idx, chunk) in chunks.into_iter().enumerate() {
                     if idx == 0 {
                         lines.push(Line::from(vec![
@@ -2458,10 +2475,11 @@ fn draw_popup(
                 let lang =
                     crate::highlight::Lang::detect(approval.preview_hint(), preview.lines().next());
                 let pop_bg = t.popup.bg.unwrap_or_default();
+                let prev_w = inner_w.saturating_sub(5).max(12);
                 lines.push(Line::raw(""));
                 lines.push(Line::styled(" Preview (full, scrollable):", t.popup_label));
                 for raw in preview.lines() {
-                    for (idx, chunk) in wrap_chars(raw, 72).into_iter().enumerate() {
+                    for (idx, chunk) in wrap_cells(&sanitize(raw), prev_w).into_iter().enumerate() {
                         let gutter = if idx == 0 { "   │ " } else { "   ↪ " };
                         let mut spans = vec![Span::styled(gutter, t.popup_dim)];
                         if t.popup_dark {
@@ -2481,15 +2499,26 @@ fn draw_popup(
                 }
             }
             if !approval.preconditions.is_empty() {
+                let pre_w = inner_w.saturating_sub(5).max(12);
                 lines.push(Line::raw(""));
                 lines.push(Line::styled(" Preconditions:", t.popup_label));
                 for c in &approval.preconditions {
                     let mark = if c.passed { "✓" } else { "✗" };
                     let st = if c.passed { t.popup_ok } else { t.popup_bad };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("   {mark} "), st),
-                        Span::raw(format!("{}: {}", sanitize(&c.label), sanitize(&c.detail))),
-                    ]));
+                    let full = format!("{}: {}", sanitize(&c.label), sanitize(&c.detail));
+                    for (idx, chunk) in wrap_cells(&full, pre_w).into_iter().enumerate() {
+                        if idx == 0 {
+                            lines.push(Line::from(vec![
+                                Span::styled(format!("   {mark} "), st),
+                                Span::raw(chunk),
+                            ]));
+                        } else {
+                            lines.push(Line::from(vec![
+                                Span::styled("     ", t.popup_dim),
+                                Span::raw(chunk),
+                            ]));
+                        }
+                    }
                 }
             }
             lines.push(Line::raw(""));

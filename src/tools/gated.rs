@@ -39,6 +39,9 @@ pub fn validate_durable_transfer(approval: &PendingApproval) -> Result<(), Strin
             if let Some(why) = protected_path_reason(source) {
                 return Err(why);
             }
+            if let Some(why) = sensitive_read_path_reason(source) {
+                return Err(why);
+            }
             if let Some(why) = protected_path_reason(destination) {
                 return Err(why);
             }
@@ -78,6 +81,9 @@ pub fn validate_durable_transfer(approval: &PendingApproval) -> Result<(), Strin
             ..
         } => {
             if let Some(why) = protected_path_reason(source) {
+                return Err(why);
+            }
+            if let Some(why) = sensitive_read_path_reason(source) {
                 return Err(why);
             }
             if let Some(why) = protected_path_reason(destination) {
@@ -426,12 +432,33 @@ pub fn execute_approved(
                     postconditions: vec![],
                 };
             }
-            if !source.is_file() {
+            if let Some(why) = sensitive_read_path_reason(source) {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: why.clone(),
+                    result_json:
+                        json!({"status": "denied", "code": "SENSITIVE_PATH", "reason": why})
+                            .to_string(),
+                    postconditions: vec![],
+                };
+            }
+            let Ok(src_sym) = fs::symlink_metadata(source) else {
                 return ToolExecution {
                     ok: false,
                     mutated: false,
                     summary: "source vanished before copy".into(),
                     result_json: json!({"status": "error", "error": "source no longer exists"})
+                        .to_string(),
+                    postconditions: vec![],
+                };
+            };
+            if src_sym.file_type().is_symlink() || !src_sym.file_type().is_file() {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: "source is not a regular file (refusing symlinks/special files)".into(),
+                    result_json: json!({"status": "error", "error": "source is not a regular file"})
                         .to_string(),
                     postconditions: vec![],
                 };
@@ -458,8 +485,8 @@ pub fn execute_approved(
                     postconditions: vec![],
                 };
             }
-            let expected = fs::metadata(source).map(|m| m.len()).unwrap_or(0);
-            if let Err(e) = fs::copy(source, destination) {
+            let expected = src_sym.len();
+            if let Err(e) = copy_file_hardened(source, destination, *overwrite) {
                 return ToolExecution {
                     ok: false,
                     mutated: false,
@@ -619,6 +646,19 @@ pub fn execute_approved(
                     summary: why.clone(),
                     result_json:
                         json!({"status": "denied", "code": "PROTECTED_TARGET", "reason": why})
+                            .to_string(),
+                    postconditions: vec![],
+                };
+            }
+            if *use_trash
+                && let Some(why) = sensitive_read_path_reason(path)
+            {
+                return ToolExecution {
+                    ok: false,
+                    mutated: false,
+                    summary: why.clone(),
+                    result_json:
+                        json!({"status": "denied", "code": "SENSITIVE_PATH", "reason": why})
                             .to_string(),
                     postconditions: vec![],
                 };
@@ -1092,60 +1132,8 @@ pub fn execute_approved(
                                 )
                             })?;
                         } else if src_meta.file_type().is_file() {
-                            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                            let mut src_f = fs::OpenOptions::new()
-                                .read(true)
-                                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                                .open(source)
-                                .map_err(|err| format!("open source failed: {err}"))?;
-                            let fd_meta = src_f
-                                .metadata()
-                                .map_err(|err| format!("stat source failed: {err}"))?;
-                            if !fd_meta.file_type().is_file() {
-                                return Err("source is not a regular file".into());
-                            }
-                            let expected = fd_meta.len();
-                            let safe_mode = fd_meta.permissions().mode() & !0o6000;
-                            if let Ok(dm) = fs::symlink_metadata(destination)
-                                && dm.file_type().is_symlink()
-                            {
-                                fs::remove_file(destination).map_err(|err| err.to_string())?;
-                            }
-                            let nanos = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_nanos());
-                            let base_name = destination
-                                .file_name()
-                                .map_or_else(|| "mv".into(), |n| n.to_string_lossy().into_owned());
-                            let tmp_dst = destination.with_file_name(format!(
-                                ".{base_name}.rusty-mv-{}-{nanos:x}.tmp",
-                                std::process::id()
-                            ));
-                            let mut dst_f = fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(safe_mode & 0o777)
-                                .custom_flags(libc::O_NOFOLLOW)
-                                .open(&tmp_dst)
-                                .map_err(|err| format!("create temp failed: {err}"))?;
-                            let copied = std::io::copy(&mut src_f, &mut dst_f).map_err(|err| {
-                                let _ = fs::remove_file(&tmp_dst);
-                                format!("cross-device copy failed: {err}")
-                            })?;
-                            dst_f
-                                .set_permissions(fs::Permissions::from_mode(safe_mode))
-                                .ok();
-                            drop(dst_f);
-                            if copied != expected {
-                                let _ = fs::remove_file(&tmp_dst);
-                                return Err(format!(
-                                    "cross-device copy size mismatch ({copied} != {expected}); source kept"
-                                ));
-                            }
-                            fs::rename(&tmp_dst, destination).map_err(|err| {
-                                let _ = fs::remove_file(&tmp_dst);
-                                format!("cross-device finalize failed: {err}")
-                            })?;
+                            copy_file_hardened(source, destination, *overwrite)
+                                .map_err(|err| format!("cross-device copy failed: {err}"))?;
                             fs::remove_file(source).map_err(|err| {
                                 format!("copied to destination, but failed removing source: {err}")
                             })?;

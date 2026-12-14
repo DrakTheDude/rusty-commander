@@ -79,7 +79,6 @@ impl AuditLog {
     }
 
     /// Returns the most recent audit sink I/O error, if any write failed.
-    #[allow(dead_code)]
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
@@ -250,15 +249,43 @@ pub fn default_path() -> Option<PathBuf> {
     Some(base.join("rusty-commander").join("agent.jsonl"))
 }
 
+/// Split an identifier into lowercase words on `_`, `-`, `.`, and camelCase / PascalCase boundaries
+/// (e.g. `accessToken` -> `["access", "token"]`, `x-api-key` -> `["x", "api", "key"]`).
+fn split_key_segments(key: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = key.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '_' | '-' | '.') || !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                segs.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev_lower = i > 0 && chars[i - 1].is_lowercase();
+        let next_lower = i + 1 < chars.len() && chars[i + 1].is_lowercase();
+        let prev_upper = i > 0 && chars[i - 1].is_uppercase();
+        if c.is_uppercase() && !cur.is_empty() && (prev_lower || (prev_upper && next_lower)) {
+            segs.push(std::mem::take(&mut cur));
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        segs.push(cur);
+    }
+    segs
+}
+
 fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    // Exact full-name match or delimiter-bounded token match so `"passed"` is NOT matched by `"pass"`.
+    // Exact full-name match or word-segment match so `"passed"` is NOT matched by `"pass"`.
     if SECRET_KEYS.iter().any(|&k| lower == k) {
         return true;
     }
-    lower.split(['_', '-', '.']).any(|seg| {
+    let segs = split_key_segments(key);
+    if segs.iter().any(|seg| {
         matches!(
-            seg,
+            seg.as_str(),
             "pass"
                 | "passwd"
                 | "password"
@@ -271,7 +298,19 @@ fn is_secret_key(key: &str) -> bool {
                 | "authorization"
                 | "cookie"
         )
-    })
+    }) {
+        return true;
+    }
+    // Redact compound `key` fields (e.g. `x-api-key`, `privateKey`, `aws_access_key_id`, `ssh_key`)
+    // without redacting benign fields like `key` or `primary_key`.
+    let has_key = segs.iter().any(|s| s == "key" || s == "keys");
+    has_key
+        && segs.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "api" | "access" | "private" | "signing" | "ssh" | "auth" | "master" | "encryption"
+            )
+        })
 }
 
 fn sanitize_value(v: Value, depth: usize) -> Value {
@@ -406,10 +445,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert!(!is_secret_key("passed"), "`passed` must not be redacted");
         assert!(!is_secret_key("approval_id"));
+        assert!(!is_secret_key("primary_key"));
         assert!(is_secret_key("password"));
         assert!(is_secret_key("db_pass"));
         assert!(is_secret_key("api_key"));
         assert!(is_secret_key("bearer_token"));
+        assert!(is_secret_key("accessToken"));
+        assert!(is_secret_key("clientSecret"));
+        assert!(is_secret_key("privateKey"));
+        assert!(is_secret_key("x-api-key"));
+        assert!(is_secret_key("aws_access_key_id"));
 
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");

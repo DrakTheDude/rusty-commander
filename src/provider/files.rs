@@ -448,6 +448,29 @@ impl Copier<'_> {
             self.done += n as u64;
             self.ctx.progress(self.done, Some(self.total));
         }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const COPYFILE_XATTR: u32 = 1 << 2;
+            unsafe extern "C" {
+                fn fcopyfile(
+                    from: libc::c_int,
+                    to: libc::c_int,
+                    state: *mut libc::c_void,
+                    flags: u32,
+                ) -> libc::c_int;
+            }
+            // Preserve com.apple.quarantine and Finder xattrs across volumes without copying mode bits.
+            // SAFETY: both descriptors are open regular files; NULL state is allowed by copyfile(3).
+            let _ = unsafe {
+                fcopyfile(
+                    from.as_raw_fd(),
+                    to.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    COPYFILE_XATTR,
+                )
+            };
+        }
         to.set_permissions(fs::Permissions::from_mode(safe_mode)).ok();
         Ok(())
     }
@@ -585,9 +608,46 @@ pub(crate) fn copy_into_place_part(
     base: u64,
     grand: Option<u64>,
 ) -> Result<u64> {
+    copy_into_place_part_checked(src, dst, ctx, base, grand, true)
+}
+
+pub(crate) fn copy_into_place_part_checked(
+    src: &Path,
+    dst: &Path,
+    ctx: &JobCtx,
+    base: u64,
+    grand: Option<u64>,
+    overwrite: bool,
+) -> Result<u64> {
+    if !overwrite && fs::symlink_metadata(dst).is_ok() {
+        bail!("{} already exists (overwrite=false)", dst.display());
+    }
     let tmp = partial_path(dst);
     let bytes = copy_part(src, &tmp, ctx, base, grand)?;
-    fs::rename(&tmp, dst).with_context(|| format!("put {} in place", dst.display()))?;
+    let fin = if overwrite {
+        fs::rename(&tmp, dst)
+    } else {
+        let is_dir = fs::symlink_metadata(&tmp)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_dir {
+            if fs::symlink_metadata(dst).is_ok() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination appeared concurrently",
+                ))
+            } else {
+                fs::rename(&tmp, dst)
+            }
+        } else {
+            // Atomic no-overwrite finalize for regular files/symlinks: fails with EEXIST if `dst` appeared.
+            fs::hard_link(&tmp, dst).and_then(|()| fs::remove_file(&tmp))
+        }
+    };
+    if let Err(err) = fin {
+        let _ = fs::remove_dir_all(&tmp).or_else(|_| fs::remove_file(&tmp));
+        return Err(err).with_context(|| format!("put {} in place", dst.display()));
+    }
     Ok(bytes)
 }
 
@@ -1024,6 +1084,7 @@ impl Provider for FilesProvider {
                         label,
                         spec: crate::durable_jobs::DurableSpec::Copy {
                             pairs: vec![(src, dst)],
+                            overwrite: false,
                         },
                     });
                 }
@@ -1057,6 +1118,7 @@ impl Provider for FilesProvider {
                                 label,
                                 spec: crate::durable_jobs::DurableSpec::Move {
                                     pairs: vec![(src, dst)],
+                                    overwrite: false,
                                 },
                             });
                         }
@@ -1204,9 +1266,15 @@ impl Provider for FilesProvider {
         if !cfg!(test) {
             let pairs: Vec<(PathBuf, PathBuf)> = plan.into_iter().map(|(s, d, _)| (s, d)).collect();
             let spec = if moving {
-                crate::durable_jobs::DurableSpec::Move { pairs }
+                crate::durable_jobs::DurableSpec::Move {
+                    pairs,
+                    overwrite: false,
+                }
             } else {
-                crate::durable_jobs::DurableSpec::Copy { pairs }
+                crate::durable_jobs::DurableSpec::Copy {
+                    pairs,
+                    overwrite: false,
+                }
             };
             return Ok(Outcome::DurableJob { label, spec });
         }

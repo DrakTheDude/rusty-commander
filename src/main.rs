@@ -143,6 +143,8 @@ fn main() -> Result<()> {
     let start = std::env::current_dir()?;
     // Renamed from drax-commander in 1.1: bring its settings and history along.
     config::move_old_folders();
+    // Pre-create config/state dirs (0700) so APFS case-variants canonicalize to them immediately.
+    tools::policy::ensure_app_private_dirs();
     let mut app = App::new(start, config::default_path())?;
     if let Some(mode) = cli.display_override {
         app.set_display_override(mode);

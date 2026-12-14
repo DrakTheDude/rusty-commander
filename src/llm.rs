@@ -419,15 +419,32 @@ fn read_response_head<R: BufRead>(
         .context("invalid HTTP status code")?;
     let reason = parts.next().unwrap_or("").to_string();
 
+    const MAX_HTTP_HEADERS: usize = 128;
+    const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+    let head_deadline = Instant::now() + idle_limit;
+    let mut header_count = 0usize;
+    let mut header_bytes = 0usize;
     let mut chunked = false;
     let mut content_length = None;
     let mut content_type = None;
     let mut mcp_session_id = None;
     loop {
+        let rem = head_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            bail!(
+                "timed out waiting for HTTP response headers ({}s)",
+                idle_limit.as_secs()
+            );
+        }
         let mut line = String::new();
-        let n = read_line_cancellable(reader, &mut line, cancel, idle_limit)?;
+        let n = read_line_cancellable(reader, &mut line, cancel, rem)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        header_bytes = header_bytes.saturating_add(n);
+        if header_count > MAX_HTTP_HEADERS || header_bytes > MAX_HTTP_HEADER_BYTES {
+            bail!("HTTP response headers exceeded safety limits");
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -475,6 +492,12 @@ fn read_line_cancellable<R: BufRead>(
         if cancel.load(Ordering::Acquire) {
             bail!("__CANCELLED__");
         }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for LLM server ({}s)",
+                idle_limit.as_secs()
+            );
+        }
         let remaining = (MAX_HTTP_LINE_BYTES + 1).saturating_sub(raw.len()) as u64;
         if remaining == 0 {
             bail!("server line exceeded {MAX_HTTP_LINE_BYTES} byte safety cap");
@@ -518,6 +541,12 @@ fn read_exact_cancellable<R: Read>(
     while !buf.is_empty() {
         if cancel.load(Ordering::Acquire) {
             bail!("__CANCELLED__");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for LLM server ({}s)",
+                idle_limit.as_secs()
+            );
         }
         match reader.read(buf) {
             Ok(0) => bail!("unexpected EOF from LLM server"),

@@ -58,7 +58,11 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                 if !show_hidden && name.starts_with('.') {
                     continue;
                 }
-                let meta = fs::symlink_metadata(entry.path()).ok();
+                let path = entry.path();
+                if sensitive_read_path_reason(&path).is_some() {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&path).ok();
                 let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
                 let is_dir = !is_link && meta.as_ref().is_some_and(|m| m.is_dir());
                 let size = if is_dir || is_link {
@@ -180,6 +184,9 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                         break 'walk;
                     }
                     let path = entry.path();
+                    if sensitive_read_path_reason(&path).is_some() {
+                        continue;
+                    }
                     let Ok(meta) = fs::symlink_metadata(&path) else {
                         continue;
                     };

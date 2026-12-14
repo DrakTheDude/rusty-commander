@@ -119,6 +119,11 @@ pub fn parse_macos_ps_line(line: &str) -> Option<(Stat, u32, f64, String, u64, S
     let l2 = parts.next()?;
     let l3 = parts.next()?;
     let l4 = parts.next()?;
+    // With `LC_ALL=C TZ=UTC0`, lstart is always `Day Mon DD HH:MM:SS YYYY`.
+    // Reject unexpected shapes instead of mis-parsing a shifted token as `comm`.
+    if !l3.contains(':') || l4.len() != 4 || !l4.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let lstart = format!("{l0} {l1} {l2} {l3} {l4}");
     let rest: Vec<&str> = parts.collect();
     if rest.is_empty() {
@@ -153,16 +158,16 @@ pub fn parse_macos_ps_line(line: &str) -> Option<(Stat, u32, f64, String, u64, S
 
 #[cfg(target_os = "macos")]
 pub fn read_stat(pid: u32) -> Option<Stat> {
-    let out = crate::caps::output_within(
-        std::process::Command::new("ps").args([
+    let mut cmd = std::process::Command::new("/bin/ps");
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .args([
             "-p",
             &pid.to_string(),
             "-o",
             "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command=",
-        ]),
-        Duration::from_secs(2),
-    )
-    .ok()?;
+        ]);
+    let out = crate::caps::output_within(&mut cmd, Duration::from_secs(2)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -389,7 +394,7 @@ impl ProcessesProvider {
             let inner = {
                 let expected = super::shell_quote(&p.started);
                 format!(
-                    "s=$(ps -p {pid} -o lstart= 2>/dev/null | awk '{{$1=$1;print}}'); \
+                    "s=$(LC_ALL=C TZ=UTC0 /bin/ps -p {pid} -o lstart= 2>/dev/null | awk '{{$1=$1;print}}'); \
                      if [ \"$s\" = {expected} ]; then kill -{signame} {pid}; \
                      else echo 'PID {pid} exited or was reused before signal; aborted' >&2; exit 1; fi"
                 )
@@ -541,11 +546,11 @@ impl Provider for ProcessesProvider {
 
     #[cfg(target_os = "macos")]
     fn refresh(&mut self) -> Result<()> {
-        let out = crate::caps::output_within(
-            std::process::Command::new("ps")
-                .args(["-axo", "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command="]),
-            Duration::from_secs(4),
-        )?;
+        let mut cmd = std::process::Command::new("/bin/ps");
+        cmd.env("LC_ALL", "C")
+            .env("TZ", "UTC0")
+            .args(["-axo", "pid=,ppid=,uid=,state=,pcpu=,rss=,lstart=,command="]);
+        let out = crate::caps::output_within(&mut cmd, Duration::from_secs(4))?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut procs = Vec::new();
         let mut parents = HashMap::new();
@@ -822,6 +827,11 @@ mod tests {
         assert_eq!(mem, 12345 * 1024);
         assert_eq!(lstart, "Sun Dec 13 10:15:22 2026");
         assert_ne!(st.start, 0);
+        // Non-C locale shapes (4/6/7 tokens) fail closed instead of shifting `comm`.
+        let ru_line = "  412 1 501 S 0.0 1000 четверг, 1 апреля 1976 г. 00:13:03 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow console";
+        assert!(parse_macos_ps_line(ru_line).is_none());
+        let he_line = "  412 1 501 S 0.0 1000 13 Dec 10:15 /bin/sleep";
+        assert!(parse_macos_ps_line(he_line).is_none());
     }
 
     #[test]

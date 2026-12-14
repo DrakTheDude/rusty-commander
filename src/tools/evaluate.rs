@@ -186,6 +186,14 @@ pub fn evaluate_with_mcp(
                 Some(p) => resolve_path(&p, &ctx.default_dir),
                 None => ctx.default_dir.clone(),
             };
+            if let Some(why) = sensitive_read_path_reason(&dir) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(dir.display().to_string()),
+                };
+            }
             let show_hidden = bool_arg("show_hidden", false);
             let limit = usize_arg("limit", 50, 1, MAX_LIST_ENTRIES);
             GateDecision::AllowReadOnly {
@@ -211,6 +219,14 @@ pub fn evaluate_with_mcp(
                 Some(p) => resolve_path(&p, &ctx.default_dir),
                 None => ctx.default_dir.clone(),
             };
+            if let Some(why) = sensitive_read_path_reason(&root) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(root.display().to_string()),
+                };
+            }
             let max_results = usize_arg("max_results", 50, 1, MAX_LIST_ENTRIES);
             GateDecision::AllowReadOnly {
                 tool_name: tool_name.into(),
@@ -575,6 +591,14 @@ pub fn evaluate_with_mcp(
                 };
             };
             let archive_path = resolve_path(&raw_p, &ctx.default_dir);
+            if let Some(why) = sensitive_read_path_reason(&archive_path) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            }
             let Some(kind) = crate::archive::detect_archive(&archive_path) else {
                 return GateDecision::Deny {
                     tool_name: tool_name.into(),
@@ -813,6 +837,14 @@ pub fn evaluate_with_mcp(
                     target_identity: Some(path.display().to_string()),
                 };
             }
+            if let Some(why) = sensitive_read_path_reason(&path) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(path.display().to_string()),
+                };
+            }
             let sym_meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(_) => {
@@ -1005,8 +1037,30 @@ pub fn evaluate_with_mcp(
                     target_identity: Some(destination.display().to_string()),
                 };
             }
+            if let Some(why) = sensitive_read_path_reason(&source) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(source.display().to_string()),
+                };
+            }
             let overwrite = bool_arg("overwrite", false);
             let src_sym = fs::symlink_metadata(&source).ok();
+            if src_sym
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "PRECONDITION_FAILED",
+                    reason: format!(
+                        "source `{}` is a symlink (refusing symlink source in copy_file)",
+                        source.display()
+                    ),
+                    target_identity: Some(source.display().to_string()),
+                };
+            }
             if src_sym
                 .as_ref()
                 .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -1130,6 +1184,14 @@ pub fn evaluate_with_mcp(
                 };
             };
             let source = resolve_path(&raw_src, &ctx.default_dir);
+            if let Some(why) = sensitive_read_path_reason(&source) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(source.display().to_string()),
+                };
+            }
             let src_meta = match fs::symlink_metadata(&source) {
                 Ok(m) => m,
                 Err(_) => {
@@ -1320,6 +1382,16 @@ pub fn evaluate_with_mcp(
                     tool_name: tool_name.into(),
                     code: "PROTECTED_TARGET",
                     reason: why,
+                    target_identity: Some(path.display().to_string()),
+                };
+            }
+            if bool_arg("use_trash", ctx.use_trash)
+                && let Some(why) = sensitive_read_path_reason(&path)
+            {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: format!("{why} (refusing Trash relocation of sensitive path)"),
                     target_identity: Some(path.display().to_string()),
                 };
             }
@@ -1561,6 +1633,14 @@ pub fn evaluate_with_mcp(
                 };
             };
             let archive_path = resolve_path(&raw_arch, &ctx.default_dir);
+            if let Some(why) = sensitive_read_path_reason(&archive_path) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(archive_path.display().to_string()),
+                };
+            }
             let Some(kind) = crate::archive::detect_archive(&archive_path) else {
                 return GateDecision::Deny {
                     tool_name: tool_name.into(),
@@ -1826,6 +1906,14 @@ pub fn evaluate_with_mcp(
                         target_identity: Some(p.display().to_string()),
                     };
                 }
+            }
+            if let Some(why) = sensitive_read_path_reason(&source) {
+                return GateDecision::Deny {
+                    tool_name: tool_name.into(),
+                    code: "SENSITIVE_PATH",
+                    reason: why,
+                    target_identity: Some(source.display().to_string()),
+                };
             }
             let overwrite = bool_arg("overwrite", false);
             let src_meta = match fs::symlink_metadata(&source) {

@@ -3363,7 +3363,10 @@ fn jobs_panel_and_durable_headline_bar_render_cleanly() {
         updated_epoch: durable_jobs::now_epoch(),
         finished_epoch: None,
         verdict: String::new(),
-        spec: DurableSpec::Copy { pairs: vec![] },
+        spec: DurableSpec::Copy {
+            pairs: vec![],
+            overwrite: false,
+        },
         log_path: None,
     };
     durable_jobs::save_atomic(&store.path().join("20261208-test-0001.json"), &dj).unwrap();

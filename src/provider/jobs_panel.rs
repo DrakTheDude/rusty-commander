@@ -174,7 +174,7 @@ impl Provider for JobsProvider {
             return Ok(Nav::Stay);
         };
         match &job.spec {
-            DurableSpec::Copy { pairs } | DurableSpec::Move { pairs } => {
+            DurableSpec::Copy { pairs, .. } | DurableSpec::Move { pairs, .. } => {
                 if let Some((_, dst)) = pairs.first() {
                     if dst.is_dir() {
                         return Ok(Nav::OpenFiles {
@@ -281,7 +281,7 @@ impl Provider for JobsProvider {
             rows.push(("Finished".into(), format_epoch(fin)));
         }
         match &job.spec {
-            DurableSpec::Copy { pairs } | DurableSpec::Move { pairs } => {
+            DurableSpec::Copy { pairs, .. } | DurableSpec::Move { pairs, .. } => {
                 if let Some((src, dst)) = pairs.first() {
                     rows.push(("Source".into(), sanitize(&src.display().to_string())));
                     rows.push(("Destination".into(), sanitize(&dst.display().to_string())));
@@ -377,7 +377,10 @@ mod tests {
             } else {
                 String::new()
             },
-            spec: DurableSpec::Copy { pairs: vec![] },
+            spec: DurableSpec::Copy {
+                pairs: vec![],
+                overwrite: false,
+            },
             log_path: log,
         }
     }

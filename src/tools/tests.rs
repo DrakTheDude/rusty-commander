@@ -1177,3 +1177,157 @@ fn security_hardening_protects_units_targets_app_config_secret_reads_and_bidi() 
     assert!(!clean.contains('\u{202E}'), "bidi RLO must be stripped: {clean:?}");
     assert!(clean.contains('?'), "bidi RLO replaced visibly: {clean:?}");
 }
+
+#[test]
+fn run2_security_regressions_cover_ancestor_merge_mac_aliases_and_sibling_tools() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = test_ctx(dir.path());
+
+    // K1 + Lead #5: Parent of app config/state dirs (~/.config, ~/.local/state) and legacy
+    // drax-commander dir are hard-denied for mutating tools.
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let d_cfg_parent = evaluate(
+            "m1",
+            "copy_directory",
+            &json!({
+                "source": stage.display().to_string(),
+                "destination": home.join(".config").display().to_string(),
+                "overwrite": true
+            })
+            .to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d_cfg_parent, GateDecision::Deny { code: "PROTECTED_TARGET", .. }),
+            "copy_directory into ~/.config must be hard-denied: {d_cfg_parent:?}"
+        );
+
+        let d_legacy = evaluate(
+            "m2",
+            "mkdir",
+            &json!({ "path": home.join(".config/drax-commander").display().to_string() })
+                .to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d_legacy, GateDecision::Deny { code: "PROTECTED_TARGET", .. }),
+            "legacy drax-commander dir must be hard-denied: {d_legacy:?}"
+        );
+
+        // Lead #1: macOS APFS firmlink spelling `/System/Volumes/Data/<HOME>/.ssh/id_ed25519`
+        // must be denied by sensitive_read_path_reason.
+        let firmlink = format!("/System/Volumes/Data{}/.ssh/id_ed25519", home.display());
+        let d_firm = evaluate("r_firm", "read_file", &json!({"path": firmlink}).to_string(), &ctx);
+        assert!(
+            matches!(d_firm, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "firmlink alias must be denied: {d_firm:?}"
+        );
+
+        // Lead #3: Trash dir is read-denied, and delete_path with use_trash=true on ~/.ssh is denied.
+        let trash_file = home.join(".local/share/Trash/files/id_ed25519");
+        let d_trash_read = evaluate(
+            "r_trash",
+            "read_file",
+            &json!({"path": trash_file.display().to_string()}).to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d_trash_read, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "XDG Trash must be read-denied: {d_trash_read:?}"
+        );
+        let d_trash_del = evaluate(
+            "d_trash",
+            "delete_path",
+            &json!({"path": "~/.ssh/id_ed25519", "use_trash": true}).to_string(),
+            &ctx,
+        );
+        assert!(
+            matches!(d_trash_del, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "trashing ~/.ssh must be denied: {d_trash_del:?}"
+        );
+    }
+
+    // Lead #19: macOS `/private/etc/sudoers` and `/private/etc/ssh/ssh_host_ed25519_key` denied.
+    for p in [
+        "/private/etc/sudoers",
+        "/private/etc/sudoers.d/local",
+        "/private/etc/ssh/ssh_host_ed25519_key",
+    ] {
+        let d = evaluate("r_priv", "read_file", &json!({"path": p}).to_string(), &ctx);
+        assert!(
+            matches!(d, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+            "{p} must be denied: {d:?}"
+        );
+    }
+
+    // K2 + K4: inspect_archive & edit_text_file enforce sensitive_read_path_reason before touching file.
+    let d_arch = evaluate(
+        "a1",
+        "inspect_archive",
+        &json!({"path": "~/.ssh/backup.tar"}).to_string(),
+        &ctx,
+    );
+    assert!(
+        matches!(d_arch, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+        "inspect_archive on ~/.ssh must be denied: {d_arch:?}"
+    );
+    let d_edit = evaluate(
+        "e1",
+        "edit_text_file",
+        &json!({"path": "~/.aws/credentials", "old_text": "AKIA", "new_text": "X"}).to_string(),
+        &ctx,
+    );
+    assert!(
+        matches!(d_edit, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+        "edit_text_file on ~/.aws/credentials must fail with SENSITIVE_PATH before matching: {d_edit:?}"
+    );
+
+    // K3: `.env` and shell history dotfiles at any depth are read-denied (`.env.example` allowed).
+    let env_file = dir.path().join(".env");
+    fs::write(&env_file, "SECRET=1\n").unwrap();
+    let d_env = evaluate(
+        "r_env",
+        "read_file",
+        &json!({"path": env_file.display().to_string()}).to_string(),
+        &ctx,
+    );
+    assert!(
+        matches!(d_env, GateDecision::Deny { code: "SENSITIVE_PATH", .. }),
+        ".env must be denied: {d_env:?}"
+    );
+    let env_ex = dir.path().join(".env.example");
+    fs::write(&env_ex, "SECRET=changeme\n").unwrap();
+    let d_ex = evaluate(
+        "r_ex",
+        "read_file",
+        &json!({"path": env_ex.display().to_string()}).to_string(),
+        &ctx,
+    );
+    assert!(
+        matches!(d_ex, GateDecision::AllowReadOnly { .. }),
+        ".env.example should stay readable: {d_ex:?}"
+    );
+
+    // Lead #14: copy_file refuses symlink sources at evaluation time.
+    let real_src = dir.path().join("real.txt");
+    fs::write(&real_src, "hello").unwrap();
+    let sym_src = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real_src, &sym_src).unwrap();
+    let d_sym = evaluate(
+        "c_sym",
+        "copy_file",
+        &json!({
+            "source": sym_src.display().to_string(),
+            "destination": dir.path().join("out.txt").display().to_string()
+        })
+        .to_string(),
+        &ctx,
+    );
+    assert!(
+        matches!(d_sym, GateDecision::Deny { code: "PRECONDITION_FAILED", .. }),
+        "copy_file must refuse symlink source: {d_sym:?}"
+    );
+}

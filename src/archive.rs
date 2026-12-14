@@ -73,9 +73,16 @@ pub struct ArchiveEntry {
     pub time: String,
 }
 
-/// Normalize an archive member path and reject `..` / null bytes (Zip-Slip protection).
+/// Reject archive member names that could be parsed as CLI flags (`-d...`) or glob patterns
+/// (`*`, `?`, `[`, `\`) by `bsdtar` / Info-ZIP `unzip` / BusyBox.
+fn has_unsafe_member_chars(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('-') || trimmed.contains(['*', '?', '[', '\\'])
+}
+
+/// Normalize an archive member path and reject `..`, null bytes, leading `-` flags, and glob chars.
 pub fn clean_member_path(raw: &str) -> Option<(String, bool)> {
-    if raw.contains('\0') {
+    if raw.contains('\0') || has_unsafe_member_chars(raw) {
         return None;
     }
     let is_dir_hint = raw.ends_with('/');
@@ -84,7 +91,7 @@ pub fn clean_member_path(raw: &str) -> Option<(String, bool)> {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "." {
+    if trimmed.is_empty() || trimmed == "." || trimmed.starts_with('-') {
         return None;
     }
     let mut parts = Vec::new();
@@ -392,6 +399,9 @@ fn read_member_bytes(
     match kind {
         ArchiveKind::Tar => tar_read(archive),
         ArchiveKind::Zip => {
+            if has_unsafe_member_chars(raw_member) || has_unsafe_member_chars(clean) {
+                bail!("refusing unsafe zip member name (flag/glob characters)");
+            }
             let mut cmd = Command::new("unzip");
             cmd.args(["-p"]).arg(archive).arg(raw_member).stdin(Stdio::null());
             let out = output_within(&mut cmd, ARCHIVE_TIMEOUT)?;
@@ -552,6 +562,9 @@ pub fn extract_member_to_dir(
             tar_extract_dir(archive, raw_member, &clean, dest_dir)?;
         }
         ArchiveKind::Zip => {
+            if has_unsafe_member_chars(raw_member) || has_unsafe_member_chars(&clean) {
+                bail!("refusing unsafe zip member name (flag/glob characters)");
+            }
             let mut cmd = Command::new("unzip");
             cmd.args(["-n", "-q"])
                 .arg(archive)
@@ -726,5 +739,19 @@ lrwxr-xr-x  0 runner staff       0 Dec 13  2025 sub/link -> hello world.txt
         assert_eq!(entries[1].path, "sub/hello world.txt");
         assert_eq!(entries[1].size, 12);
         assert_eq!(entries[2].path, "sub/link");
+    }
+
+    #[test]
+    fn rejects_flag_injection_and_glob_archive_member_names() {
+        assert!(clean_member_path("-dzzz").is_none());
+        assert!(clean_member_path("./-dzzz").is_none());
+        assert!(clean_member_path("a*").is_none());
+        assert!(clean_member_path("dir/file?.txt").is_none());
+        assert!(clean_member_path("c[12]").is_none());
+        assert!(clean_member_path(r"a\b").is_none());
+        assert_eq!(
+            clean_member_path("sub/hello world.txt"),
+            Some(("sub/hello world.txt".into(), false))
+        );
     }
 }

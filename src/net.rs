@@ -155,8 +155,7 @@ pub fn mounted(share: &Share, _uid: u32) -> Option<PathBuf> {
             return Some(m.point);
         }
     }
-    let vol = PathBuf::from("/Volumes").join(&share.share);
-    vol.is_dir().then_some(vol)
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

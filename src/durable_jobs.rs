@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{JobCtx, human_bytes};
-use crate::provider::files::{copy_into_place_part, measure};
+use crate::provider::files::{copy_into_place_part_checked, measure};
 use crate::provider::sanitize;
 
 static WORKER_SIGTERM: AtomicBool = AtomicBool::new(false);
@@ -60,9 +60,13 @@ impl DurableStatus {
 pub enum DurableSpec {
     Copy {
         pairs: Vec<(PathBuf, PathBuf)>,
+        #[serde(default)]
+        overwrite: bool,
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
+        #[serde(default)]
+        overwrite: bool,
     },
     Delete {
         roots: Vec<PathBuf>,
@@ -261,17 +265,21 @@ pub fn load_job(path: &Path) -> Result<DurableJob> {
 }
 
 /// Read a process start-time token to uniquely identify a process instance across PID reuse.
+/// Pins `LC_ALL=C` and `TZ=UTC0` so the token never varies across SSH/GUI locales or time zones.
 #[cfg(target_os = "macos")]
 fn read_pid_start_time(pid: u32) -> Option<String> {
-    let out = crate::caps::output_within(
-        Command::new("ps").args(["-p", &pid.to_string(), "-o", "lstart="]),
-        Duration::from_secs(2),
-    )
-    .ok()?;
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .args(["-p", &pid.to_string(), "-o", "lstart="]);
+    let out = crate::caps::output_within(&mut cmd, Duration::from_secs(2)).ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     (!s.is_empty()).then_some(s)
 }
 
@@ -399,9 +407,11 @@ pub fn spawn_detached(dir: &Path, label: impl Into<String>, spec: DurableSpec) -
     }
     let child = cmd.spawn().context("spawn durable job worker")?;
     let child_pid = child.id();
+    // Do NOT overwrite the on-disk JSON a second time here: the detached worker writes
+    // `Running` (and its own `pid` + `pid_start`) immediately on startup, so a late parent
+    // rewrite could clobber a fast worker's terminal `Done` record with a stale `Queued` copy.
     job.pid = Some(child_pid);
     job.pid_start = read_pid_start_time(child_pid);
-    let _ = save_atomic(&json_path, &job);
     Ok(job)
 }
 
@@ -599,7 +609,7 @@ pub fn run_worker(json_path: &Path) -> Result<()> {
 fn execute_spec(job: &DurableJob, ctx: &JobCtx) -> Result<String> {
     let started = Instant::now();
     match &job.spec {
-        DurableSpec::Copy { pairs } => {
+        DurableSpec::Copy { pairs, overwrite } => {
             let mut grand = 0u64;
             for (src, _) in pairs {
                 grand += measure(src, ctx)?;
@@ -608,7 +618,7 @@ fn execute_spec(job: &DurableJob, ctx: &JobCtx) -> Result<String> {
             let mut moved = 0u64;
             for (src, dst) in pairs {
                 ctx.check()?;
-                moved += copy_into_place_part(src, dst, ctx, moved, Some(grand))?;
+                moved += copy_into_place_part_checked(src, dst, ctx, moved, Some(grand), *overwrite)?;
             }
             let elapsed = started.elapsed().as_secs_f64();
             let rate = if elapsed >= 0.5 && moved > 0 {
@@ -631,12 +641,28 @@ fn execute_spec(job: &DurableJob, ctx: &JobCtx) -> Result<String> {
                 ))
             }
         }
-        DurableSpec::Move { pairs } => {
+        DurableSpec::Move { pairs, overwrite } => {
             // Try instant same-filesystem rename first; only measure and copy EXDEV pairs.
             let mut cross_fs: Vec<(&PathBuf, &PathBuf)> = Vec::new();
             for (src, dst) in pairs {
                 ctx.check()?;
-                match fs::rename(src, dst) {
+                if !*overwrite && fs::symlink_metadata(dst).is_ok() {
+                    bail!("move {} → {}: destination already exists", src.display(), dst.display());
+                }
+                let ren_res = if *overwrite {
+                    fs::rename(src, dst)
+                } else {
+                    let is_dir = fs::symlink_metadata(src)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_dir {
+                        fs::rename(src, dst)
+                    } else {
+                        // Atomic no-overwrite move on same filesystem: fails with EEXIST if `dst` appeared.
+                        fs::hard_link(src, dst).and_then(|()| fs::remove_file(src))
+                    }
+                };
+                match ren_res {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EXDEV) => cross_fs.push((src, dst)),
                     Err(err) => {
@@ -657,7 +683,8 @@ fn execute_spec(job: &DurableJob, ctx: &JobCtx) -> Result<String> {
                     let is_dir = fs::symlink_metadata(src)
                         .map(|m| m.is_dir() && !m.file_type().is_symlink())
                         .unwrap_or(false);
-                    moved += copy_into_place_part(src, dst, ctx, moved, Some(grand))?;
+                    moved +=
+                        copy_into_place_part_checked(src, dst, ctx, moved, Some(grand), *overwrite)?;
                     if is_dir {
                         fs::remove_dir_all(src)
                             .with_context(|| format!("remove original {}", src.display()))?;
@@ -942,6 +969,7 @@ mod tests {
             verdict: String::new(),
             spec: DurableSpec::Copy {
                 pairs: vec![(src.clone(), dst.clone())],
+                overwrite: false,
             },
             log_path: None,
         };
@@ -1021,6 +1049,7 @@ mod tests {
             verdict: String::new(),
             spec: DurableSpec::Copy {
                 pairs: vec![(src, dst.clone())],
+                overwrite: false,
             },
             log_path: None,
         };
@@ -1104,5 +1133,47 @@ mod tests {
         fs::write(&jp, serde_json::to_vec(&crafted).unwrap()).unwrap();
         let loaded = load_job(&jp).unwrap();
         assert_eq!(loaded.log_path, Some(job_log_path(dir.path(), "good-1")));
+    }
+
+    #[test]
+    fn durable_copy_and_move_refuse_overwrite_when_flag_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_dir = dir.path().join("jobs");
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        fs::write(&src, "new-content").unwrap();
+        fs::write(&dst, "precious-existing").unwrap();
+
+        let job = DurableJob {
+            id: "no-clobber-1".into(),
+            label: "copy".into(),
+            kind: "copy".into(),
+            status: DurableStatus::Queued,
+            pid: None,
+            pid_start: None,
+            done: 0,
+            total: None,
+            unit: "bytes".into(),
+            rate_bps: None,
+            started_epoch: now_epoch(),
+            updated_epoch: now_epoch(),
+            finished_epoch: None,
+            verdict: String::new(),
+            spec: DurableSpec::Copy {
+                pairs: vec![(src.clone(), dst.clone())],
+                overwrite: false,
+            },
+            log_path: None,
+        };
+        let jp = job_json_path(&jobs_dir, &job.id);
+        save_atomic(&jp, &job).unwrap();
+        run_worker(&jp).unwrap();
+        let after = load_job(&jp).unwrap();
+        assert_eq!(after.status, DurableStatus::Failed);
+        assert_eq!(
+            fs::read_to_string(&dst).unwrap(),
+            "precious-existing",
+            "existing destination must not be overwritten when overwrite=false"
+        );
     }
 }
