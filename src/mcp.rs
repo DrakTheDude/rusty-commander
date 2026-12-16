@@ -10,7 +10,7 @@
 //!   All external tools are namespaced as `mcp__<server>__<tool>` and are **gated by default**
 //!   through Rusty's ephemeral 60 s approval modal unless explicitly marked read-only by the user.
 //! - **Server (`--mcp-server`):** Speaks MCP JSON-RPC 2.0 over stdin/stdout exposing **only**
-//!   Rusty's 17 read-only Linux diagnostic tools (mutating tools are never advertised or runnable
+//!   Rusty's 20 read-only diagnostic tools (mutating tools are never advertised or runnable
 //!   headless without a human TUI approval gate).
 
 use std::collections::BTreeMap;
@@ -630,7 +630,7 @@ impl McpRegistry {
 // Read-Only MCP Server (`rusty-commander --mcp-server`)
 // ---------------------------------------------------------------------------
 
-/// Build MCP `tools/list` entries for ONLY Rusty's 17 read-only diagnostic tools.
+/// Build MCP `tools/list` entries for ONLY Rusty's 20 read-only diagnostic tools.
 pub fn readonly_mcp_tool_list() -> Vec<Value> {
     tools::tool_schemas_ref()
         .iter()
@@ -664,27 +664,71 @@ pub fn readonly_mcp_tool_list() -> Vec<Value> {
 }
 
 /// Handle one JSON-RPC 2.0 line for `rusty-commander --mcp-server`.
-/// Returns `None` for notifications (no response required).
+/// Returns `None` for valid notifications (no response required).
 pub fn handle_server_request(line: &str, ctx: &WorkspaceCtx) -> Option<String> {
+    let err_resp = |id: Value, code: i64, msg: String| -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": msg }
+        })
+        .to_string()
+    };
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => {
-            return Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })
-                .to_string(),
-            );
+        Err(e) => return Some(err_resp(Value::Null, -32700, format!("Parse error: {e}"))),
+    };
+    // JSON-RPC 2.0 requires a JSON object (`[]`, scalars, or `null` are Invalid Request).
+    let Some(obj) = req.as_object() else {
+        return Some(err_resp(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON-RPC 2.0 request object".into(),
+        ));
+    };
+    let resp_id = match obj.get("id") {
+        Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
+        Some(_) => {
+            return Some(err_resp(
+                Value::Null,
+                -32600,
+                "Invalid Request: `id` must be string, number, or null".into(),
+            ));
+        }
+        None => Value::Null,
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(err_resp(
+            resp_id,
+            -32600,
+            "Invalid Request: `jsonrpc` must be \"2.0\"".into(),
+        ));
+    }
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return Some(err_resp(
+            resp_id,
+            -32600,
+            "Invalid Request: `method` must be a non-empty string".into(),
+        ));
+    };
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(err_resp(
+                resp_id,
+                -32602,
+                "Invalid params: `params` must be an object".into(),
+            ));
         }
     };
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let id = req.get("id").cloned();
 
-    // JSON-RPC notifications (no `id`) expect no response.
-    let id = id?;
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    // Valid JSON-RPC 2.0 notifications (no `id` member) expect no response.
+    let id = obj.get("id")?.clone();
 
     let resp = match method {
         "initialize" => json!({
@@ -714,11 +758,28 @@ pub fn handle_server_request(line: &str, ctx: &WorkspaceCtx) -> Option<String> {
             }
         }),
         "tools/call" => {
-            let tool_name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let args_val = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(tool_name) = params
+                .get("name")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(err_resp(
+                    id,
+                    -32602,
+                    "Invalid params: `tools/call` requires a non-empty string `name`".into(),
+                ));
+            };
+            let args_val = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(err_resp(
+                        id,
+                        -32602,
+                        "Invalid params: `arguments` must be an object".into(),
+                    ));
+                }
+            };
             let raw_args = args_val.to_string();
             let result = match tools::evaluate("mcp-srv", tool_name, &raw_args, ctx) {
                 GateDecision::AllowReadOnly { plan, .. } => {
@@ -780,11 +841,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 /// Entry point for `rusty-commander --mcp-server`: serve read-only tools over stdio JSON-RPC 2.0.
 pub fn run_mcp_server() -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    let host = std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "linux".into());
+    let host = crate::ticker::hostname();
     let ctx = WorkspaceCtx {
         host,
         default_dir: cwd.clone(),
@@ -857,7 +914,7 @@ mod tests {
             .is_none()
         );
 
-        // 3. tools/list returns ONLY the 17 read-only tools — never mutating tools
+        // 3. tools/list returns ONLY the 20 read-only tools — never mutating tools
         let list_raw = handle_server_request(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
             &ctx,
@@ -866,6 +923,35 @@ mod tests {
         let list: Value = serde_json::from_str(&list_raw).unwrap();
         let tools_arr = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools_arr.len(), 20);
+        let listed_names: HashSet<&str> = tools_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let expected_names: HashSet<&str> = [
+            "get_workspace_context",
+            "list_files",
+            "find_files",
+            "search_file_content",
+            "read_file",
+            "get_system_summary",
+            "list_processes",
+            "get_disk_usage",
+            "get_service_status",
+            "tail_service_logs",
+            "list_containers",
+            "tail_container_logs",
+            "get_gpu_status",
+            "get_llm_status",
+            "get_network_interfaces",
+            "list_listening_ports",
+            "list_k8s_workloads",
+            "tail_k8s_pod_logs",
+            "list_durable_jobs",
+            "inspect_archive",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(listed_names, expected_names);
         for t in tools_arr {
             let name = t["name"].as_str().unwrap();
             assert_eq!(
@@ -874,6 +960,31 @@ mod tests {
                 "mutating tool leaked into --mcp-server: {name}"
             );
             assert_eq!(t["annotations"]["readOnlyHint"], true);
+        }
+
+        // 3b. JSON-RPC 2.0 conformance (-32600 Invalid Request & -32602 Invalid params)
+        for bad in [
+            "[]",
+            "42",
+            "\"hello\"",
+            "null",
+            r#"{"jsonrpc":"1.0","id":10,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":11}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":123}"#,
+            r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+        ] {
+            let raw = handle_server_request(bad, &ctx).expect("must reply with -32600");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["error"]["code"], -32600, "for {bad}: {v}");
+        }
+        for bad_params in [
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/list","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"read_file","arguments":"bad"}}"#,
+        ] {
+            let raw = handle_server_request(bad_params, &ctx).expect("must reply with -32602");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["error"]["code"], -32602, "for {bad_params}: {v}");
         }
 
         // 4. tools/call on read_file works cleanly

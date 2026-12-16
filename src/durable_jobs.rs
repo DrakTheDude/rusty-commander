@@ -480,13 +480,34 @@ pub fn clear_finished(dir: &Path) -> usize {
 }
 
 /// Tail the last `max_lines` of a durable job's log (if any).
+/// Opens with `O_NOFOLLOW | O_NONBLOCK` and verifies `is_file()` so a symlinked or special log
+/// path inside the state directory can never disclose an arbitrary file or block the TUI/MCP server.
 pub fn tail_log(job: &DurableJob, max_lines: usize) -> Vec<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
     let Some(p) = &job.log_path else {
         return Vec::new();
     };
-    let Ok(raw) = fs::read_to_string(p) else {
+    let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+    else {
         return Vec::new();
     };
+    let Ok(meta) = f.metadata() else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(MAX_LOG_READ_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
     let lines: Vec<String> = raw.lines().map(sanitize).collect();
     if lines.len() <= max_lines {
         lines
@@ -1133,6 +1154,15 @@ mod tests {
         fs::write(&jp, serde_json::to_vec(&crafted).unwrap()).unwrap();
         let loaded = load_job(&jp).unwrap();
         assert_eq!(loaded.log_path, Some(job_log_path(dir.path(), "good-1")));
+
+        // A symlinked `<id>.log` pointing outside the state dir must never be tailed.
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "TOP-SECRET-LINE\n").unwrap();
+        std::os::unix::fs::symlink(&secret, job_log_path(dir.path(), "good-1")).unwrap();
+        assert!(
+            tail_log(&loaded, 20).is_empty(),
+            "tail_log must refuse symlinks via O_NOFOLLOW"
+        );
     }
 
     #[test]
