@@ -40,7 +40,7 @@ pub use clipboard::{osc52_sequence, write_system_clipboard};
 #[cfg(test)]
 pub use clipboard::encode_base64;
 pub use panel::Panel;
-pub use popup::Popup;
+pub use popup::{Popup, SearchDialog, SearchField};
 
 
 /// A destructive verb pressed once. Any other key, or a cursor move, disarms it.
@@ -94,6 +94,8 @@ pub struct Hit {
     pub settings_rows: Option<Rect>,
     /// A list popup's rows (F2 sources, Alt+F8 history) and the entry its first row shows.
     pub popup_list: Option<(Rect, usize)>,
+    /// The rows of the Search options dialog, when open.
+    pub search_rows: Option<Rect>,
     /// The × close button at the top right.
     pub close: Rect,
     /// How far F1 Help can scroll on this screen (0: it fits).
@@ -191,6 +193,8 @@ pub struct App {
     pub host: String,
     /// Stashed Agent provider so switching a panel away via F2 and back preserves the chat.
     saved_agent: Option<Box<dyn Provider>>,
+    /// Last Search specification used in this session (reused to preserve mode/flags on Ctrl+F).
+    last_search: Option<crate::provider::find::SearchSpec>,
 }
 
 pub(super) fn home() -> PathBuf {
@@ -255,6 +259,7 @@ impl App {
             quit_armed: false,
             host: crate::ticker::hostname(),
             saved_agent: None,
+            last_search: None,
         };
         app.apply_config();
         if let Some(why) = broken {
@@ -317,10 +322,7 @@ impl App {
                 let path = p.provider.current_dir()?.join(&item.name);
                 path.is_file().then_some(path)
             }),
-            Source::Find => {
-                let path = PathBuf::from(&item.key);
-                path.is_file().then_some(path)
-            }
+            Source::Find => p.provider.viewable_path(p.cursor),
             _ => p.provider.viewable_path(p.cursor),
         }
     }
@@ -615,19 +617,30 @@ impl App {
     }
 
     pub(super) fn ask_find(&mut self) {
-        if self.panels[self.active].provider.current_dir().is_none() {
-            self.error(anyhow::anyhow!(
-                "Find searches a folder: open Files here first (F2)"
-            ));
-            return;
-        }
-        self.clear_cmdline();
-        self.prompt = Some(PendingPrompt {
-            side: self.active,
-            item: None,
-            key: FIND_PROMPT,
-            label: "Find (part of a name, or *.rs): ",
-        });
+        self.open_search_dialog();
+    }
+
+    /// Open the interactive Search options dialog pre-filled with the active folder & last flags.
+    pub(super) fn open_search_dialog(&mut self) {
+        let side = self.active;
+        let spec = if let Some(existing) = self.panels[side].provider.search_spec() {
+            existing
+        } else {
+            let dir = self.panels[side]
+                .provider
+                .current_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.panels[side].last_dir.clone());
+            let mut s = self
+                .last_search
+                .clone()
+                .unwrap_or_else(|| crate::provider::find::SearchSpec::new(dir.clone()));
+            s.root = dir;
+            s.query.clear();
+            s
+        };
+        self.cancel_prompt();
+        self.popup = Some(Popup::Search(popup::SearchDialog::new(side, spec)));
     }
 
     pub(super) fn ask_chmod(&mut self) {
@@ -752,6 +765,14 @@ impl App {
                     "{kind} {}",
                     crate::provider::sanitize(&full.display().to_string())
                 )
+            } else if src == Source::Find
+                && let Some(loc) = p.provider.search_location(p.cursor)
+            {
+                let path_s = crate::provider::sanitize(&loc.path.display().to_string());
+                match loc.line {
+                    Some(ln) => format!("file {path_s}:{ln}"),
+                    None => format!("file {path_s}"),
+                }
             } else {
                 let mut facts: Vec<String> = p
                     .provider
@@ -801,26 +822,40 @@ impl App {
 
     /// Replace the panel with live results and start the walk.
     pub(super) fn start_find(&mut self, side: usize, pattern: &str) {
-        let Some(root) = self.panels[side]
+        let root = self.panels[side]
             .provider
             .current_dir()
             .map(Path::to_path_buf)
-        else {
-            return;
-        };
-        match FindProvider::start(root.clone(), pattern.to_string()) {
-            Ok((mut provider, job)) => {
-                provider.configure(&self.config);
-                let panel = &mut self.panels[side];
-                panel.last_dir = root;
-                panel.provider = Box::new(provider);
-                panel.cursor = 0;
-                panel.state = TableState::default();
-                panel.new_listing();
-                self.jobs.spawn(side, job);
-            }
-            Err(e) => self.error(e),
+            .unwrap_or_else(|| self.panels[side].last_dir.clone());
+        let mut spec = crate::provider::find::SearchSpec::new(root);
+        spec.query = pattern.to_string();
+        spec.mode = crate::provider::find::SearchMode::Name;
+        if let Err(e) = self.try_start_search(side, spec) {
+            self.error(e);
         }
+    }
+
+    /// Validate `spec`, replace `panels[side]` with a live `FindProvider`, and spawn its job.
+    pub(super) fn try_start_search(
+        &mut self,
+        side: usize,
+        spec: crate::provider::find::SearchSpec,
+    ) -> Result<()> {
+        let root = spec.root.clone();
+        let (mut provider, job) = FindProvider::start_spec(spec.clone())?;
+        provider.configure(&self.config);
+        self.last_search = Some(spec);
+        let panel = &mut self.panels[side];
+        panel.last_dir = root;
+        let old = std::mem::replace(&mut panel.provider, Box::new(provider));
+        if old.source() == Source::Agent {
+            self.saved_agent = Some(old);
+        }
+        panel.cursor = 0;
+        panel.state = TableState::default();
+        panel.new_listing();
+        self.jobs.spawn(side, job);
+        Ok(())
     }
 
     /// Put Files in this panel at `dir`, cursor on `select`.
@@ -1039,6 +1074,25 @@ impl App {
     /// F3, owned by the shell: syntax-highlighted file viewer on regular files,
     /// otherwise the provider's cheap details plus the expensive extras.
     pub(super) fn show_info(&mut self) {
+        if let Some(loc) = self.panels[self.active]
+            .provider
+            .search_location(self.panels[self.active].cursor)
+        {
+            let p = &self.panels[self.active];
+            let rows = p.provider.details(p.cursor);
+            let q = (!loc.query.is_empty()).then_some(loc.query.as_str());
+            let fv = crate::viewer::FileView::open_at_line(
+                loc.path,
+                rows,
+                loc.line,
+                q,
+                loc.regex,
+                loc.case_sensitive,
+                loc.whole_word,
+            );
+            self.popup = Some(Popup::FileView(Box::new(fv)));
+            return;
+        }
         if let Some(path) = self.selected_file_path() {
             let p = &self.panels[self.active];
             let rows = p.provider.details(p.cursor);
@@ -1197,6 +1251,7 @@ impl App {
                     ));
                 }
             }
+            Outcome::OpenSearch => self.open_search_dialog(),
         }
     }
 
@@ -1394,7 +1449,7 @@ impl App {
                 .saved_agent
                 .take()
                 .unwrap_or_else(|| Box::new(AgentProvider::new(&self.config))),
-            Source::Find => anyhow::bail!("Find opens with Ctrl+F in a Files panel"),
+            Source::Find => Box::new(FindProvider::empty(panel.last_dir.clone())),
         };
         let mut provider = provider;
         if provider.configure(&self.config) {

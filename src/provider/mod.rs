@@ -38,12 +38,12 @@ pub enum Source {
     Processes,
     Performance,
     Agent,
-    /// Ctrl+F results. Not in `ALL`: it is reached by searching, not chosen from F2.
+    /// Search panel (`Ctrl+F` or `F2 → Search`).
     Find,
 }
 
 impl Source {
-    pub const ALL: [Source; 10] = [
+    pub const ALL: [Source; 11] = [
         Source::Agent,
         Source::Apps,
         Source::Containers,
@@ -53,6 +53,7 @@ impl Source {
         Source::Network,
         Source::Performance,
         Source::Processes,
+        Source::Find,
         Source::Services,
     ];
 
@@ -78,7 +79,7 @@ impl Source {
             Source::Processes => "Processes",
             Source::Performance => "Performance",
             Source::Agent => "Agent",
-            Source::Find => "Find",
+            Source::Find => "Search",
         }
     }
 }
@@ -223,6 +224,8 @@ pub enum Outcome {
     },
     /// Open or mount a network share (`\\server\share` or `smb://...`).
     OpenShare(String),
+    /// Open the Search options dialog pre-filled with the active panel's search spec.
+    OpenSearch,
 }
 
 /// A history to draw in the details pane (Detail layout), oldest sample first.
@@ -347,6 +350,21 @@ pub trait Provider {
         None
     }
 
+    /// Rich syntax-highlighted context preview for `Source::Find` (`Search`) in `F9` Detail.
+    fn search_detail(&self, _idx: usize) -> Option<crate::provider::find::SearchDetailView> {
+        None
+    }
+
+    /// Selected hit location (file + optional 1-based line + query) for `F3 View` / `Ctrl+A`.
+    fn search_location(&self, _idx: usize) -> Option<crate::provider::find::SearchLocation> {
+        None
+    }
+
+    /// Active search specification (used to pre-populate the `Ctrl+F` / `F7` Search dialog).
+    fn search_spec(&self) -> Option<crate::provider::find::SearchSpec> {
+        None
+    }
+
     /// Submit a user prompt to an `Agent` panel with live workspace context.
     fn chat_submit(&mut self, _text: &str, _ctx: crate::tools::WorkspaceCtx) -> Result<()> {
         anyhow::bail!("{} is not a chat panel", self.source().label())
@@ -435,6 +453,11 @@ pub fn fingerprint(p: &Path) -> Option<(std::time::SystemTime, u64)> {
 /// from the file afterwards, not from the editor's exit code: quitting without saving is
 /// "unchanged", not "saved".
 pub fn edit_in_terminal(editor: &str, path: &Path) -> TerminalRun {
+    edit_in_terminal_at_line(editor, path, None)
+}
+
+/// Open `path` in `editor`, jumping directly to 1-based `line` when the editor supports it.
+pub fn edit_in_terminal_at_line(editor: &str, path: &Path, line: Option<usize>) -> TerminalRun {
     let name = sanitize(&path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -448,12 +471,34 @@ pub fn edit_in_terminal(editor: &str, path: &Path) -> TerminalRun {
         _ => Ok(format!("{name} unchanged")),
     });
     let cwd = path.parent().unwrap_or(Path::new("/"));
-    TerminalRun::new(
-        format!("{editor} {}", shell_quote(&path.display().to_string())),
-        cwd,
-    )
-    .verify(verify)
-    .full_screen()
+    let path_str = path.display().to_string();
+    let cmd = match line.filter(|&l| l > 0) {
+        Some(ln) => {
+            let bin = editor
+                .split_whitespace()
+                .next()
+                .and_then(|s| Path::new(s).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            match bin {
+                "nano" | "vim" | "nvim" | "vi" | "emacs" | "joe" | "mcedit" | "jed" | "less" => {
+                    format!("{editor} +{ln} {}", shell_quote(&path_str))
+                }
+                "hx" | "helix" | "micro" | "subl" => {
+                    format!("{editor} {}", shell_quote(&format!("{path_str}:{ln}")))
+                }
+                "code" | "codium" | "cursor" => {
+                    format!(
+                        "{editor} --goto {}",
+                        shell_quote(&format!("{path_str}:{ln}"))
+                    )
+                }
+                _ => format!("{editor} {}", shell_quote(&path_str)),
+            }
+        }
+        None => format!("{editor} {}", shell_quote(&path_str)),
+    };
+    TerminalRun::new(cmd, cwd).verify(verify).full_screen()
 }
 
 /// The editor command the settings resolve to; providers keep a copy via `configure`.

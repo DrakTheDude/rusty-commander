@@ -129,6 +129,20 @@ impl App {
             }
             return;
         }
+        // Inside Search options dialog: click selects a field; clicking a toggle row flips it.
+        if let Some(rows) = self.hit.search_rows
+            && rows.contains(at)
+            && let Some(Popup::Search(dlg)) = &mut self.popup
+        {
+            let i = (m.row - rows.y) as usize;
+            if i < super::popup::SearchField::ALL.len() {
+                dlg.select_row(i);
+                if !dlg.field().is_text() {
+                    dlg.step_toggle(1);
+                }
+            }
+            return;
+        }
         // Inside Settings: a click selects a setting, a double click changes it (as Enter).
         if let Some(rows) = self.hit.settings_rows
             && rows.contains(at)

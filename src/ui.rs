@@ -130,9 +130,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hit.keybar = keys;
 
     let mut settings_rows = None;
+    let mut search_rows = None;
     let mut list_rows = None;
     match &app.popup {
         Some(Popup::Settings(st)) => settings_rows = Some(draw_settings(f, app, st)),
+        Some(Popup::Search(dlg)) => search_rows = Some(draw_search_dialog(f, app, dlg)),
         Some(Popup::Transfer(tr)) => draw_transfer(f, tr, &theme),
         Some(Popup::FileView(fv)) => {
             let mut max_scroll = 0;
@@ -157,6 +159,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         None => {}
     }
     app.hit.settings_rows = settings_rows;
+    app.hit.search_rows = search_rows;
     app.hit.popup_list = list_rows;
     if app.theme.ascii {
         sanitize_ascii_buffer(f.buffer_mut());
@@ -1369,6 +1372,10 @@ fn draw_details(f: &mut Frame, area: Rect, panel: &Panel, t: &Theme) {
         draw_agent_details(f, area, &detail, t);
         return;
     }
+    if let Some(detail) = p.search_detail(panel.cursor) {
+        draw_search_details(f, area, &detail, t);
+        return;
+    }
     if !panel.has_selection() {
         f.render_widget(frame(t, "Details".into(), false), area);
         return;
@@ -1420,6 +1427,141 @@ fn draw_details(f: &mut Frame, area: Rect, panel: &Panel, t: &Theme) {
     f.render_widget(Paragraph::new(lines), facts);
     f.render_widget(Paragraph::new(bar_lines), bars);
     draw_graph(f, chart, &graph, t);
+}
+
+/// F9 Detail pane for `Source::Find` (`Search`): metadata + syntax-highlighted match context.
+fn draw_search_details(
+    f: &mut Frame,
+    area: Rect,
+    d: &crate::provider::find::SearchDetailView,
+    t: &Theme,
+) {
+    use crate::highlight::{Lang, highlight_line};
+
+    let block = frame(t, fit_title(d.title.clone(), area.width), false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let kw = d
+        .meta
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line<'static>> = d
+        .meta
+        .iter()
+        .map(|(k, v)| {
+            let max_v = (inner.width as usize).saturating_sub(kw + 3).max(8);
+            let val: String = if v.chars().count() > max_v {
+                v.chars()
+                    .take(max_v.saturating_sub(1))
+                    .chain(['…'])
+                    .collect()
+            } else {
+                v.clone()
+            };
+            Line::from(vec![
+                Span::styled(format!(" {k:<kw$}  "), t.label),
+                Span::styled(val, t.panel),
+            ])
+        })
+        .collect();
+
+    lines.push(Line::raw(""));
+    let rule = if t.ascii { "-" } else { "─" };
+    let head = format!(" {rule}{rule} {} ", d.preview_heading);
+    let tail_len = (inner.width as usize).saturating_sub(head.chars().count());
+    lines.push(Line::from(vec![
+        Span::styled(head, t.border_active),
+        Span::styled(rule.repeat(tail_len), t.border),
+    ]));
+
+    let lang = Lang::detect(Some(&d.lang_hint), d.preview.first().map(|p| p.text.as_str()));
+    let num_w = d
+        .preview
+        .iter()
+        .map(|p| p.line_no)
+        .max()
+        .unwrap_or(1)
+        .to_string()
+        .len()
+        .max(3);
+    let sep = if t.ascii { "|" } else { "│" };
+    let arrow = if t.ascii { ">" } else { "›" };
+    let gutter_w = 2 + num_w + 3; // "› 123 │ "
+    let code_w = (inner.width as usize).saturating_sub(gutter_w).max(8);
+
+    let max_preview_rows = (inner.height as usize)
+        .saturating_sub(lines.len() + 2)
+        .max(1);
+
+    for pl in d.preview.iter().take(max_preview_rows) {
+        let mark = if pl.is_match { arrow } else { " " };
+        let gutter_style = if pl.is_match { t.title_active } else { t.dim };
+        let gutter = format!("{mark} {:>w$} {sep} ", pl.line_no, w = num_w);
+        let mut spans = vec![Span::styled(gutter, gutter_style)];
+
+        if !pl.spans.is_empty() {
+            // Render matched line with explicit highlight on matched byte spans so hits pop.
+            let mut shown = 0usize;
+            let mut pos = 0usize;
+            for &(s, e) in &pl.spans {
+                let s = s.min(pl.text.len());
+                let e = e.min(pl.text.len());
+                if s > pos && shown < code_w {
+                    let seg: String = pl.text[pos..s]
+                        .chars()
+                        .take(code_w.saturating_sub(shown))
+                        .collect();
+                    shown += seg.chars().count();
+                    spans.extend(highlight_line(&seg, lang, t.panel, t));
+                }
+                if e > s && shown < code_w {
+                    let seg: String = pl.text[s..e]
+                        .chars()
+                        .take(code_w.saturating_sub(shown))
+                        .collect();
+                    shown += seg.chars().count();
+                    spans.push(Span::styled(seg, t.title_active));
+                }
+                pos = e;
+            }
+            if pos < pl.text.len() && shown < code_w {
+                let seg: String = pl.text[pos..]
+                    .chars()
+                    .take(code_w.saturating_sub(shown))
+                    .collect();
+                spans.extend(highlight_line(&seg, lang, t.panel, t));
+            }
+        } else {
+            let clipped: String = if pl.text.chars().count() > code_w {
+                pl.text
+                    .chars()
+                    .take(code_w.saturating_sub(1))
+                    .chain(['…'])
+                    .collect()
+            } else {
+                pl.text.clone()
+            };
+            spans.extend(highlight_line(&clipped, lang, t.panel, t));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    if let Some(note) = &d.note {
+        lines.push(Line::styled(format!(" {note}"), t.dim));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " F3 View at line · F4 Edit at line · F5 Group · F7 New",
+        t.dim,
+    ));
+
+    f.render_widget(Paragraph::new(lines).style(t.panel), inner);
 }
 
 /// F9 Detail cockpit for `Source::Agent`: session telemetry, live GPU/VRAM/context gauges,
@@ -2229,6 +2371,133 @@ fn tilde(s: &str) -> String {
     }
 }
 
+/// Returns where the Search options rows landed (one line each), for mouse hits.
+fn draw_search_dialog(
+    f: &mut Frame,
+    app: &App,
+    dlg: &crate::app::SearchDialog,
+) -> Rect {
+    use crate::app::SearchField;
+    let t = &app.theme;
+    let lw = SearchField::ALL
+        .iter()
+        .map(|fld| fld.label().len())
+        .max()
+        .unwrap_or(0);
+    let max_val_w = (f.area().width as usize).saturating_sub(lw + 14).clamp(24, 56);
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, &field) in SearchField::ALL.iter().enumerate() {
+        let selected = i == dlg.selected;
+        let marker = if selected {
+            if t.ascii { ">" } else { "›" }
+        } else {
+            " "
+        };
+        let raw_val = dlg.value_display(field);
+        // Keep the active Folder row un-abbreviated so the editing cursor lines up 1:1 with text.
+        let disp = if field == SearchField::Folder && !selected {
+            tilde(&raw_val)
+        } else {
+            raw_val
+        };
+        let disp = crate::provider::sanitize(&disp);
+        if selected && field.is_text() {
+            let chars: Vec<char> = disp.chars().collect();
+            let cur = dlg.cursor.min(chars.len());
+            // Window long text smoothly around the active cursor position.
+            let win = max_val_w.max(12);
+            let start = (cur + 1).saturating_sub(win);
+            let end = (start + win).min(chars.len());
+            let rel_cur = cur.saturating_sub(start);
+            let vis: Vec<char> = chars[start..end].to_vec();
+            let prefix = if start > 0 { "…" } else { "" };
+            let suffix = if end < chars.len() { "…" } else { "" };
+            let before: String = vis[..rel_cur.min(vis.len())].iter().collect();
+            let (at_cur, after): (String, String) = if rel_cur < vis.len() {
+                (
+                    vis[rel_cur].to_string(),
+                    vis[rel_cur + 1..].iter().collect(),
+                )
+            } else {
+                (" ".into(), String::new())
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} {:<lw$}  ", field.label()), t.cursor),
+                Span::styled(format!("{prefix}{before}"), t.cursor),
+                Span::styled(
+                    at_cur,
+                    t.cursor.add_modifier(ratatui::style::Modifier::REVERSED),
+                ),
+                Span::styled(format!("{after}{suffix} "), t.cursor),
+            ]));
+        } else {
+            let clipped: String = if disp.chars().count() > max_val_w {
+                let skip = disp.chars().count().saturating_sub(max_val_w - 1);
+                std::iter::once('…').chain(disp.chars().skip(skip)).collect()
+            } else {
+                disp
+            };
+            if selected {
+                lines.push(Line::styled(
+                    format!(" {marker} {:<lw$}  {clipped} ", field.label()),
+                    t.cursor,
+                ));
+            } else if clipped.is_empty() && field.is_text() {
+                let placeholder = match field {
+                    SearchField::Query => "(type text, *.glob, or regex)",
+                    SearchField::FileGlob => "(all files, or e.g. *.rs, *.yaml)",
+                    SearchField::Folder => "(current folder)",
+                    _ => "",
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {marker} {:<lw$}  ", field.label()), t.popup_label),
+                    Span::styled(format!("{placeholder} "), t.popup_dim),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {marker} {:<lw$}  ", field.label()), t.popup_label),
+                    Span::raw(format!("{clipped} ")),
+                ]));
+            }
+        }
+    }
+    let sel = dlg.field();
+    let body_w = lines.iter().map(Line::width).max().unwrap_or(48);
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("   {}", sel.hint()), t.popup_label));
+    lines.push(Line::styled(
+        "   Enter search · ↑ ↓ / Tab field · ← → / Space toggle · Esc close",
+        t.popup_dim,
+    ));
+    if let Some(err) = &dlg.error {
+        lines.push(Line::styled(
+            format!("   ✗ {}", crate::provider::sanitize(err)),
+            t.popup_bad,
+        ));
+    }
+    let hint_w = SearchField::ALL
+        .iter()
+        .map(|fld| fld.hint().len() + 3)
+        .max()
+        .unwrap_or(0);
+    let w = body_w.max(hint_w).max(68) as u16 + 4;
+    let area = centered(f.area(), w, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    let block = bordered(t, true)
+        .title(Line::from(" Search Files & Content ").centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    let rows = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        SearchField::ALL.len() as u16,
+    )
+    .intersection(area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    rows
+}
+
 /// Returns where the setting rows landed (one line each), for mouse hits.
 fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
     let t = &app.theme;
@@ -2397,7 +2666,9 @@ fn draw_popup(
     // Scrollable popups (Help and Approve): (scroll_offset, show_about_footer).
     let mut popup_scroll: Option<(u16, bool)> = None;
     let (title, lines): (String, Vec<Line>) = match popup {
-        Popup::Settings(_) | Popup::Transfer(_) | Popup::FileView(_) => return None, // drawn by their own functions
+        Popup::Settings(_) | Popup::Search(_) | Popup::Transfer(_) | Popup::FileView(_) => {
+            return None;
+        } // drawn by their own functions
         Popup::Approve {
             approval, scroll, ..
         } => {
@@ -2635,10 +2906,10 @@ fn draw_popup(
                 row("Tab", "switch active panel"),
                 row("Enter", "open / drill in / run command line (Services & Pods: logs)"),
                 row("Backspace", "go up one level"),
-                row("F2", "choose what this panel shows (Files, Jobs, K8s, Agent, …)"),
-                row("F9", "cycle layout: Split / Detail (live graphs) / Full"),
+                row("F2", "choose what this panel shows (Files, Search, Jobs, K8s, Agent, …)"),
+                row("F9", "cycle layout: Split / Detail (live graphs & search preview) / Full"),
                 row("F10", "filter this panel as you type (Enter keeps, Esc clears)"),
-                row("Ctrl+F", "find files by name below this folder (*.rs works)"),
+                row("Ctrl+F", "search files & content (regex, globs, F3/F4 jump to line)"),
                 row("Ctrl+R", "refresh both panels"),
                 Line::raw(""),
                 section("Files & Actions"),

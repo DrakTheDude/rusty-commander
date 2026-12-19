@@ -352,15 +352,146 @@ fn backspace_leaves_results_for_the_folder_searched() {
 }
 
 #[test]
-fn find_needs_a_folder() {
-    let (_dir, mut app) = setup();
+fn ctrl_f_and_f2_search_work_from_any_panel_and_validate_options() {
+    let (dir, mut app) = setup();
     app.switch_source(0, Source::Performance).unwrap();
+
+    // Ctrl+F works from any panel, opening the Search dialog pre-filled with last_dir.
     app.handle_key(ctrl('f'));
-    assert!(app.prompt.is_none());
-    assert!(app.message.as_ref().is_some_and(|m| m.error));
+    assert!(matches!(&app.popup, Some(Popup::Search(d)) if d.spec.root == dir.path()));
+
+    // Inline cursor navigation & editing works on text fields (Left/Right/Home/End/Delete/Backspace).
+    type_str(&mut app, "hellxo");
+    app.handle_key(key(KeyCode::Left)); // before 'o'
+    app.handle_key(key(KeyCode::Backspace)); // deletes 'x' -> "hello"
+    app.handle_key(key(KeyCode::Home));
+    app.handle_key(key(KeyCode::Char('!'))); // "!hello"
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Delete)); // "hello"
     assert!(
-        app.switch_source(0, Source::Find).is_err(),
-        "Find is reached by searching, not from F2"
+        matches!(&app.popup, Some(Popup::Search(d)) if d.spec.query == "hello"),
+        "expected inline cursor edits to yield 'hello'"
+    );
+    app.handle_key(ctrl('u')); // clear before regex test
+
+    // Invalid regex keeps the dialog open with an inline error.
+    type_str(&mut app, "[unclosed");
+    // Move down to Regex field (Query -> Mode -> FileGlob -> Folder -> Regex = 4 downs) and toggle on.
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    app.handle_key(key(KeyCode::Char(' ')));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.popup, Some(Popup::Search(d)) if d.error.as_deref().is_some_and(|e| e.contains("invalid regex"))),
+        "invalid regex must stay in the dialog with a clear error"
+    );
+
+    // Esc closes dialog; F2 → Search (Source::Find) is selectable directly.
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.popup.is_none());
+    app.switch_source(0, Source::Find).unwrap();
+    assert_eq!(app.panels[0].provider.source(), Source::Find);
+}
+
+#[test]
+fn search_panel_content_regex_group_f9_preview_f3_f4_f7_and_ctrl_a() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (dir, mut app) = setup();
+    app.config.editor = "nano".into();
+    app.apply_config();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/server.rs"),
+        "fn init() {}\nlet port = 8080;\nlet retry_port = 9090;\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("notes.txt"), "port = 1234\n").unwrap();
+
+    // Open Search dialog, enter regex `port\s*=\s*\d+`, set Mode=Content, FileGlob=*.rs, Regex=on.
+    app.handle_key(ctrl('f'));
+    type_str(&mut app, r"port\s*=\s*\d+");
+    app.handle_key(key(KeyCode::Down)); // Mode: Both -> Content
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Down)); // File filter
+    type_str(&mut app, "*.rs");
+    app.handle_key(key(KeyCode::Down)); // Folder
+    app.handle_key(key(KeyCode::Down)); // Regex: off -> on
+    app.handle_key(key(KeyCode::Right));
+
+    // Render the Search dialog itself to ensure zero panics.
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.popup.is_none());
+    wait_jobs(&mut app);
+
+    assert_eq!(app.panels[0].provider.source(), Source::Find);
+    assert_eq!(app.panels[0].provider.items().len(), 2);
+    assert_eq!(app.panels[0].provider.items()[0].cols[0], "2");
+    assert_eq!(app.panels[0].provider.items()[1].cols[0], "3");
+
+    // F9 Detail layout renders syntax-highlighted match context preview cleanly.
+    app.layout = Layout::Detail;
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let screen: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("Context around line 2"), "{screen}");
+    assert!(screen.contains("8080"), "{screen}");
+
+    // F3 View jumps straight to line 2 with query pre-populated and matches found.
+    app.handle_key(key(KeyCode::F(3)));
+    match &app.popup {
+        Some(Popup::FileView(fv)) => {
+            assert_eq!(fv.search, r"port\s*=\s*\d+");
+            assert!(fv.search_regex);
+            assert_eq!(fv.matches, vec![1, 2]);
+            assert_eq!(fv.match_idx, 0);
+        }
+        _ => panic!("expected FileView popup on F3"),
+    }
+    app.handle_key(key(KeyCode::Esc)); // clear search
+    app.handle_key(key(KeyCode::Esc)); // close viewer
+
+    // F4 Edit opens nano directly at +2.
+    app.handle_key(key(KeyCode::F(4)));
+    let run = app.pending_terminal.take().expect("F4 should launch editor");
+    assert!(run.cmd.contains("nano +2 "), "got: {}", run.cmd);
+
+    // F5 toggles Grouped-by-File mode (2 matches collapse into 1 file row with Hits="2").
+    app.handle_key(key(KeyCode::F(5)));
+    assert_eq!(app.panels[0].provider.items().len(), 1);
+    assert_eq!(app.panels[0].provider.items()[0].cols[0], "2");
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+    // F7 re-opens Search dialog pre-filled with the active regex & file filter.
+    app.handle_key(key(KeyCode::F(7)));
+    match &app.popup {
+        Some(Popup::Search(d)) => {
+            assert_eq!(d.spec.query, r"port\s*=\s*\d+");
+            assert_eq!(d.spec.file_glob, "*.rs");
+            assert!(d.spec.regex);
+        }
+        _ => panic!("expected Search dialog on F7"),
+    }
+    app.handle_key(key(KeyCode::Esc));
+
+    // Ctrl+A hands off `file <path>:2` to Agent.
+    app.handle_key(ctrl('a'));
+    assert_eq!(app.panels[app.active].provider.source(), Source::Agent);
+    assert!(
+        app.cmdline.contains("server.rs:2"),
+        "expected line number in Agent handoff: {}",
+        app.cmdline
     );
 }
 

@@ -3,6 +3,19 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.12.0] - 2026-12-19
+
+### Added
+- **Comprehensive Search Panel (`Ctrl+F` from any panel, `F2 → Search`, or `F7` inside Search):**
+  - Interactive **Search Options Dialog** with instant typing on **Query**, full inline cursor editing (`←`/`→`, `Ctrl+←`/`Ctrl+→`, `Home`/`End`, `Delete`, `Backspace`, `Ctrl+W`, `Ctrl+U`), editable **File filter** globs (`*.rs, *.yaml, *.conf`), editable **Folder** (`~` supported), **Search in** mode (`Name + Content` / `Content (grep)` / `Filename only`), **Regex** toggle powered by pure-Rust linear-time `regex-lite` (ReDoS-safe, zero transitive dependencies), **Case (Aa)**, **Whole word**, **Hidden files**, **Skip noise** (`.git`, `target`, `node_modules`, `.venv`, `__pycache__`, `dist`, `build`), and **Max size** (`512 KiB`–`32 MiB`, binaries auto-skipped via NUL probe).
+  - Live streaming results panel (`-xdev`, never follows symlinks, `O_NOFOLLOW | O_NONBLOCK` + `is_file()` checks so FIFOs/devices never block) that cleanly stacks **`Files`** above **`Content`** with section headers when both are present, and automatically uses a wide `Path · Size · Date` layout for filename-only results.
+  - **`F5` ByFile / Matches** toggle between per-match rows (`Path · Line · Match snippet`) and grouped per-file rows (`Path · Hits · First match`).
+  - **`F9` Detail Context Preview:** Renders syntax-highlighted `±6` lines of context around the selected match (or up to 20 matches in `ByFile` mode) with exact matched spans highlighted.
+- **Jump-to-Line in `F3 View` & `F4 Edit`:**
+  - `F3 View` from Search opens directly at the matched line — including deep lines past line 2,000+ via a streaming windowed reader that preserves real line numbers — with the search query pre-highlighted (`n`/`N` steps through hits).
+  - `F4 Edit` from Search opens your editor directly at the matched line (`+line` for `nano`/`vim`/`nvim`/`vi`/`emacs`/`mcedit`, `file:line` for `hx`/`micro`/`subl`, `--goto` for `code`/`codium`/`cursor`).
+  - `Ctrl+A` from Search hands `file <path>:<line>` straight to Rusty Agent.
+
 ## [1.11.0] - 2026-12-19
 
 ### Added

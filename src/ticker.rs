@@ -100,7 +100,9 @@ pub fn hints(src: Source) -> &'static [&'static str] {
             "F7 benchmarks the active model; F9 shows live GPU, tok/s graph & results",
             "F8 or Ctrl+C stops a streaming reply or benchmark",
         ],
-        Source::Find => &["Enter shows a result in Files; Backspace returns to the search"],
+        Source::Find => &[
+            "F3 views at matched line · F4 edits at line · F5 ByFile/Matches · F7 new search · F9 context preview",
+        ],
     }
 }
 

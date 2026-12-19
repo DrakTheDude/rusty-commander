@@ -44,11 +44,16 @@ pub struct FileView {
     pub title: String,
     pub meta: Vec<(String, String)>,
     pub body: ViewBody,
+    /// 0-based file line number corresponding to `lines[0]` (non-zero when opened mid-file).
+    pub line_offset: usize,
     pub scroll: u16,
     pub wrap: bool,
     pub render_markdown: bool,
-    /// Live in-viewer search query (`/`), case-insensitive.
+    /// Live in-viewer search query (`/`).
     pub search: String,
+    pub search_regex: bool,
+    pub search_case: bool,
+    pub search_word: bool,
     pub searching: bool,
     /// Line indices (0-based in `body` lines) matching `search`.
     pub matches: Vec<usize>,
@@ -56,7 +61,21 @@ pub struct FileView {
 }
 
 impl FileView {
-    pub fn open(path: PathBuf, mut meta: Vec<(String, String)>) -> Self {
+    pub fn open(path: PathBuf, meta: Vec<(String, String)>) -> Self {
+        Self::open_at_line(path, meta, None, None, false, false, false)
+    }
+
+    /// Open `path` in `FileView`, optionally centered around 1-based `target_line` (even past the
+    /// normal 256 KiB / 2,000-line head cap) and pre-highlighting `initial_query`.
+    pub fn open_at_line(
+        path: PathBuf,
+        mut meta: Vec<(String, String)>,
+        target_line: Option<usize>,
+        initial_query: Option<&str>,
+        search_regex: bool,
+        search_case: bool,
+        search_word: bool,
+    ) -> Self {
         let title = path
             .file_name()
             .map(|n| sanitize(&n.to_string_lossy()))
@@ -68,84 +87,124 @@ impl FileView {
             .unwrap_or_default();
         let is_markdown = matches!(ext.as_str(), "md" | "markdown");
 
-        let mut buf = Vec::new();
-        let read_res = File::open(&path)
-            .and_then(|f| f.take((MAX_VIEW_BYTES + 1) as u64).read_to_end(&mut buf));
-
-        let body = match read_res {
-            Err(e) => ViewBody::Error(format!(
-                "cannot read {}: {e}",
-                sanitize(&path.display().to_string())
-            )),
-            Ok(_) => {
-                let truncated_bytes = buf.len() > MAX_VIEW_BYTES;
-                if truncated_bytes {
-                    buf.truncate(MAX_VIEW_BYTES);
+        let mut line_offset = 0usize;
+        let body = if let Some(ln) = target_line.filter(|&l| l > MAX_VIEW_LINES / 2) {
+            // Windowed streaming read around a deep target line (up to 32 MiB scan cap).
+            match read_windowed_text(&path, ln, is_markdown) {
+                Ok((offset, body)) => {
+                    line_offset = offset;
+                    body
                 }
+                Err(e) => ViewBody::Error(format!(
+                    "cannot read {}: {e}",
+                    sanitize(&path.display().to_string())
+                )),
+            }
+        } else {
+            let mut buf = Vec::new();
+            let read_res = File::open(&path)
+                .and_then(|f| f.take((MAX_VIEW_BYTES + 1) as u64).read_to_end(&mut buf));
 
-                if let Some((fmt, w, h)) = parse_image_header(&buf) {
-                    meta.push(("Image".into(), format!("{fmt} · {w}×{h} px")));
-                    ViewBody::Image {
-                        format: fmt,
-                        width: w,
-                        height: h,
+            match read_res {
+                Err(e) => ViewBody::Error(format!(
+                    "cannot read {}: {e}",
+                    sanitize(&path.display().to_string())
+                )),
+                Ok(_) => {
+                    let truncated_bytes = buf.len() > MAX_VIEW_BYTES;
+                    if truncated_bytes {
+                        buf.truncate(MAX_VIEW_BYTES);
                     }
-                } else {
-                    let probe = buf.len().min(4096);
-                    if buf[..probe].contains(&0) {
-                        let hex_truncated = truncated_bytes || buf.len() > MAX_HEX_BYTES;
-                        let slice = &buf[..buf.len().min(MAX_HEX_BYTES)];
-                        ViewBody::Binary {
-                            hex_lines: format_hex_dump(slice),
-                            truncated: hex_truncated,
+
+                    if let Some((fmt, w, h)) = parse_image_header(&buf) {
+                        meta.push(("Image".into(), format!("{fmt} · {w}×{h} px")));
+                        ViewBody::Image {
+                            format: fmt,
+                            width: w,
+                            height: h,
                         }
                     } else {
-                        let text = String::from_utf8_lossy(&buf);
-                        let mut lines: Vec<String> = Vec::new();
-                        let mut line_truncated = false;
-                        for raw in text.split('\n') {
-                            if lines.len() >= MAX_VIEW_LINES {
-                                line_truncated = true;
-                                break;
+                        let probe = buf.len().min(4096);
+                        if buf[..probe].contains(&0) {
+                            let hex_truncated = truncated_bytes || buf.len() > MAX_HEX_BYTES;
+                            let slice = &buf[..buf.len().min(MAX_HEX_BYTES)];
+                            ViewBody::Binary {
+                                hex_lines: format_hex_dump(slice),
+                                truncated: hex_truncated,
                             }
-                            let clean = raw.trim_end_matches('\r').replace('\t', "  ");
-                            lines.push(sanitize(&clean));
-                        }
-                        if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
-                            lines.pop();
-                        }
-                        ViewBody::Text {
-                            lines,
-                            truncated: truncated_bytes || line_truncated,
-                            is_markdown,
+                        } else {
+                            let text = String::from_utf8_lossy(&buf);
+                            let mut lines: Vec<String> = Vec::new();
+                            let mut line_truncated = false;
+                            for raw in text.split('\n') {
+                                if lines.len() >= MAX_VIEW_LINES {
+                                    line_truncated = true;
+                                    break;
+                                }
+                                let clean = raw.trim_end_matches('\r').replace('\t', "  ");
+                                lines.push(sanitize(&clean));
+                            }
+                            if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+                                lines.pop();
+                            }
+                            ViewBody::Text {
+                                lines,
+                                truncated: truncated_bytes || line_truncated,
+                                is_markdown,
+                            }
                         }
                     }
                 }
             }
         };
 
-        Self {
+        let mut fv = Self {
             title,
             meta,
             body,
+            line_offset,
             scroll: 0,
             wrap: true,
-            render_markdown: is_markdown,
-            search: String::new(),
+            render_markdown: is_markdown && target_line.is_none(),
+            search: initial_query.unwrap_or("").trim().to_string(),
+            search_regex,
+            search_case,
+            search_word,
             searching: false,
             matches: Vec::new(),
             match_idx: 0,
+        };
+        if !fv.search.is_empty() {
+            fv.update_search();
         }
+        if let Some(ln) = target_line {
+            let local_idx = ln.saturating_sub(1).saturating_sub(fv.line_offset);
+            if let Some(pos) = fv.matches.iter().position(|&m| m == local_idx) {
+                fv.match_idx = pos;
+                fv.jump_to_current_match();
+            } else {
+                fv.scroll = (local_idx as u16).saturating_sub(2);
+            }
+        }
+        fv
     }
 
-    /// Recompute case-insensitive matches for `self.search` and jump to the first hit.
+    /// Recompute matches for `self.search` and jump to the first hit.
     pub fn update_search(&mut self) {
         self.matches.clear();
         self.match_idx = 0;
-        let q = self.search.trim().to_ascii_lowercase();
+        let q = self.search.trim();
         if q.is_empty() {
             return;
         }
+        let matcher = crate::provider::find::Matcher::compile(
+            q,
+            self.search_regex,
+            self.search_case,
+            self.search_word,
+        )
+        .ok();
+        let q_lower = q.to_ascii_lowercase();
         match &self.body {
             ViewBody::Text { lines, .. } => {
                 // Switch markdown to raw mode when searching so line numbers match exact hits.
@@ -153,16 +212,20 @@ impl FileView {
                     self.render_markdown = false;
                 }
                 for (i, line) in lines.iter().enumerate() {
-                    if line.to_ascii_lowercase().contains(&q) {
+                    let matched = match &matcher {
+                        Some(m) => m.find_span(line).is_some(),
+                        None => line.to_ascii_lowercase().contains(&q_lower),
+                    };
+                    if matched {
                         self.matches.push(i);
                     }
                 }
             }
             ViewBody::Binary { hex_lines, .. } => {
                 for (i, (off, hex, ascii)) in hex_lines.iter().enumerate() {
-                    if off.to_ascii_lowercase().contains(&q)
-                        || hex.to_ascii_lowercase().contains(&q)
-                        || ascii.to_ascii_lowercase().contains(&q)
+                    if off.to_ascii_lowercase().contains(&q_lower)
+                        || hex.to_ascii_lowercase().contains(&q_lower)
+                        || ascii.to_ascii_lowercase().contains(&q_lower)
                     {
                         self.matches.push(i);
                     }
@@ -196,6 +259,9 @@ impl FileView {
 
     pub fn clear_search(&mut self) {
         self.search.clear();
+        self.search_regex = false;
+        self.search_case = false;
+        self.search_word = false;
         self.searching = false;
         self.matches.clear();
         self.match_idx = 0;
@@ -341,7 +407,8 @@ impl FileView {
                 } else {
                     let first = lines.first().map(String::as_str);
                     let lang = Lang::detect(Some(&self.title), first);
-                    let num_w = lines.len().max(1).to_string().len().max(3);
+                    let max_line_no = self.line_offset + lines.len().max(1);
+                    let num_w = max_line_no.to_string().len().max(3);
                     let gutter_w = 1 + num_w + 3; // " 123 │ "
                     let code_w = width.saturating_sub(gutter_w).max(10);
 
@@ -359,7 +426,8 @@ impl FileView {
                             } else {
                                 t.dim
                             };
-                            let gutter_first = format!(" {:>w$} │ ", idx + 1, w = num_w);
+                            let gutter_first =
+                                format!(" {:>w$} │ ", self.line_offset + idx + 1, w = num_w);
                             let gutter_cont = format!(" {:>w$} · ", "", w = num_w);
                             let wrapped = crate::highlight::render_code_lines_with_lang(
                                 raw,
@@ -400,7 +468,7 @@ impl FileView {
                                 raw.clone()
                             };
                             let mut spans = vec![Span::styled(
-                                format!(" {:>w$} │ ", idx + 1, w = num_w),
+                                format!(" {:>w$} │ ", self.line_offset + idx + 1, w = num_w),
                                 gutter_style,
                             )];
                             spans.extend(highlight_line(&clipped, lang, t.panel, t));
@@ -423,6 +491,66 @@ impl FileView {
         }
         out
     }
+}
+
+/// Stream a bounded line window centered around 1-based `target_line` for large text/log files.
+fn read_windowed_text(
+    path: &std::path::Path,
+    target_line: usize,
+    is_markdown: bool,
+) -> std::io::Result<(usize, ViewBody)> {
+    use std::io::{BufRead, BufReader};
+
+    const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file.take(MAX_SCAN_BYTES));
+    let start_idx = target_line.saturating_sub(1).saturating_sub(200);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = 0usize;
+    let mut bytes_kept = 0usize;
+    let mut truncated = start_idx > 0;
+    let mut raw_buf = Vec::new();
+
+    loop {
+        raw_buf.clear();
+        let n = reader.read_until(b'\n', &mut raw_buf)?;
+        if n == 0 {
+            break;
+        }
+        if cur == 0 && raw_buf[..raw_buf.len().min(4096)].contains(&0) {
+            let slice = &raw_buf[..raw_buf.len().min(MAX_HEX_BYTES)];
+            return Ok((
+                0,
+                ViewBody::Binary {
+                    hex_lines: format_hex_dump(slice),
+                    truncated: true,
+                },
+            ));
+        }
+        if cur >= start_idx {
+            if lines.len() >= MAX_VIEW_LINES || bytes_kept + raw_buf.len() > MAX_VIEW_BYTES {
+                truncated = true;
+                break;
+            }
+            bytes_kept += raw_buf.len();
+            let s = String::from_utf8_lossy(&raw_buf);
+            let clean = s
+                .trim_end_matches('\n')
+                .trim_end_matches('\r')
+                .replace('\t', "  ");
+            lines.push(sanitize(&clean));
+        }
+        cur += 1;
+    }
+
+    Ok((
+        start_idx,
+        ViewBody::Text {
+            lines,
+            truncated,
+            is_markdown,
+        },
+    ))
 }
 
 /// Pure-Rust binary header parser for PNG, JPEG, GIF, WebP, and BMP image dimensions.
@@ -647,5 +775,47 @@ mod tests {
             .join("\n");
         assert!(bin_text.contains("7f 45 4c 46"), "{bin_text}");
         assert!(bin_text.contains("|.ELF"), "{bin_text}");
+    }
+
+    #[test]
+    fn open_at_line_centers_window_on_deep_lines_with_real_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.log");
+        let mut content = String::new();
+        for i in 1..=2600 {
+            if i == 2500 {
+                content.push_str("ERROR: needle_found_here\n");
+            } else {
+                content.push_str(&format!("info line {i}\n"));
+            }
+        }
+        std::fs::write(&big, content).unwrap();
+
+        let fv = FileView::open_at_line(
+            big,
+            vec![],
+            Some(2500),
+            Some("needle_found_here"),
+            false,
+            false,
+            false,
+        );
+        assert!(fv.line_offset > 2000, "expected mid-file offset, got {}", fv.line_offset);
+        assert_eq!(fv.matches.len(), 1);
+        assert_eq!(fv.line_offset + fv.matches[0] + 1, 2500);
+
+        let t = crate::theme::Theme::rusty();
+        let rendered: String = fv
+            .render_lines(80, &t)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("2500 │ ERROR: needle_found_here"), "{rendered}");
     }
 }
