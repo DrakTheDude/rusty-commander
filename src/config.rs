@@ -350,19 +350,26 @@ impl Store {
     }
 
     pub fn save(&self, config: &Config) -> Result<()> {
+        use std::io::Write;
         if let Some(why) = &self.broken {
             bail!("not saving over a file we could not read ({why}); fix or move it first");
         }
         let text = toml::to_string_pretty(config).context("serialise settings")?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let tmp = dir.join(".config.toml.tmp");
-        fs::write(
-            &tmp,
-            format!("# rusty-commander settings (Ctrl+S to change)\n{text}"),
-        )
-        .with_context(|| format!("write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.path).with_context(|| format!("replace {}", self.path.display()))?;
+        crate::audit::ensure_private_dir(dir, false)
+            .with_context(|| format!("create {}", dir.display()))?;
+        let (tmp, mut f) = crate::audit::create_private_file(dir, ".config.toml", ".tmp")
+            .with_context(|| format!("create temp in {}", dir.display()))?;
+        let body = format!("# rusty-commander settings (Ctrl+S to change)\n{text}");
+        if let Err(e) = f.write_all(body.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("write {}", tmp.display()));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("replace {}", self.path.display()));
+        }
         Ok(())
     }
 }

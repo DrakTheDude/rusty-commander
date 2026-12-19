@@ -247,7 +247,37 @@ pub fn save_atomic(path: &Path, job: &DurableJob) -> Result<()> {
 }
 
 pub fn load_job(path: &Path) -> Result<DurableJob> {
-    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_JOB_JSON_BYTES: u64 = 1024 * 1024;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let meta = f
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing non-regular durable job file {}", path.display());
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "refusing durable job file {} owned by uid {} (expected {euid})",
+            path.display(),
+            meta.uid()
+        );
+    }
+    let mut raw = String::new();
+    f.take(MAX_JOB_JSON_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("read {}", path.display()))?;
+    if raw.len() as u64 > MAX_JOB_JSON_BYTES {
+        bail!("durable job file {} exceeds 1 MiB limit", path.display());
+    }
     let mut job: DurableJob =
         serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
     if !valid_job_id(&job.id) {
@@ -1162,6 +1192,14 @@ mod tests {
         assert!(
             tail_log(&loaded, 20).is_empty(),
             "tail_log must refuse symlinks via O_NOFOLLOW"
+        );
+
+        // A symlinked job JSON must be refused by load_job via O_NOFOLLOW.
+        let link_jp = dir.path().join("link-job.json");
+        std::os::unix::fs::symlink(&jp, &link_jp).unwrap();
+        assert!(
+            load_job(&link_jp).is_err(),
+            "load_job must refuse symlinks via O_NOFOLLOW"
         );
     }
 

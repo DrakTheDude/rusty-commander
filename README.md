@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/DrakTheDude/rusty-commander)](https://github.com/DrakTheDude/rusty-commander/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/DrakTheDude/rusty-commander/ci.yml?label=CI)](https://github.com/DrakTheDude/rusty-commander/actions/workflows/ci.yml)
 
-A fast, security-hardened two-panel terminal workspace for Linux in the Norton Commander tradition — built in Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL dependency, and zero desktop requirements.
+A fast, security-hardened two-panel terminal workspace for **Linux and macOS** in the Norton Commander tradition — built in Rust and [ratatui](https://ratatui.rs) with zero async runtime, zero OpenSSL dependency, and zero desktop requirements.
 
 Manage **files & archives, durable background jobs, systemd services, Docker containers/images/volumes, Kubernetes clusters, network interfaces & SSH hosts, processes, AMD/NVIDIA GPU & system telemetry, and a safety-gated MCP-enabled LLM agent** from a single keyboard- and mouse-driven TUI.
 
@@ -15,7 +15,7 @@ Manage **files & archives, durable background jobs, systemd services, Docker con
 
 ## Highlights
 
-- **Single static binary:** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Ships as a signed APT repository / `.deb` (`amd64` & `arm64`), zero-dependency static `musl` binaries (`x86_64` & `aarch64`), `cargo install rusty-commander`, and an Arch AUR `PKGBUILD`.
+- **Single static binary (Linux & macOS):** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Ships as a signed APT repository / `.deb` (`amd64` & `arm64`), zero-dependency static `musl` binaries (`x86_64` & `aarch64`), Apple Silicon macOS tarballs (`aarch64-apple-darwin`), `cargo install rusty-commander`, and an Arch AUR `PKGBUILD`.
 - **Works on every terminal:** Automatically adapts between 24-bit TrueColor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling). Toggle anytime between the **Rusty** and **Classic Norton Commander** skins (`Ctrl+T`), and inspect host/subsystem/MCP health from the top-bar **`● Status`** button.
 - **Security-hardened & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive deletes measure file/byte cost first, require `D`, and use dirfd-relative `openat(O_NOFOLLOW)` + `unlinkat` traversal; file copies strip setuid/setgid bits and write atomically via unpredictable `O_EXCL|O_NOFOLLOW` temp files; every mutating action verifies real system state afterwards instead of trusting exit codes.
 - **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects, with `(pid, start_time)` identity checks on cancellation.
@@ -30,14 +30,14 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 | Panel | What it shows | Key actions |
 |---|---|---|
 | **Agent** | Local/HTTPS LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
-| **Applications** | Installed `.desktop` launchers across system & user dirs | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
+| **Applications** | Installed `.desktop` launchers (Linux) or `.app` bundles (macOS) | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
 | **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |
 | **Files** | Dual-pane file manager with read-only archive browsing (`.tar*`/`.zip`/`.deb`), configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), `chmod` (`Alt+P`), optional XDG Trash & Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `Enter` open/browse archive, `F3` View, `F4` Edit, `F5` Copy/Extract, `F6` Move, `F7` Mkdir, `F8` Delete/Trash, `Alt+S` Sort, `Alt+P` chmod, `Ctrl+B` Bookmarks, `Ctrl+F` Find, `Insert`/`+`/`-`/`*` Mark |
 | **Jobs** | Detached durable background jobs with live progress, MB/s, and ETA | `Enter` jump to destination / inspect, `F3` view shell log, `F7` Clear done, `F8` Cancel / Remove |
 | **Kubernetes** | 4-level drill-down: **Contexts → Namespaces → Workloads** (Deployments, StatefulSets, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps) **→ Pods** via `kubectl` | `Enter` drill / pod logs, `F3` Info & live YAML, `F4` AllPods / shell, `F5` Scale, `F6` Rollout restart, `F7` Events / prev logs, `F8` Delete / Scale 0 |
 | **Network** | Live **Interfaces** (2-min RX/TX graphs), SMB/NFS **Shares**, `~/.ssh/config` **SSH Hosts**, and listening **Ports** | `Enter` open share / launch `ssh`, `F4` Active/All, `F5` Mount, `F6` Probe, `F7` Ping, `F8` Unmount / Forget |
-| **Performance** | Per-core CPU, memory, swap, **NVIDIA** (`nvidia-smi`) & native **AMD** (`amdgpu` sysfs/hwmon — APU GTT + VRAM carve-out & discrete VRAM), disk space/I/O, NICs, and WSL2 Windows host stats | `F4` Storage space vs I/O, `F9` live 2-minute Detail graphs |
-| **Processes** | Direct `/proc` viewer (identity-bound by PID + start time; protects init, `sshd`, `dbus`, and self) | `F4` Mine/All, `F6` Sort (CPU/Mem/PID/Name), `F7` Force Kill (`SIGKILL`), `F8` Term (`SIGTERM`) |
+| **Performance** | Per-core CPU, memory, swap (Linux `/proc` & macOS Mach/`vm_stat`), **NVIDIA** (`nvidia-smi`) & native **AMD** (`amdgpu` sysfs/hwmon — APU GTT + VRAM carve-out & discrete VRAM), disk space/I/O, NICs, and WSL2 Windows host stats | `F4` Storage space vs I/O, `F9` live 2-minute Detail graphs |
+| **Processes** | Direct `/proc` (Linux) or `/bin/ps` + `lsof` (macOS) viewer, identity-bound by PID + start time; protects `init`/`launchd`, `sshd`, `dbus`, and self | `F4` Mine/All, `F6` Sort (CPU/Mem/PID/Name), `F7` Force Kill (`SIGKILL`), `F8` Term (`SIGTERM`) |
 | **Services** | `systemd` units with live post-action state verification | `Enter` journal logs, `F4` `systemctl edit` override, `F5`–`F8` Start / Restart / Stop / Enable-Disable |
 
 > **Tip:** Press **`Ctrl+A`** from any non-Agent panel to open Rusty in the opposite panel with the selected item's path and context pre-filled.
@@ -156,6 +156,15 @@ Zero dynamic dependencies (`musl` static binary for `x86_64` and `aarch64`):
 ```bash
 tar -xzf rusty-commander-<version>-x86_64-linux-musl.tar.gz
 sudo install -m 755 rusty-commander-<version>-x86_64-linux-musl/rusty-commander /usr/local/bin/
+```
+
+### macOS (Apple Silicon)
+
+Download the Apple Silicon tarball from [Releases](https://github.com/DrakTheDude/rusty-commander/releases/latest) (or install via `cargo install rusty-commander`):
+
+```bash
+tar -xzf rusty-commander-<version>-aarch64-apple-darwin.tar.gz
+sudo install -m 755 rusty-commander-<version>-aarch64-apple-darwin/rusty-commander /usr/local/bin/
 ```
 
 ### Cargo (`crates.io`) & Arch Linux (AUR `PKGBUILD`)

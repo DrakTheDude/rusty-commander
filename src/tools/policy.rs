@@ -75,9 +75,44 @@ pub(super) fn next_approval_id() -> String {
 }
 
 pub(super) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    if let Some(p) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+    {
+        return Some(p);
+    }
+    passwd_home_dir()
+}
+
+/// Thread-safe `getpwuid_r` fallback for when `HOME` is unset (e.g. stripped `sudo` or minimal env).
+fn passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: valid writable buffers passed to POSIX `getpwuid_r` for the current effective UID.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc != 0 || res.is_null() {
+        return None;
+    }
+    // SAFETY: `getpwuid_r` returned 0 with non-null `res`, so `pwd` is initialized and `pw_dir`
+    // points into `buf` until `buf` is dropped.
+    let dir_ptr = unsafe { (*res).pw_dir };
+    if dir_ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    path.is_absolute().then_some(path)
 }
 
 /// Normalize a path lexically (resolving `.` and `..`) against `base` without requiring existence.

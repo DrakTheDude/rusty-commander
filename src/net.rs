@@ -414,13 +414,23 @@ pub fn forget(file: &Path, unc: &str) {
 }
 
 fn save(file: &Path, list: &[String]) {
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    use std::io::Write;
+    let dir = file.parent().unwrap_or(Path::new("."));
+    if crate::audit::ensure_private_dir(dir, false).is_err() {
+        return;
     }
-    let _ = std::fs::write(
-        file,
-        list.iter().map(|l| format!("{l}\n")).collect::<String>(),
-    );
+    let Ok((tmp, mut f)) = crate::audit::create_private_file(dir, ".shares", ".tmp") else {
+        return;
+    };
+    let body: String = list.iter().map(|l| format!("{l}\n")).collect();
+    if f.write_all(body.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    drop(f);
+    if std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 // ---- Live interfaces, routes, DNS, listening sockets, and probes ---------- //

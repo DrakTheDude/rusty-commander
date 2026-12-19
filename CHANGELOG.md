@@ -3,6 +3,31 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.11.0] - 2026-12-19
+
+### Added
+- **Native macOS (Apple Silicon) Support & Release Tarball:**
+  - Full macOS build, CI verification (`macos-15`), and prebuilt `aarch64-apple-darwin.tar.gz` GitHub Release artifact alongside Linux `.deb` and static `musl` packages.
+  - **Performance (`F2 → Performance`):** Native Mach `host_processor_info` per-core CPU utilization & live 2-minute graphs, `machdep.cpu.brand_string`, `vm_stat` + `vm.swapusage` memory/swap telemetry, `vm.loadavg`, live NIC throughput, and local volume space.
+  - **Processes (`F2 → Processes`):** Native `/bin/ps` backend with UTC `lstart` PID-reuse verification, `lsof` working-directory lookup, and protected macOS system daemons (`launchd`, `WindowServer`, `loginwindow`).
+  - **Applications (`F2 → Applications`):** Discovers `.app` bundles across `~/Applications`, `/Applications`, and `/System/Applications`, launching via `open -a`.
+  - **Network (`F2 → Network`):** Native `getifaddrs` + `netstat -ibn` + `route -n get default`, `lsof -nP` listening TCP/UDP ports, BSD `ping -W 2000`, and `/Volumes` SMB/NFS/AFP mounts (`open smb://...` and `umount`).
+  - **Core Darwin Integration:** `pbcopy`/`pbpaste` clipboard support, BSD `tar -k` & `libarchive` `tar -tvf` archive browsing/extraction, `sysctl kern.boottime` uptime, APFS `statfs.f_fstypename`, and `fcopyfile(..., COPYFILE_XATTR)` to preserve `com.apple.quarantine` across UI and Agent file copies.
+
+### Security & Hardening
+- **Expanded Secret & Self-Protection Guards:**
+  - Applied unified `sensitive_read_path_reason` across `read_file`, `search_file_content`, `list_files`, `find_files`, `inspect_archive`, `edit_text_file`, `extract_archive`, `copy_file`, `copy_directory`, `move_file`, and Trash deletion; expanded deny-list with `.env`/`.env.*` (excluding examples), `*_history` dotfiles, `~/.pgpass`, `~/.vault-token`, `~/.config/git/credentials`, cloud CLI stores, `~/.zsh_sessions`, `~/Library/Keychains`, `com.apple.TCC`, and Trash folders.
+  - Enforced bidirectional containment on Rusty's own config/state/data directories (blocking parent directory merges/deletes and legacy `drax-commander` paths), macOS `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `/private/var/{root,db}`, APFS `/System/Volumes/Data` & `/private/{etc,var,tmp}` alias normalization, case-insensitive matching on macOS, `fcntl(F_GETPATH)` fd verification, and a `getpwuid_r` fallback when `$HOME` is unset.
+- **File, Archive, Durable Job & Config Hardening:**
+  - Enforced `0700`/`0600` atomic private writes for `config.toml` and recent `shares`, hardened `durable_jobs::load_job` and `tail_log` with `O_NOFOLLOW|O_NONBLOCK` + regular-file/owner/size caps, added explicit `overwrite: bool` to durable `Copy`/`Move`, and removed a redundant parent rewrite race in `spawn_detached`.
+  - Rejected `-`-prefixed archive member names (flag injection) and glob metacharacters (`*`, `?`, `[`, `\`) in `src/archive.rs`; pinned macOS `ps` calls to `/bin/ps` with `LC_ALL=C TZ=UTC0`.
+- **MCP JSON-RPC 2.0 Conformance, LLM Bounds & CI Supply Chain:**
+  - Tightened `--mcp-server` JSON-RPC 2.0 validation (`-32600` for non-object/`[]`/scalar/bad `jsonrpc`/missing `method`/bad `id`, `-32602` for invalid params) and added wall-clock header/line deadlines and header size caps in `src/llm.rs`.
+  - Pinned all GitHub Actions across `ci.yml`, `release.yml`, and `apt-pages.yml` to full 40-character commit SHAs with `persist-credentials: false`; updated `serde_json` to `1.0.157` (clearing RUSTSEC-2026-0650/0649/0659) and `serde` to `1.0.230`.
+
+### Fixed
+- **ASCII Mode GPU Temperature Display:** Replaced the unmapped degree symbol in the Agent Telemetry GPU line (`42?C` → `42C`) when running in pure 7-bit ASCII mode, and filtered `Ctrl+Y` clipboard text through bidi-safe multiline sanitization.
+
 ## [1.10.2] - 2026-12-13
 
 ### Security Hardening (19-finding static audit remediation)
