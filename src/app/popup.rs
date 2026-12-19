@@ -552,8 +552,39 @@ impl App {
             return;
         }
         if let Some(Popup::FileView(fv)) = &mut self.popup {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             if fv.searching {
                 match key.code {
+                    KeyCode::Down | KeyCode::Right if ctrl => {
+                        fv.next_match(true);
+                    }
+                    KeyCode::Up | KeyCode::Left if ctrl => {
+                        fv.next_match(false);
+                    }
+                    KeyCode::Up => {
+                        fv.searching = false;
+                        fv.scroll = fv.scroll.min(self.hit.help_max).saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        fv.searching = false;
+                        fv.scroll = fv.scroll.saturating_add(1).min(self.hit.help_max);
+                    }
+                    KeyCode::PageUp => {
+                        fv.searching = false;
+                        fv.scroll = fv.scroll.min(self.hit.help_max).saturating_sub(16);
+                    }
+                    KeyCode::PageDown => {
+                        fv.searching = false;
+                        fv.scroll = fv.scroll.saturating_add(16).min(self.hit.help_max);
+                    }
+                    KeyCode::Home => {
+                        fv.searching = false;
+                        fv.scroll = 0;
+                    }
+                    KeyCode::End => {
+                        fv.searching = false;
+                        fv.scroll = self.hit.help_max;
+                    }
                     KeyCode::Esc => {
                         fv.clear_search();
                     }
@@ -564,7 +595,7 @@ impl App {
                         fv.search.pop();
                         fv.update_search();
                     }
-                    KeyCode::Char(c) if !c.is_control() => {
+                    KeyCode::Char(c) if !ctrl && !c.is_control() => {
                         fv.search.push(c);
                         fv.update_search();
                     }
@@ -573,13 +604,19 @@ impl App {
                 return;
             }
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => fv.scroll = fv.scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    fv.scroll = fv.scroll.saturating_add(1).min(self.hit.help_max)
+                KeyCode::Down | KeyCode::Right if ctrl => fv.next_match(true),
+                KeyCode::Up | KeyCode::Left if ctrl => fv.next_match(false),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    fv.scroll = fv.scroll.min(self.hit.help_max).saturating_sub(1);
                 }
-                KeyCode::PageUp => fv.scroll = fv.scroll.saturating_sub(16),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    fv.scroll = fv.scroll.saturating_add(1).min(self.hit.help_max);
+                }
+                KeyCode::PageUp => {
+                    fv.scroll = fv.scroll.min(self.hit.help_max).saturating_sub(16);
+                }
                 KeyCode::PageDown | KeyCode::Char(' ') => {
-                    fv.scroll = fv.scroll.saturating_add(16).min(self.hit.help_max)
+                    fv.scroll = fv.scroll.saturating_add(16).min(self.hit.help_max);
                 }
                 KeyCode::Home | KeyCode::Char('g') => fv.scroll = 0,
                 KeyCode::End | KeyCode::Char('G') => fv.scroll = self.hit.help_max,

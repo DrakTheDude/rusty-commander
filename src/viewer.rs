@@ -58,6 +58,9 @@ pub struct FileView {
     /// Line indices (0-based in `body` lines) matching `search`.
     pub matches: Vec<usize>,
     pub match_idx: usize,
+    /// Optional 0-based logical line to scroll onto on the next render (accounts for wrapping).
+    pub target_line: Option<usize>,
+    pub jump_pending: bool,
 }
 
 impl FileView {
@@ -173,6 +176,8 @@ impl FileView {
             searching: false,
             matches: Vec::new(),
             match_idx: 0,
+            target_line: None,
+            jump_pending: false,
         };
         if !fv.search.is_empty() {
             fv.update_search();
@@ -183,6 +188,8 @@ impl FileView {
                 fv.match_idx = pos;
                 fv.jump_to_current_match();
             } else {
+                fv.target_line = Some(local_idx);
+                fv.jump_pending = true;
                 fv.scroll = (local_idx as u16).saturating_sub(2);
             }
         }
@@ -252,8 +259,9 @@ impl FileView {
 
     fn jump_to_current_match(&mut self) {
         if let Some(&line_idx) = self.matches.get(self.match_idx) {
-            // Account for the 2-line metadata strip at the top of the viewer.
-            self.scroll = (line_idx as u16).saturating_add(2).saturating_sub(2);
+            self.target_line = Some(line_idx);
+            self.jump_pending = true;
+            self.scroll = (line_idx as u16).saturating_sub(2);
         }
     }
 
@@ -265,6 +273,8 @@ impl FileView {
         self.searching = false;
         self.matches.clear();
         self.match_idx = 0;
+        self.target_line = None;
+        self.jump_pending = false;
     }
 
     pub fn is_markdown(&self) -> bool {
@@ -299,9 +309,18 @@ impl FileView {
     }
 
     /// Render the file viewer body into styled lines sized for `width` terminal cells.
+    #[allow(dead_code)]
     pub fn render_lines(&self, width: usize, t: &Theme) -> Vec<Line<'static>> {
+        self.render_lines_tracking(width, t).0
+    }
+
+    /// Render the file viewer body AND return the exact visual row index of the active search
+    /// match / target line (accounting for wrapped lines and metadata header rows).
+    pub fn render_lines_tracking(&self, width: usize, t: &Theme) -> (Vec<Line<'static>>, Option<u16>) {
         let width = width.max(20);
         let mut out = Vec::new();
+        let track_idx = self.matches.get(self.match_idx).copied().or(self.target_line);
+        let mut tracked_row: Option<u16> = None;
 
         // Compact metadata header strip (Mode, Size, Modified, etc.).
         let summary: Vec<Span<'static>> = self
@@ -378,7 +397,10 @@ impl FileView {
                 hex_lines,
                 truncated,
             } => {
-                for (off, hex, ascii) in hex_lines {
+                for (idx, (off, hex, ascii)) in hex_lines.iter().enumerate() {
+                    if track_idx == Some(idx) {
+                        tracked_row = Some(out.len().min(u16::MAX as usize) as u16);
+                    }
                     out.push(Line::from(vec![
                         Span::styled(format!(" {off}  "), t.dim),
                         Span::styled(format!("{hex:<48}  "), t.panel),
@@ -417,6 +439,9 @@ impl FileView {
                     } else if self.wrap {
                         let active_hit = self.matches.get(self.match_idx).copied();
                         for (idx, raw) in lines.iter().enumerate() {
+                            if track_idx == Some(idx) {
+                                tracked_row = Some(out.len().min(u16::MAX as usize) as u16);
+                            }
                             let is_hit = !self.search.trim().is_empty()
                                 && self.matches.binary_search(&idx).is_ok();
                             let gutter_style = if active_hit == Some(idx) {
@@ -450,6 +475,9 @@ impl FileView {
                     } else {
                         let active_hit = self.matches.get(self.match_idx).copied();
                         for (idx, raw) in lines.iter().enumerate() {
+                            if track_idx == Some(idx) {
+                                tracked_row = Some(out.len().min(u16::MAX as usize) as u16);
+                            }
                             let is_hit = !self.search.trim().is_empty()
                                 && self.matches.binary_search(&idx).is_ok();
                             let gutter_style = if active_hit == Some(idx) {
@@ -489,7 +517,7 @@ impl FileView {
                 }
             }
         }
-        out
+        (out, tracked_row)
     }
 }
 

@@ -3,6 +3,14 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.12.1] - 2026-12-19
+
+### Improved
+- **`F3 View` Arrow Scrolling & `Ctrl+Arrow` Match Stepping:**
+  - Pressing `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` while in-viewer `/` search is active now immediately locks the search and scrolls instead of ignoring arrow keys, and `fv.scroll` is clamped to `max_scroll` on every draw/up-scroll to eliminate upward scroll dead-zones.
+  - Added **`Ctrl+↓` / `Ctrl+→`** (next match) and **`Ctrl+↑` / `Ctrl+←`** (previous match) right alongside `n`/`N`, working both while typing in `/` and after locking the search.
+  - Added wrapped visual-row tracking (`render_lines_tracking`) so stepping through matches lands directly on the highlighted line even when earlier lines wrap across multiple rows.
+
 ## [1.12.0] - 2026-12-19
 
 ### Added

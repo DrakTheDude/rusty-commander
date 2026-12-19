@@ -450,6 +450,7 @@ fn search_panel_content_regex_group_f9_preview_f3_f4_f7_and_ctrl_a() {
 
     // F3 View jumps straight to line 2 with query pre-populated and matches found.
     app.handle_key(key(KeyCode::F(3)));
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     match &app.popup {
         Some(Popup::FileView(fv)) => {
             assert_eq!(fv.search, r"port\s*=\s*\d+");
@@ -459,6 +460,20 @@ fn search_panel_content_regex_group_f9_preview_f3_f4_f7_and_ctrl_a() {
         }
         _ => panic!("expected FileView popup on F3"),
     }
+    // Ctrl+Down / Ctrl+Up step through search matches inside F3 View.
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    assert!(matches!(&app.popup, Some(Popup::FileView(fv)) if fv.match_idx == 1));
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+    assert!(matches!(&app.popup, Some(Popup::FileView(fv)) if fv.match_idx == 0));
+
+    // Pressing `/` then typing + Ctrl+Down steps matches while still searching, and Down locks & scrolls.
+    app.handle_key(key(KeyCode::Char('/')));
+    type_str(&mut app, "port");
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+    assert!(matches!(&app.popup, Some(Popup::FileView(fv)) if fv.searching && fv.match_idx == 1));
+    app.handle_key(key(KeyCode::Down));
+    assert!(matches!(&app.popup, Some(Popup::FileView(fv)) if !fv.searching));
+
     app.handle_key(key(KeyCode::Esc)); // clear search
     app.handle_key(key(KeyCode::Esc)); // close viewer
 

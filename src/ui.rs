@@ -132,31 +132,33 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut settings_rows = None;
     let mut search_rows = None;
     let mut list_rows = None;
-    match &app.popup {
-        Some(Popup::Settings(st)) => settings_rows = Some(draw_settings(f, app, st)),
-        Some(Popup::Search(dlg)) => search_rows = Some(draw_search_dialog(f, app, dlg)),
-        Some(Popup::Transfer(tr)) => draw_transfer(f, tr, &theme),
-        Some(Popup::FileView(fv)) => {
-            let mut max_scroll = 0;
-            draw_file_view(f, fv, &theme, &mut max_scroll);
-            app.hit.help_max = max_scroll;
+    if let Some(Popup::FileView(fv)) = &mut app.popup {
+        let mut max_scroll = 0;
+        draw_file_view(f, fv, &theme, &mut max_scroll);
+        app.hit.help_max = max_scroll;
+    } else {
+        match &app.popup {
+            Some(Popup::Settings(st)) => settings_rows = Some(draw_settings(f, app, st)),
+            Some(Popup::Search(dlg)) => search_rows = Some(draw_search_dialog(f, app, dlg)),
+            Some(Popup::Transfer(tr)) => draw_transfer(f, tr, &theme),
+            Some(Popup::FileView(_)) => {}
+            Some(p) => {
+                let unavailable: Vec<Option<String>> =
+                    Source::ALL.iter().map(|s| app.unavailable(*s)).collect();
+                let mut help_max = 0;
+                list_rows = draw_popup(
+                    f,
+                    p,
+                    &theme,
+                    app.panels[app.active].provider.source(),
+                    &unavailable,
+                    &app.config.bookmarks,
+                    &mut help_max,
+                );
+                app.hit.help_max = help_max;
+            }
+            None => {}
         }
-        Some(p) => {
-            let unavailable: Vec<Option<String>> =
-                Source::ALL.iter().map(|s| app.unavailable(*s)).collect();
-            let mut help_max = 0;
-            list_rows = draw_popup(
-                f,
-                p,
-                &theme,
-                app.panels[app.active].provider.source(),
-                &unavailable,
-                &app.config.bookmarks,
-                &mut help_max,
-            );
-            app.hit.help_max = help_max;
-        }
-        None => {}
     }
     app.hit.settings_rows = settings_rows;
     app.hit.search_rows = search_rows;
@@ -2576,7 +2578,12 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
     rows
 }
 
-fn draw_file_view(f: &mut Frame, fv: &crate::viewer::FileView, t: &Theme, max_out: &mut u16) {
+fn draw_file_view(
+    f: &mut Frame,
+    fv: &mut crate::viewer::FileView,
+    t: &Theme,
+    max_out: &mut u16,
+) {
     let full = f.area();
     let w = ((full.width as usize * 90) / 100)
         .max(52)
@@ -2589,29 +2596,34 @@ fn draw_file_view(f: &mut Frame, fv: &crate::viewer::FileView, t: &Theme, max_ou
 
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2);
-    let lines = fv.render_lines(inner_w, t);
+    let (lines, target_row) = fv.render_lines_tracking(inner_w, t);
     let max_scroll = (lines.len() as u16).saturating_sub(inner_h);
     *max_out = max_scroll;
-    let scroll = fv.scroll.min(max_scroll);
+    if fv.jump_pending {
+        if let Some(row) = target_row {
+            fv.scroll = row.saturating_sub(2).min(max_scroll);
+        }
+        fv.jump_pending = false;
+    }
+    fv.scroll = fv.scroll.min(max_scroll);
+    let scroll = fv.scroll;
 
     let title = format!(" F3 View · {} [{}] ", fv.title, fv.mode_badge());
     let cursor_ch = if t.ascii { "_" } else { "█" };
+    let pos = if fv.matches.is_empty() {
+        "0/0".into()
+    } else {
+        format!("{}/{}", fv.match_idx + 1, fv.matches.len())
+    };
     let footer = if fv.searching {
         format!(
-            " /{}{}  ({} match{}) · Enter lock · Esc clear ",
+            " /{}{}  ({pos}) · Ctrl+↑↓ match · ↑↓ scroll · Enter lock · Esc clear ",
             crate::provider::sanitize(&fv.search),
             cursor_ch,
-            fv.matches.len(),
-            if fv.matches.len() == 1 { "" } else { "es" }
         )
     } else if !fv.search.is_empty() {
-        let pos = if fv.matches.is_empty() {
-            "0/0".into()
-        } else {
-            format!("{}/{}", fv.match_idx + 1, fv.matches.len())
-        };
         format!(
-            " Search: /{} ({pos}) · n/N next/prev · / new · Esc clear ",
+            " Search: /{} ({pos}) · Ctrl+↑↓ or n/N match · / new · Esc clear ",
             crate::provider::sanitize(&fv.search)
         )
     } else if fv.is_markdown() {
@@ -2913,7 +2925,7 @@ fn draw_popup(
                 row("Ctrl+R", "refresh both panels"),
                 Line::raw(""),
                 section("Files & Actions"),
-                row("F3", "view file (syntax/Markdown/hex + / search, n/N) or item info"),
+                row("F3", "view file (syntax/Markdown/hex + / search, Ctrl+↑↓ or n/N) or info"),
                 row("F4", "edit file, systemd override, Compose file, or launcher copy"),
                 row("F5..F8", "context actions; labels adapt per panel and selected row"),
                 row("F8 F8", "destructive guard: first press arms red, second press acts"),
