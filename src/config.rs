@@ -101,6 +101,27 @@ impl DisplayMode {
     }
 }
 
+/// Terminal visual polish mode: `Rich` enables TrueColor gradients, modal backdrop dimming,
+/// drop shadows, zebra rows, and brief focus/modal transitions; `Flat` keeps crisp flat colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiStyle {
+    #[default]
+    Rich,
+    Flat,
+}
+
+impl UiStyle {
+    pub const ALL: [UiStyle; 2] = [UiStyle::Rich, UiStyle::Flat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiStyle::Rich => "rich (shadows & gradients)",
+            UiStyle::Flat => "flat (classic)",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileSort {
@@ -205,10 +226,12 @@ impl Default for McpServerConfig {
 pub struct Config {
     /// Command used to edit files. Empty means auto: $VISUAL, then $EDITOR, then nano.
     pub editor: String,
-    /// Skin name: "rusty" or "classic" ("ubuntu" is accepted as an alias for "rusty").
+    /// Skin name: "rusty", "classic", "light", or "black" ("ubuntu"/"white"/"paper"/"noir"/"oled" alias).
     pub skin: String,
     /// Terminal color & glyph mode (auto, truecolor, color256, ansi16, ascii).
     pub display: DisplayMode,
+    /// Visual polish level: `rich` (shadows, gradients, zebra, transitions) or `flat`.
+    pub ui_style: UiStyle,
     /// Sort order for Files panels (Alt+S cycles live).
     pub file_sort: FileSort,
     /// Optional Vim navigation keys (`j/k/h/l/g/G/`) when the command line is empty.
@@ -246,6 +269,7 @@ impl Default for Config {
             editor: String::new(),
             skin: "rusty".into(),
             display: DisplayMode::Auto,
+            ui_style: UiStyle::Rich,
             file_sort: FileSort::Name,
             vim_keys: false,
             layout: LayoutPref::Split,

@@ -16,7 +16,7 @@ Manage **files & archives, durable background jobs, systemd services, Docker con
 ## Highlights
 
 - **Single static binary (Linux & macOS):** No Tokio/async runtime or OpenSSL dependency — HTTPS/TLS uses `rustls` + `ring`. Ships as a signed APT repository / `.deb` (`amd64` & `arm64`), zero-dependency static `musl` binaries (`x86_64` & `aarch64`), Apple Silicon macOS tarballs (`aarch64-apple-darwin`), `cargo install rusty-commander`, and an Arch AUR `PKGBUILD`.
-- **Works on every terminal:** Automatically adapts between 24-bit TrueColor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling). Toggle anytime between the **Rusty** and **Classic Norton Commander** skins (`Ctrl+T`), and inspect host/subsystem/MCP health from the top-bar **`● Status`** button.
+- **Works on every terminal:** Automatically adapts between 24-bit TrueColor, 256-color SSH/`tmux`, 16-color Linux virtual consoles (`TERM=linux` with console-font-safe block graphs), and pure 7-bit ASCII over serial/IPMI links (with automatic redraw throttling). Cycle anytime between **4 built-in skins** (**Rusty**, **Classic**, **Light**, and **Black** via `Ctrl+T`), toggle **`UI style`** between **Rich** (TrueColor vertical-gradient area graphs, modal backdrop dimming & drop shadows, menu/header gradients, zebra rows, crisp transitions) and **Flat**, and inspect host/subsystem/MCP health from the top-bar **`● Status`** button.
 - **Security-hardened & post-verified:** Destructive verbs arm red on the first press and act only on the second; recursive deletes measure file/byte cost first, require `D`, and use dirfd-relative `openat(O_NOFOLLOW)` + `unlinkat` traversal; file copies strip setuid/setgid bits and write atomically via unpredictable `O_EXCL|O_NOFOLLOW` temp files; every mutating action verifies real system state afterwards instead of trusting exit codes.
 - **Durable background jobs:** Large `F5`/`F6`/`F8` operations, `bg <cmd>` shell tasks, and large Agent transfers detach into `setsid` worker processes (`--run-job`) that survive `Ctrl+Q`, terminal closes, and SSH disconnects, with `(pid, start_time)` identity checks on cancellation.
 - **Local-first & HTTPS-capable AI Agent (`Rusty`):** Talks directly to local `http://` or TLS-secured `https://` OpenAI-compatible `/v1` servers (`llama-swap` / `llama.cpp`, Ollama, vLLM, LiteLLM) with env-based Bearer auth (`RUSTY_LLM_API_KEY`, refused over non-loopback `http://`), **35 Rust-enforced tools** + native **MCP client & read-only `--mcp-server`**, fail-closed secret-path and protected-target guards, scrollable single-use approval modals, auto-context compaction, and a built-in `F7` model benchmark suite.
@@ -225,8 +225,8 @@ rusty-commander [OPTIONS]
 | `Ctrl+K` / `Ctrl+Y` | Agent: compact older tool outputs / copy last code block or reply |
 | `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
-| `Ctrl+T` | Toggle skin (**Rusty** / **Classic**) |
-| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
+| `Ctrl+T` | Cycle skin (**Rusty** / **Classic** / **Light** / **Black**) |
+| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, **UI style** Rich/Flat, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
 | `● Status` (top bar) | Click to toggle **System Status** (host, uptime, display mode, all 5 subsystem checks, LLM & MCP servers, durable jobs) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 

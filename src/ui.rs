@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -17,7 +17,14 @@ use crate::settings::{Setting, SettingsState};
 use crate::theme::Theme;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let theme = app.theme.clone();
+    let mut theme = app.theme.clone();
+    let focus_t = app.focus_progress();
+    let popup_t = app.popup_progress();
+    if theme.rich && focus_t < 0.999
+        && let (Some(rest), Some(act)) = (theme.border.fg, theme.border_active.fg)
+    {
+        theme.border_active = theme.border_active.fg(lerp_color(rest, act, focus_t));
+    }
     // Paint the ground everywhere first, so no cell keeps the terminal's own colour by accident.
     f.render_widget(Block::new().style(theme.ground), f.area());
 
@@ -35,6 +42,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
 
     (app.hit.settings_button, app.hit.badges, app.hit.close) = draw_menu(f, menu, app);
+    if theme.rich {
+        apply_menu_gradient(f.buffer_mut(), menu, &theme);
+    }
     app.hit.lists = [None, None];
     app.hit.chat_max_scroll = 0;
 
@@ -132,21 +142,36 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut settings_rows = None;
     let mut search_rows = None;
     let mut list_rows = None;
+    let mut modal_area: Option<Rect> = None;
+    let full_area = f.area();
+    if app.popup.is_some() && theme.rich {
+        apply_modal_backdrop(f.buffer_mut(), full_area, &theme, popup_t);
+    }
     if let Some(Popup::FileView(fv)) = &mut app.popup {
         let mut max_scroll = 0;
-        draw_file_view(f, fv, &theme, &mut max_scroll);
+        modal_area = Some(draw_file_view(f, fv, &theme, &mut max_scroll));
         app.hit.help_max = max_scroll;
     } else {
         match &app.popup {
-            Some(Popup::Settings(st)) => settings_rows = Some(draw_settings(f, app, st)),
-            Some(Popup::Search(dlg)) => search_rows = Some(draw_search_dialog(f, app, dlg)),
-            Some(Popup::Transfer(tr)) => draw_transfer(f, tr, &theme),
+            Some(Popup::Settings(st)) => {
+                let (rows, area) = draw_settings(f, app, st);
+                settings_rows = Some(rows);
+                modal_area = Some(area);
+            }
+            Some(Popup::Search(dlg)) => {
+                let (rows, area) = draw_search_dialog(f, app, dlg);
+                search_rows = Some(rows);
+                modal_area = Some(area);
+            }
+            Some(Popup::Transfer(tr)) => {
+                modal_area = Some(draw_transfer(f, tr, &theme));
+            }
             Some(Popup::FileView(_)) => {}
             Some(p) => {
                 let unavailable: Vec<Option<String>> =
                     Source::ALL.iter().map(|s| app.unavailable(*s)).collect();
                 let mut help_max = 0;
-                list_rows = draw_popup(
+                let (rows, area) = draw_popup(
                     f,
                     p,
                     &theme,
@@ -155,10 +180,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     &app.config.bookmarks,
                     &mut help_max,
                 );
+                list_rows = rows;
+                modal_area = area;
                 app.hit.help_max = help_max;
             }
             None => {}
         }
+    }
+    if let Some(mr) = modal_area
+        && theme.rich
+    {
+        apply_drop_shadow(f.buffer_mut(), mr, full_area, &theme, popup_t);
     }
     app.hit.settings_rows = settings_rows;
     app.hit.search_rows = search_rows;
@@ -166,6 +198,162 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.theme.ascii {
         sanitize_ascii_buffer(f.buffer_mut());
     }
+}
+
+// ---- Rich TrueColor visual effects (zero deps, zero idle CPU) ---------------- //
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    ((a as f32) + ((b as f32) - (a as f32)) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            Color::Rgb(lerp_u8(r1, r2, t), lerp_u8(g1, g2, t), lerp_u8(b1, b2, t))
+        }
+        _ => b,
+    }
+}
+
+fn shift_rgb(c: Color, delta: i16) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            (r as i16 + delta).clamp(0, 255) as u8,
+            (g as i16 + delta).clamp(0, 255) as u8,
+            (b as i16 + delta).clamp(0, 255) as u8,
+        ),
+        other => other,
+    }
+}
+
+fn scale_rgb(c: Color, factor: f32) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            ((r as f32) * factor).round().clamp(0.0, 255.0) as u8,
+            ((g as f32) * factor).round().clamp(0.0, 255.0) as u8,
+            ((b as f32) * factor).round().clamp(0.0, 255.0) as u8,
+        ),
+        other => other,
+    }
+}
+
+/// Smooth horizontal gradient across the top menu bar (leaves button chips untouched).
+fn apply_menu_gradient(buf: &mut ratatui::buffer::Buffer, area: Rect, t: &Theme) {
+    let Some(base_bg @ Color::Rgb(..)) = t.menu_bar.bg else {
+        return;
+    };
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let left_bg = shift_rgb(base_bg, if t.light_bg { 7 } else { 10 });
+    let right_bg = shift_rgb(base_bg, if t.light_bg { -9 } else { -11 });
+    let denom = (area.width.saturating_sub(1)).max(1) as f32;
+    for x in area.x..area.right() {
+        let cell = &mut buf[(x, area.y)];
+        if cell.bg == base_bg {
+            let frac = (x - area.x) as f32 / denom;
+            cell.set_bg(lerp_color(left_bg, right_bg, frac));
+        }
+    }
+}
+
+/// Gently dim and recede background panels behind an open modal popup.
+fn apply_modal_backdrop(buf: &mut ratatui::buffer::Buffer, area: Rect, t: &Theme, progress: f32) {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.01 {
+        return;
+    }
+    let is_rgb = matches!(t.ground.bg, Some(Color::Rgb(..)));
+    if is_rgb {
+        let (scrim, bg_amt, fg_amt) = if t.light_bg {
+            (Color::Rgb(0xC2, 0xCA, 0xD6), 0.34 * p, 0.42 * p)
+        } else {
+            let dark_base = scale_rgb(t.ground.bg.unwrap_or(Color::Rgb(0, 0, 0)), 0.30);
+            (dark_base, 0.50 * p, 0.50 * p)
+        };
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let cell = &mut buf[(x, y)];
+                cell.bg = lerp_color(cell.bg, scrim, bg_amt);
+                cell.fg = lerp_color(cell.fg, scrim, fg_amt);
+            }
+        }
+    } else {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let cell = &mut buf[(x, y)];
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
+}
+
+/// Cast a subtle 2-column right + 1-row bottom drop shadow under a floating modal popup.
+fn apply_drop_shadow(
+    buf: &mut ratatui::buffer::Buffer,
+    modal: Rect,
+    bounds: Rect,
+    t: &Theme,
+    progress: f32,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.05 || modal.width >= bounds.width || modal.height >= bounds.height {
+        return;
+    }
+    let is_rgb = matches!(t.ground.bg, Some(Color::Rgb(..)));
+    let darken = |cell: &mut ratatui::buffer::Cell| {
+        if is_rgb {
+            let factor = if t.light_bg {
+                1.0 - 0.24 * p
+            } else {
+                1.0 - 0.58 * p
+            };
+            cell.bg = scale_rgb(cell.bg, factor);
+            cell.fg = scale_rgb(cell.fg, factor);
+        } else {
+            cell.set_bg(Color::Black);
+            cell.set_fg(Color::DarkGray);
+        }
+    };
+    // Right shadow edge (2 cells wide, offset down by 1 row).
+    for y in (modal.y + 1)..(modal.bottom() + 1).min(bounds.bottom()) {
+        for x in modal.right()..(modal.right() + 2).min(bounds.right()) {
+            darken(&mut buf[(x, y)]);
+        }
+    }
+    // Bottom shadow edge (1 row tall, offset right by 2 cols).
+    if modal.bottom() < bounds.bottom() {
+        let y = modal.bottom();
+        for x in (modal.x + 2).min(bounds.right())..modal.right().min(bounds.right()) {
+            darken(&mut buf[(x, y)]);
+        }
+    }
+}
+
+/// Smooth TrueColor gradient line for section headers (`░▒▓ ... ▓▒░`) when `Rich` is enabled.
+fn gradient_header_line(text: &str, t: &Theme) -> Line<'static> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len().max(1);
+    let (Some(start), Some(end)) = (t.header.fg, t.dim.fg) else {
+        return Line::from(text.to_string());
+    };
+    let denom = (n.saturating_sub(1)).max(1) as f32;
+    Line::from(
+        chars
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let frac = ((i as f32 / denom) * 0.65).clamp(0.0, 1.0);
+                let style = Style::new()
+                    .fg(lerp_color(start, end, frac))
+                    .add_modifier(Modifier::BOLD);
+                Span::styled(c.to_string(), style)
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Final safety net for `--ascii` / `DisplayMode::Ascii` / `LANG=C`: guarantees zero non-ASCII
@@ -211,10 +399,22 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
 fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     let t = &app.theme;
     let side = |i: usize| app.panels[i].provider.source().label();
-    let left = match app.layout {
-        Mode::Split => format!("  Left: {}    Right: {}", side(0), side(1)),
-        m => format!("  {}    [{}]", side(app.active), m.label()),
+    let ptr = if t.ascii { ">" } else { "▸" };
+    let l_lbl = if app.active == 0 {
+        format!("{ptr} Left: {}", side(0))
+    } else {
+        format!("Left: {}", side(0))
     };
+    let r_lbl = if app.active == 1 {
+        format!("{ptr} Right: {}", side(1))
+    } else {
+        format!("Right: {}", side(1))
+    };
+    let layout_tag = match app.layout {
+        Mode::Split => String::new(),
+        m => format!("   [{}]", m.label()),
+    };
+    let left = format!("  {l_lbl}   {r_lbl}{layout_tag}");
     // Compact Status button right beside ≡ Settings: shows aggregate subsystem health on the
     // same cohesive chip style in both Rusty and Classic, and opens the full System Status popup.
     let caps = app.probe.get();
@@ -456,11 +656,12 @@ fn draw_panel(
 
     let cols = p.columns();
     let header = Row::new(cols.iter().map(|c| Line::from(c.title).centered())).style(t.header);
-    let rows = shown.iter().map(|&i| {
+    let rows = shown.iter().enumerate().map(|(row_idx, &i)| {
         let it = &p.items()[i];
         let busy = marks.busy.contains(&it.key);
         let marked = panel.marks.contains(&it.key);
-        let style = if armed == Some(i) || (marked && marks.armed_marked) {
+        let is_armed = armed == Some(i) || (marked && marks.armed_marked);
+        let mut style = if is_armed {
             t.armed
         } else if busy {
             t.busy
@@ -469,6 +670,14 @@ fn draw_panel(
         } else {
             item_style(it.kind, t)
         };
+        if t.rich
+            && row_idx % 2 == 1
+            && !is_armed
+            && it.kind != ItemKind::Header
+            && let Some(zbg) = t.zebra_bg
+        {
+            style = style.bg(zbg);
+        }
         // A mark shows in the name too: the cursor's colours hide the row colour.
         let mut name = if busy {
             format!("» {}", it.name)
@@ -480,10 +689,12 @@ fn draw_panel(
         if t.limited_font {
             name = t.safe_text(&name);
         }
+        let is_header = it.kind == ItemKind::Header;
         let cells = std::iter::once(&name)
             .chain(&it.cols)
             .zip(&cols)
-            .map(|(text, col)| {
+            .enumerate()
+            .map(|(col_idx, (text, col))| {
                 if col.gauge {
                     return gauge_line(text, t);
                 }
@@ -492,6 +703,9 @@ fn draw_panel(
                 } else {
                     text.clone()
                 };
+                if is_header && col_idx == 0 && t.rich && matches!(t.header.fg, Some(Color::Rgb(..))) {
+                    return gradient_header_line(&shown, t);
+                }
                 let line = Line::from(shown);
                 if col.right {
                     line.right_aligned()
@@ -928,8 +1142,8 @@ fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
     out
 }
 
-/// A meter coloured by where each cell sits: the first 70 % green, to 90 % yellow, then red.
-/// A full bar ends red even if the row's text is plain; a short one never shows red.
+/// A meter coloured by where each cell sits: smooth RGB gradient (`ok` → `warn` → `bad`)
+/// in `Rich` TrueColor mode, or crisp 70%/90% thresholds on Flat/16-color terminals.
 fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
     let owned;
     let src = if t.limited_font {
@@ -940,12 +1154,27 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
     };
     let n = src.chars().count().max(1);
     let fg = |s: Style| Style::default().fg(s.fg.unwrap_or_default());
+    let smooth_rgb = t.rich
+        && matches!(
+            (t.ok.fg, t.warn.fg, t.bad.fg),
+            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
+        );
     Line::from(
         src.chars()
             .enumerate()
             .map(|(i, c)| {
                 let at = (i + 1) as f64 / n as f64;
-                let style = if at <= 0.7 {
+                let style = if smooth_rgb {
+                    let (ok, warn, bad) = (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
+                    let col = if at <= 0.65 {
+                        lerp_color(ok, warn, (at / 0.65) as f32 * 0.55)
+                    } else if at <= 0.88 {
+                        lerp_color(ok, warn, 0.55 + ((at - 0.65) / 0.23) as f32 * 0.45)
+                    } else {
+                        lerp_color(warn, bad, ((at - 0.88) / 0.12) as f32)
+                    };
+                    Style::default().fg(col)
+                } else if at <= 0.7 {
                     fg(t.ok)
                 } else if at <= 0.9 {
                     fg(t.warn)
@@ -1708,11 +1937,14 @@ fn draw_agent_details(
         if let Some(w) = gpu.power_w {
             gpu_info.push_str(&format!(" · {w:.0}W"));
         }
-        gauge_lines.push(Line::from(vec![
-            Span::styled("GPU  ", t.label),
-            Span::styled(fmt_meter(ufrac, meter_w), bar_style(ufrac)),
-            Span::styled(gpu_info, t.panel),
-        ]));
+        let mut spans = vec![Span::styled("GPU  ", t.label)];
+        if t.rich {
+            spans.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
+        } else {
+            spans.push(Span::styled(fmt_meter(ufrac, meter_w), bar_style(ufrac)));
+        }
+        spans.push(Span::styled(gpu_info, t.panel));
+        gauge_lines.push(Line::from(spans));
         if gpu.vram_total > 0 {
             let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
             let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -1722,14 +1954,17 @@ fn draw_agent_details(
             } else {
                 gpu.mem_label.as_str()
             };
-            gauge_lines.push(Line::from(vec![
-                Span::styled(format!("{mlbl:<5}"), t.label),
-                Span::styled(fmt_meter(vfrac, meter_w), bar_style(vfrac)),
-                Span::styled(
-                    format!(" {used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0),
-                    t.panel,
-                ),
-            ]));
+            let mut vspans = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
+            if t.rich {
+                vspans.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
+            } else {
+                vspans.push(Span::styled(fmt_meter(vfrac, meter_w), bar_style(vfrac)));
+            }
+            vspans.push(Span::styled(
+                format!(" {used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0),
+                t.panel,
+            ));
+            gauge_lines.push(Line::from(vspans));
         }
     }
     let cfrac = if d.ctx_limit > 0 {
@@ -1737,19 +1972,22 @@ fn draw_agent_details(
     } else {
         0.0
     };
-    gauge_lines.push(Line::from(vec![
-        Span::styled("CTX  ", t.label),
-        Span::styled(fmt_meter(cfrac, meter_w), bar_style(cfrac)),
-        Span::styled(
-            format!(
-                " {}/{} ({:.0}%)",
-                fmt_k(d.last_ctx_tokens),
-                fmt_k(d.ctx_limit),
-                cfrac * 100.0
-            ),
-            t.panel,
+    let mut cspans = vec![Span::styled("CTX  ", t.label)];
+    if t.rich {
+        cspans.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
+    } else {
+        cspans.push(Span::styled(fmt_meter(cfrac, meter_w), bar_style(cfrac)));
+    }
+    cspans.push(Span::styled(
+        format!(
+            " {}/{} ({:.0}%)",
+            fmt_k(d.last_ctx_tokens),
+            fmt_k(d.ctx_limit),
+            cfrac * 100.0
         ),
-    ]));
+        t.panel,
+    ));
+    gauge_lines.push(Line::from(cspans));
 
     // 3. F7 Bench leaderboard lines.
     let mut bench_lines: Vec<Line<'static>> =
@@ -1920,13 +2158,28 @@ fn draw_agent_details(
 fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'static>> {
     const CELL: usize = 14; // label 2, space, 10 meter, gap
     let per_line = (width as usize / CELL).max(1);
+    let smooth_rgb = t.rich
+        && matches!(
+            (t.ok.fg, t.warn.fg, t.bad.fg),
+            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
+        );
     bars.chunks(per_line)
         .map(|chunk| {
             Line::from(
                 chunk
                     .iter()
                     .flat_map(|(label, frac)| {
-                        let style = if *frac >= 0.95 {
+                        let style = if smooth_rgb {
+                            let f = (*frac as f32).clamp(0.0, 1.0);
+                            let (ok, warn, bad) =
+                                (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
+                            let col = if f <= 0.75 {
+                                lerp_color(ok, warn, f / 0.75)
+                            } else {
+                                lerp_color(warn, bad, (f - 0.75) / 0.25)
+                            };
+                            Style::default().fg(col)
+                        } else if *frac >= 0.95 {
                             t.bad
                         } else if *frac >= 0.80 {
                             t.warn
@@ -1946,9 +2199,276 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
         .collect()
 }
 
+/// Smooth TrueColor gradient color along `0.0..=1.0` (`ok` → `warn` → `bad`).
+fn rich_heat_color(frac: f32, t: &Theme) -> Color {
+    let f = frac.clamp(0.0, 1.0);
+    let (Some(ok), Some(warn), Some(bad)) = (t.ok.fg, t.warn.fg, t.bad.fg) else {
+        return t.border_active.fg.unwrap_or(Color::White);
+    };
+    if f <= 0.65 {
+        lerp_color(ok, warn, f / 0.65)
+    } else {
+        lerp_color(warn, bad, (f - 0.65) / 0.35)
+    }
+}
+
+/// Resample a 120-sample right-aligned window onto `cols` terminal columns.
+fn resample_window(samples: &[f64], window: usize, cols: usize) -> Vec<Option<f64>> {
+    if cols == 0 {
+        return Vec::new();
+    }
+    let start = samples.len().saturating_sub(window);
+    let shown = &samples[start..];
+    if shown.is_empty() {
+        return vec![None; cols];
+    }
+    let offset = window.saturating_sub(shown.len());
+    let mut out = vec![None; cols];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let x0 = (c as f64 / cols as f64) * window as f64;
+        let x1 = ((c + 1) as f64 / cols as f64) * window as f64;
+        if x1 <= offset as f64 {
+            continue;
+        }
+        let lo = (x0 - offset as f64).floor().max(0.0) as usize;
+        let hi = (x1 - offset as f64).ceil().max(0.0) as usize;
+        if lo >= shown.len() {
+            continue;
+        }
+        if hi <= lo + 1 {
+            // Smooth linear interpolation when plot is wider than sample window.
+            let pos = (x0 + x1) * 0.5 - offset as f64;
+            if pos < 0.0 {
+                continue;
+            }
+            let i0 = (pos.floor() as usize).min(shown.len() - 1);
+            let i1 = (i0 + 1).min(shown.len() - 1);
+            let frac = (pos - i0 as f64).clamp(0.0, 1.0);
+            *slot = Some(shown[i0] + (shown[i1] - shown[i0]) * frac);
+        } else {
+            // Preserve peaks when downsampling multiple samples into one column.
+            let end = hi.min(shown.len());
+            let peak = shown[lo..end]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            *slot = Some(peak);
+        }
+    }
+    out
+}
+
+/// High-res TrueColor vertical-gradient area graph (`▁▂▃▄▅▆▇█`, 8 sub-levels per row)
+/// used in `UiStyle::Rich` for Performance, Network, and Agent decode-speed charts.
+fn draw_rich_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Theme) {
+    const WINDOW: usize = 120;
+    const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+    let fmt = g.fmt;
+    let lbl_top = fmt(g.max);
+    let lbl_mid = fmt(g.max / 2.0);
+    let lbl_zero = fmt(0.0);
+    let y_label_w = lbl_top
+        .chars()
+        .count()
+        .max(lbl_mid.chars().count())
+        .max(lbl_zero.chars().count())
+        .min((area.width / 3).max(4) as usize) as u16;
+    let plot_x = area.x + y_label_w + 1; // +1 for vertical axis `│`
+    let plot_w = area.right().saturating_sub(plot_x);
+    // Reserve bottom 2 rows for X-axis rule (`└────`) and `-2m / -1m / now` labels.
+    let plot_h = area.height.saturating_sub(2);
+    if plot_w < 6 || plot_h < 2 {
+        return;
+    }
+
+    let max_val = g.max.max(1e-9);
+    let primary = g
+        .series
+        .first()
+        .map(|(_, v)| resample_window(v, WINDOW, plot_w as usize))
+        .unwrap_or_default();
+    let secondary = g
+        .series
+        .get(1)
+        .map(|(_, v)| resample_window(v, WINDOW, plot_w as usize));
+
+    let buf = f.buffer_mut();
+    let base_bg = t.panel.bg.unwrap_or(Color::Reset);
+    let axis_fg = t.dim.fg.unwrap_or(Color::Gray);
+    let grid_fg = lerp_color(base_bg, axis_fg, 0.35);
+    let sec_fg = t.syn_type.fg.unwrap_or(t.border_active.fg.unwrap_or(Color::Cyan));
+
+    // 1. Y-axis ticks & vertical rule.
+    let mid_row = area.y + plot_h / 2;
+    for r in 0..plot_h {
+        let y = area.y + r;
+        let lbl = if r == 0 {
+            Some(lbl_top.as_str())
+        } else if y == mid_row && plot_h >= 4 {
+            Some(lbl_mid.as_str())
+        } else if r + 1 == plot_h {
+            Some(lbl_zero.as_str())
+        } else {
+            None
+        };
+        if let Some(txt) = lbl {
+            let formatted = format!("{txt:>w$}", w = y_label_w as usize);
+            for (dx, ch) in formatted.chars().take(y_label_w as usize).enumerate() {
+                let cell = &mut buf[(area.x + dx as u16, y)];
+                cell.set_char(ch);
+                cell.set_fg(axis_fg);
+            }
+        }
+        let axis_cell = &mut buf[(plot_x - 1, y)];
+        axis_cell.set_symbol(if y == mid_row && plot_h >= 4 { "┤" } else { "│" });
+        axis_cell.set_fg(axis_fg);
+    }
+
+    // 2. Smooth 1/8-block vertical-gradient area fill for primary series + subtle 50% gridline.
+    let total_steps = (plot_h as f64) * 8.0;
+    for (col_idx, sample) in primary.iter().enumerate() {
+        let x = plot_x + col_idx as u16;
+        let fill_steps = sample
+            .map(|v| ((v / max_val).clamp(0.0, 1.0) * total_steps).round() as usize)
+            .unwrap_or(0);
+        for r in 0..plot_h {
+            let y = area.y + r;
+            let row_from_bottom = (plot_h - 1 - r) as usize;
+            let row_lo = row_from_bottom * 8;
+            let frac_y = (row_from_bottom as f32 + 0.5) / (plot_h as f32);
+            let cell = &mut buf[(x, y)];
+            if fill_steps > row_lo {
+                let sub = (fill_steps - row_lo).min(8);
+                let col = rich_heat_color(frac_y, t);
+                cell.set_symbol(BLOCKS[sub]);
+                cell.set_fg(col);
+                cell.set_bg(base_bg);
+            } else if y == mid_row && plot_h >= 4 && col_idx % 2 == 0 {
+                cell.set_symbol("·");
+                cell.set_fg(grid_fg);
+            }
+        }
+    }
+
+    // 3. Secondary series crisp contrasting overlay (e.g. Network TX or Disk Write).
+    if let Some(sec_vals) = secondary {
+        for (col_idx, sample) in sec_vals.iter().enumerate() {
+            let Some(v) = *sample else {
+                continue;
+            };
+            let x = plot_x + col_idx as u16;
+            let steps = ((v / max_val).clamp(0.0, 1.0) * total_steps).round() as usize;
+            let row_from_bottom = if steps == 0 {
+                0
+            } else {
+                ((steps - 1) / 8).min(plot_h as usize - 1)
+            };
+            let y = area.y + plot_h - 1 - row_from_bottom as u16;
+            let sub = if steps == 0 { 1 } else { ((steps - 1) % 8) + 1 };
+            let cell = &mut buf[(x, y)];
+            // If sitting inside a full primary block, keep primary fill as bg and draw a crisp top/bottom marker.
+            if cell.symbol() == "█" {
+                let p_col = cell.fg;
+                cell.set_bg(p_col);
+                cell.set_fg(sec_fg);
+                cell.set_symbol(if sub >= 5 { "▀" } else { "▄" });
+            } else {
+                cell.set_fg(sec_fg);
+                cell.set_symbol(if sub >= 6 {
+                    "▔"
+                } else if sub >= 3 {
+                    "─"
+                } else {
+                    "▁"
+                });
+            }
+        }
+    }
+
+    // 4. Bottom X-axis baseline (`└────`) and `-2m` / `-1m` / `now` labels.
+    let axis_y = area.y + plot_h;
+    buf[(plot_x - 1, axis_y)].set_symbol("└");
+    buf[(plot_x - 1, axis_y)].set_fg(axis_fg);
+    for x in plot_x..area.right() {
+        let cell = &mut buf[(x, axis_y)];
+        cell.set_symbol("─");
+        cell.set_fg(axis_fg);
+    }
+    let lbl_y = axis_y + 1;
+    if lbl_y < area.bottom() {
+        let put_lbl = |buf: &mut ratatui::buffer::Buffer, start_x: u16, s: &str| {
+            for (dx, ch) in s.chars().enumerate() {
+                let x = start_x + dx as u16;
+                if x < area.right() {
+                    buf[(x, lbl_y)].set_char(ch);
+                    buf[(x, lbl_y)].set_fg(axis_fg);
+                }
+            }
+        };
+        put_lbl(buf, plot_x, "-2m");
+        if plot_w >= 14 {
+            put_lbl(buf, plot_x + plot_w / 2 - 1, "-1m");
+        }
+        if plot_w >= 8 {
+            put_lbl(buf, area.right().saturating_sub(3), "now");
+        }
+    }
+
+    // 5. Compact legend (top-left) + live `now` readout (top-right).
+    let mut leg_spans: Vec<Span<'static>> = Vec::new();
+    for (i, (name, _)) in g.series.iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        if !leg_spans.is_empty() {
+            leg_spans.push(Span::styled("  ", t.panel));
+        }
+        let swatch_col = if i == 0 {
+            rich_heat_color(0.45, t)
+        } else {
+            sec_fg
+        };
+        leg_spans.push(Span::styled("▪ ", Style::new().fg(swatch_col).bg(base_bg)));
+        leg_spans.push(Span::styled(name.clone(), t.dim));
+    }
+    if !leg_spans.is_empty() {
+        let leg_w = leg_spans
+            .iter()
+            .map(|s| s.content.chars().count())
+            .sum::<usize>()
+            .min(plot_w as usize) as u16;
+        let leg_rect = Rect::new(plot_x + 1, area.y, leg_w, 1).intersection(area);
+        f.render_widget(Paragraph::new(Line::from(leg_spans)), leg_rect);
+    }
+
+    let now: Vec<String> = g
+        .series
+        .iter()
+        .filter_map(|(_, v)| v.last().map(|x| fmt(*x)))
+        .collect();
+    if !now.is_empty() {
+        let label = format!(" now {} ", now.join(" · "));
+        let w = (label.chars().count() as u16).min(area.width);
+        let at = Rect::new(area.x + area.width - w, area.y, w, 1);
+        f.render_widget(Paragraph::new(label).style(t.border_active), at);
+    }
+}
+
 /// The last two minutes of a resource, newest at the right edge.
 fn draw_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Theme) {
     if area.height < 3 {
+        return;
+    }
+    if t.rich
+        && !t.limited_font
+        && !t.ascii
+        && matches!(
+            (t.ok.fg, t.warn.fg, t.bad.fg),
+            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
+        )
+    {
+        draw_rich_graph(f, area, g, t);
         return;
     }
     const WINDOW: usize = 120;
@@ -2235,7 +2755,7 @@ fn draw_keybar(f: &mut Frame, area: Rect, app: &App) -> u16 {
 }
 
 /// "Copy notes.txt to: [/dst/█]", or, when names are taken, what clashes and what to do.
-fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) {
+fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) -> Rect {
     use crate::provider::sanitize;
     let area = f.area();
     let w = area.width.saturating_sub(8).clamp(30, 78);
@@ -2359,6 +2879,7 @@ fn draw_transfer(f: &mut Frame, tr: &crate::transfer::Transfer, t: &Theme) {
         .style(t.popup)
         .border_style(t.popup_border);
     f.render_widget(Paragraph::new(lines).block(block), r);
+    r
 }
 
 /// Shown at the bottom of F1 Help.
@@ -2373,12 +2894,12 @@ fn tilde(s: &str) -> String {
     }
 }
 
-/// Returns where the Search options rows landed (one line each), for mouse hits.
+/// Returns `(rows_rect, modal_outer_rect)` for mouse hits and drop shadow.
 fn draw_search_dialog(
     f: &mut Frame,
     app: &App,
     dlg: &crate::app::SearchDialog,
-) -> Rect {
+) -> (Rect, Rect) {
     use crate::app::SearchField;
     let t = &app.theme;
     let lw = SearchField::ALL
@@ -2497,11 +3018,11 @@ fn draw_search_dialog(
     )
     .intersection(area);
     f.render_widget(Paragraph::new(lines).block(block), area);
-    rows
+    (rows, area)
 }
 
-/// Returns where the setting rows landed (one line each), for mouse hits.
-fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
+/// Returns `(rows_rect, modal_outer_rect)` for mouse hits and drop shadow.
+fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> (Rect, Rect) {
     let t = &app.theme;
     let lw = Setting::ALL
         .iter()
@@ -2575,7 +3096,7 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> Rect {
     )
     .intersection(area);
     f.render_widget(Paragraph::new(lines).block(block), area);
-    rows
+    (rows, area)
 }
 
 fn draw_file_view(
@@ -2583,7 +3104,7 @@ fn draw_file_view(
     fv: &mut crate::viewer::FileView,
     t: &Theme,
     max_out: &mut u16,
-) {
+) -> Rect {
     let full = f.area();
     let w = ((full.width as usize * 90) / 100)
         .max(52)
@@ -2651,6 +3172,7 @@ fn draw_file_view(
             .block(block),
         area,
     );
+    area
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -2663,8 +3185,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     r
 }
 
-/// For list popups (F2 sources, Alt+F8 history) returns where the rows landed and which
-/// entry the first row shows, for mouse hits.
+/// For list popups (F2 sources, Alt+F8 history) returns `(list_hit, modal_outer_rect)`.
 fn draw_popup(
     f: &mut Frame,
     popup: &Popup,
@@ -2673,13 +3194,13 @@ fn draw_popup(
     unavailable: &[Option<String>],
     bookmarks: &[String],
     help_max: &mut u16,
-) -> Option<(Rect, usize)> {
+) -> (Option<(Rect, usize)>, Option<Rect>) {
     let mut first_row: Option<usize> = None;
     // Scrollable popups (Help and Approve): (scroll_offset, show_about_footer).
     let mut popup_scroll: Option<(u16, bool)> = None;
     let (title, lines): (String, Vec<Line>) = match popup {
         Popup::Settings(_) | Popup::Search(_) | Popup::Transfer(_) | Popup::FileView(_) => {
-            return None;
+            return (None, None);
         } // drawn by their own functions
         Popup::Approve {
             approval, scroll, ..
@@ -2956,8 +3477,8 @@ fn draw_popup(
                 row("F8 / Ctrl+C", "stop active stream or benchmark (never quits Rusty)"),
                 Line::raw(""),
                 section("App & Mouse"),
-                row("Ctrl+T", "toggle skin (Rusty / Classic Norton Commander)"),
-                row("Ctrl+S", "settings (display mode, sort, Vim mode, LLM URL & auth)"),
+                row("Ctrl+T", "cycle skin (Rusty / Classic / Light / Black)"),
+                row("Ctrl+S", "settings (skin, display, Rich/Flat UI, sort, Vim, LLM)"),
                 row("Ctrl+Q", "quit (durable background jobs keep running)"),
                 row("Mouse", "click selects, double click opens (as Enter),"),
                 row("", "right click is Esc; F-keys, ● Status and ≡ Settings click too"),
@@ -3192,7 +3713,7 @@ fn draw_popup(
         }
     }
     f.render_widget(para.block(block), area);
-    first_row.map(|first| (rows, first))
+    (first_row.map(|first| (rows, first)), Some(area))
 }
 
 #[cfg(test)]
@@ -3257,5 +3778,42 @@ mod tests {
             assert_eq!(narrow.chars().count(), 32);
             assert!(narrow.contains('▗') && narrow.contains('▘'), "{narrow:?}");
         }
+    }
+
+    #[test]
+    fn rich_graph_renders_vertical_rgb_gradient_blocks_and_dual_series() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        fn fmt_pct(v: f64) -> String {
+            format!("{v:.0}%")
+        }
+        let g = crate::provider::Graph {
+            series: vec![
+                ("RX".into(), vec![20.0, 50.0, 85.0, 98.0]),
+                ("TX".into(), vec![10.0, 40.0, 30.0, 60.0]),
+            ],
+            max: 100.0,
+            fmt: fmt_pct,
+            bars: Vec::new(),
+        };
+        let mut t = Theme::black();
+        t.rich = true;
+
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        term.draw(|f| draw_graph(f, f.area(), &g, &t)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // Rightmost column (`x = 59`) has 98% fill: bottom plot row (`y = 9`) and top plot row (`y = 0`)
+        // should both be filled blocks with different vertical gradient RGB colors.
+        let top_cell = &buf[(59, 1)];
+        let bot_cell = &buf[(59, 9)];
+        assert!(
+            matches!(bot_cell.symbol(), "█" | "▇" | "▆" | "▅" | "▄" | "▃" | "▂" | "▁"),
+            "expected smooth block bar in Rich mode, got {:?}",
+            bot_cell.symbol()
+        );
+        assert_ne!(
+            top_cell.fg, bot_cell.fg,
+            "vertical gradient should shift RGB color from bottom to crest"
+        );
     }
 }

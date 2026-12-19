@@ -247,6 +247,12 @@ pub struct Theme {
     pub syn_var: Style,
     /// Whether `popup` uses a dark background (safe for foreground-only syntax colors).
     pub popup_dark: bool,
+    /// True for light-canvas themes (e.g. `Light` / Paper) where shadows/scrims tint darker grey.
+    pub light_bg: bool,
+    /// Optional subtle alternating-row background tint used on listings when `rich` is enabled.
+    pub zebra_bg: Option<Color>,
+    /// True when `UiStyle::Rich` is active on a capable terminal (shadows, gradients, zebra, transitions).
+    pub rich: bool,
     /// True on Linux virtual consoles (`TERM=linux`) whose PSF font lacks Braille & eighth-blocks.
     pub limited_font: bool,
     /// True when pure 7-bit ASCII output is enabled (`--ascii`, `DisplayMode::Ascii`, or `LANG=C`).
@@ -258,15 +264,27 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
-    pub const ALL: [fn() -> Theme; 2] = [Theme::rusty, Theme::classic];
+    pub const ALL: [fn() -> Theme; 4] = [Theme::rusty, Theme::classic, Theme::light, Theme::black];
 
     /// Look a skin up by name, adapted for the terminal's color depth and console font limits.
-    /// Accepts `"ubuntu"` as a backwards-compatible alias for `"Rusty"`.
+    /// Accepts `"ubuntu"` as an alias for `"Rusty"`, `"white"`/`"paper"` for `"Light"`,
+    /// and `"noir"`/`"oled"`/`"dark"` for `"Black"`.
     pub fn by_name_for(name: &str, caps: TermCaps) -> Option<Theme> {
         if name.eq_ignore_ascii_case("Rusty") || name.eq_ignore_ascii_case("Ubuntu") {
             Some(Self::rusty_for(caps))
         } else if name.eq_ignore_ascii_case("Classic") {
             Some(Self::classic_for(caps))
+        } else if name.eq_ignore_ascii_case("Light")
+            || name.eq_ignore_ascii_case("White")
+            || name.eq_ignore_ascii_case("Paper")
+        {
+            Some(Self::light_for(caps))
+        } else if name.eq_ignore_ascii_case("Black")
+            || name.eq_ignore_ascii_case("Noir")
+            || name.eq_ignore_ascii_case("OLED")
+            || name.eq_ignore_ascii_case("Dark")
+        {
+            Some(Self::black_for(caps))
         } else {
             None
         }
@@ -296,24 +314,80 @@ impl Theme {
         t
     }
 
+    /// Light (Paper) skin adapted to the detected terminal capabilities (`TrueColor`, `Color256`, `Ansi16`).
+    pub fn light_for(caps: TermCaps) -> Self {
+        let mut t = match caps.colors {
+            ColorCaps::TrueColor => Self::light(),
+            ColorCaps::Color256 => Self::light_256(),
+            ColorCaps::Ansi16 => Self::light_ansi16(),
+        };
+        t.limited_font = caps.limited_font || caps.ascii;
+        t.ascii = caps.ascii;
+        if t.limited_font {
+            t.border_type = BorderType::Plain;
+            t.border_type_active = BorderType::Double;
+        }
+        t
+    }
+
+    /// Black (OLED / Noir) skin adapted to the detected terminal capabilities.
+    pub fn black_for(caps: TermCaps) -> Self {
+        let mut t = match caps.colors {
+            ColorCaps::TrueColor => Self::black(),
+            ColorCaps::Color256 => Self::black_256(),
+            ColorCaps::Ansi16 => Self::black_ansi16(),
+        };
+        t.limited_font = caps.limited_font || caps.ascii;
+        t.ascii = caps.ascii;
+        if t.limited_font {
+            t.border_type = BorderType::Plain;
+            t.border_type_active = BorderType::Double;
+        }
+        t
+    }
+
     /// High-contrast dot style for the top-bar Status button chip (`key_label` background).
     /// Keeps the button's own background so the dot never punches a mismatched block into the bar.
     pub fn status_dot(&self, missing: usize, warn: usize, unknown: usize) -> Style {
         let bg = self.key_label.bg.unwrap_or(Color::Reset);
         let fg = match bg {
-            Color::Rgb(_, _, _) => {
-                if missing > 0 {
-                    rgb(0x991B1B)
+            Color::Rgb(r, g, b) => {
+                // Choose bright vs dark semantic dot based on chip background luminance.
+                let bright_chip =
+                    (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114 > 128_000;
+                if bright_chip {
+                    if missing > 0 {
+                        rgb(0x991B1B)
+                    } else if warn > 0 {
+                        rgb(0x9A3412)
+                    } else if unknown > 0 {
+                        rgb(0x4B5563)
+                    } else {
+                        rgb(0x14532D)
+                    }
+                } else if missing > 0 {
+                    rgb(0xF87171)
                 } else if warn > 0 {
-                    rgb(0x9A3412)
+                    rgb(0xFBBF24)
                 } else if unknown > 0 {
-                    rgb(0x4B5563)
+                    rgb(0x94A3B8)
                 } else {
-                    rgb(0x14532D)
+                    rgb(0x4ADE80)
                 }
             }
-            Color::Indexed(_) => {
-                if missing > 0 {
+            Color::Indexed(idx) => {
+                let dark_chip = (232..=241).contains(&idx);
+                if dark_chip {
+                    if missing > 0 {
+                        Color::Indexed(203)
+                    } else if warn > 0 {
+                        Color::Indexed(221)
+                    } else if unknown > 0 {
+                        Color::Indexed(248)
+                    } else {
+                        Color::Indexed(114)
+                    }
+                } else if missing > 0 {
                     Color::Indexed(124)
                 } else if warn > 0 {
                     Color::Indexed(130)
@@ -433,6 +507,9 @@ impl Theme {
             syn_func: Style::new().fg(rgb(0x89B4FA)),
             syn_var: Style::new().fg(rgb(0xF9E2AF)),
             popup_dark: true,
+            light_bg: false,
+            zebra_bg: Some(rgb(0x360E2A)),
+            rich: false,
             limited_font: false,
             ascii: false,
         }
@@ -523,6 +600,9 @@ impl Theme {
             syn_func: Style::new().fg(Color::Indexed(111)),
             syn_var: Style::new().fg(Color::Indexed(223)),
             popup_dark: true,
+            light_bg: false,
+            zebra_bg: None,
+            rich: false,
             limited_font: false,
             ascii: false,
         }
@@ -601,6 +681,9 @@ impl Theme {
             syn_func: Style::new().fg(Color::LightBlue),
             syn_var: Style::new().fg(Color::White),
             popup_dark: true,
+            light_bg: false,
+            zebra_bg: None,
+            rich: false,
             limited_font: true,
             ascii: false,
         }
@@ -671,7 +754,534 @@ impl Theme {
             syn_func: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
             syn_var: Style::new().fg(Color::LightYellow),
             popup_dark: false,
+            light_bg: false,
+            zebra_bg: None,
+            rich: false,
             limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Light (Paper): crisp soft-white canvas, deep charcoal ink, cool-grey rules and floating white cards.
+    pub fn light() -> Self {
+        let ground = rgb(0xF6F7F9); // soft paper white (clean without harsh #FFFFFF glare)
+        let raised = rgb(0xE6E9EF); // top menu & subtle chrome step
+        let news_bg = rgb(0xDFE4EC); // quiet slate-grey headline bar
+        let card = rgb(0xFFFFFF); // pure crisp white floating popups
+        let ink = rgb(0x181A1F); // deep carbon ink
+        let graphite = rgb(0x2B303A); // strong active border & title pill
+        let border_rest = rgb(0xBCC4D0); // quiet cool-grey inactive rules
+        let muted = rgb(0x5B6472); // secondary slate labels
+        let cursor_bg = rgb(0xD6E0EE); // crisp mist-slate selection bar
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Light",
+            ground: on(ink),
+            panel: on(ink),
+            border: on(border_rest),
+            border_active: on(graphite),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(graphite)
+                .add_modifier(Modifier::BOLD),
+            header: on(rgb(0x374151)).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(rgb(0x0F172A))
+                .bg(cursor_bg)
+                .add_modifier(Modifier::BOLD),
+            dir: on(rgb(0x0D1117)).add_modifier(Modifier::BOLD),
+            exec: on(rgb(0x166534)),
+            link: on(rgb(0x0E7490)),
+            dim: on(rgb(0x6B7280)),
+            ok: on(rgb(0x15803D)),
+            warn: on(rgb(0xB45309)),
+            bad: on(rgb(0xB91C1C)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(rgb(0xDC2626))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(ink).bg(raised),
+            news: Style::new().fg(ink).bg(news_bg),
+            news_accent: Style::new()
+                .fg(graphite)
+                .bg(news_bg)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(muted).bg(news_bg),
+            gate_band: Style::new()
+                .fg(rgb(0x1E1E1E))
+                .bg(rgb(0xF59E0B))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(rgb(0xD97706)).bg(rgb(0x1F2937)),
+            busy: on(rgb(0x6B7280)).add_modifier(Modifier::ITALIC),
+            marked: on(rgb(0x9A3412)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(muted).bg(ground),
+            key_label: Style::new().fg(ink).bg(rgb(0xDCE1EA)),
+            key_disabled: Style::new().fg(rgb(0x9BA3B0)).bg(rgb(0xECEFF4)),
+            cmdline: on(ink),
+            message: on(rgb(0x15803D)),
+            error: on(rgb(0xB91C1C)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(ink).bg(card),
+            popup_border: Style::new().fg(rgb(0x475569)).bg(card),
+            label: Style::new().fg(muted),
+            popup_label: Style::new().fg(rgb(0x334155)).add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(rgb(0x64748B)),
+            popup_ok: Style::new().fg(rgb(0x15803D)).add_modifier(Modifier::BOLD),
+            popup_warn: Style::new().fg(rgb(0xB45309)).add_modifier(Modifier::BOLD),
+            popup_bad: Style::new().fg(rgb(0xB91C1C)).add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new().fg(rgb(0x7C3AED)).add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(rgb(0x15803D)),
+            syn_comment: Style::new()
+                .fg(rgb(0x6B7280))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(rgb(0xC2410C)),
+            syn_type: Style::new().fg(rgb(0x0369A1)),
+            syn_func: Style::new().fg(rgb(0x1D4ED8)),
+            syn_var: Style::new().fg(rgb(0x92400E)),
+            popup_dark: false,
+            light_bg: true,
+            zebra_bg: Some(rgb(0xEEF0F5)),
+            rich: false,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Light skin adapted for 256-color terminals (`xterm-256color` / `tmux` / SSH).
+    fn light_256() -> Self {
+        let ground = Color::Indexed(255); // #eeeeee soft white
+        let raised = Color::Indexed(253); // #dadada light grey chrome
+        let news_bg = Color::Indexed(252); // #d0d0d0
+        let card = Color::Indexed(231); // #ffffff crisp white popup
+        let ink = Color::Indexed(234); // #1c1c1c deep charcoal
+        let graphite = Color::Indexed(237); // #3a3a3a
+        let muted = Color::Indexed(242); // #6c6c6c
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Light",
+            ground: on(ink),
+            panel: on(ink),
+            border: on(Color::Indexed(249)),
+            border_active: on(graphite),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(card)
+                .bg(graphite)
+                .add_modifier(Modifier::BOLD),
+            header: on(Color::Indexed(238)).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(Color::Indexed(232))
+                .bg(Color::Indexed(189))
+                .add_modifier(Modifier::BOLD),
+            dir: on(Color::Indexed(232)).add_modifier(Modifier::BOLD),
+            exec: on(Color::Indexed(22)),
+            link: on(Color::Indexed(24)),
+            dim: on(muted),
+            ok: on(Color::Indexed(28)),
+            warn: on(Color::Indexed(130)),
+            bad: on(Color::Indexed(124)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(card)
+                .bg(Color::Indexed(160))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(ink).bg(raised),
+            news: Style::new().fg(ink).bg(news_bg),
+            news_accent: Style::new()
+                .fg(graphite)
+                .bg(news_bg)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(muted).bg(news_bg),
+            gate_band: Style::new()
+                .fg(Color::Indexed(232))
+                .bg(Color::Indexed(214))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new()
+                .fg(Color::Indexed(172))
+                .bg(Color::Indexed(235)),
+            busy: on(muted).add_modifier(Modifier::ITALIC),
+            marked: on(Color::Indexed(130)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(muted).bg(ground),
+            key_label: Style::new().fg(ink).bg(Color::Indexed(252)),
+            key_disabled: Style::new().fg(Color::Indexed(246)).bg(Color::Indexed(254)),
+            cmdline: on(ink),
+            message: on(Color::Indexed(28)),
+            error: on(Color::Indexed(124)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(ink).bg(card),
+            popup_border: Style::new().fg(Color::Indexed(240)).bg(card),
+            label: Style::new().fg(muted),
+            popup_label: Style::new()
+                .fg(Color::Indexed(238))
+                .add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(Color::Indexed(244)),
+            popup_ok: Style::new()
+                .fg(Color::Indexed(28))
+                .add_modifier(Modifier::BOLD),
+            popup_warn: Style::new()
+                .fg(Color::Indexed(130))
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(Color::Indexed(124))
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::Indexed(92))
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::Indexed(28)),
+            syn_comment: Style::new()
+                .fg(Color::Indexed(244))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(Color::Indexed(166)),
+            syn_type: Style::new().fg(Color::Indexed(24)),
+            syn_func: Style::new().fg(Color::Indexed(26)),
+            syn_var: Style::new().fg(Color::Indexed(94)),
+            popup_dark: false,
+            light_bg: true,
+            zebra_bg: None,
+            rich: false,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Light skin for 16-color ANSI consoles (`TERM=linux` / serial TTYs).
+    fn light_ansi16() -> Self {
+        let ground = Color::White;
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Light",
+            ground: on(Color::Black),
+            panel: on(Color::Black),
+            border: on(Color::DarkGray),
+            border_active: on(Color::Black),
+            border_type: BorderType::Plain,
+            border_type_active: BorderType::Double,
+            title_active: Style::new()
+                .fg(Color::White)
+                .bg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+            header: on(Color::Black).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(Color::White)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+            dir: on(Color::Black).add_modifier(Modifier::BOLD),
+            exec: on(Color::Green),
+            link: on(Color::Cyan),
+            dim: on(Color::DarkGray),
+            ok: on(Color::Green),
+            warn: on(Color::Yellow),
+            bad: on(Color::Red).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(Color::Black).bg(Color::Gray),
+            news: Style::new().fg(Color::Black).bg(Color::Gray),
+            news_accent: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(Color::DarkGray).bg(Color::Gray),
+            gate_band: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::Yellow).bg(Color::Black),
+            busy: on(Color::DarkGray),
+            marked: on(Color::Magenta).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(Color::DarkGray).bg(Color::White),
+            key_label: Style::new().fg(Color::Black).bg(Color::Gray),
+            key_disabled: Style::new().fg(Color::DarkGray).bg(Color::White),
+            cmdline: on(Color::Black),
+            message: on(Color::Green),
+            error: on(Color::Red).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(Color::Black).bg(Color::White),
+            popup_border: Style::new().fg(Color::Black).bg(Color::White),
+            label: Style::new().fg(Color::DarkGray),
+            popup_label: Style::new().fg(Color::Black).add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(Color::DarkGray),
+            popup_ok: Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            popup_warn: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            popup_bad: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::Green),
+            syn_comment: Style::new().fg(Color::DarkGray),
+            syn_number: Style::new().fg(Color::Red),
+            syn_type: Style::new().fg(Color::Blue),
+            syn_func: Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
+            syn_var: Style::new().fg(Color::Black),
+            popup_dark: false,
+            light_bg: true,
+            zebra_bg: None,
+            rich: false,
+            limited_font: true,
+            ascii: false,
+        }
+    }
+
+    /// Black (OLED / Noir): deep obsidian ground, sleek gunmetal chrome, crisp silver-white ink & rules.
+    pub fn black() -> Self {
+        let ground = rgb(0x090A0D); // deep obsidian black (allows crisp #000000 drop shadows)
+        let raised = rgb(0x13161E); // elevated gunmetal menu bar & floating modal cards
+        let news_bg = rgb(0x171B24); // subtle smoked-slate headline bar
+        let silver = rgb(0xE2E8F0); // razor-sharp active border & inverted title pill
+        let border_rest = rgb(0x2D3340); // quiet gunmetal inactive rules
+        let cursor_bg = rgb(0x242B38); // clean steel-slate active row highlight
+        let text = rgb(0xE6E9EF);
+        let muted = rgb(0x7D8698);
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Black",
+            ground: on(text),
+            panel: on(text),
+            border: on(border_rest),
+            border_active: on(silver),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(ground)
+                .bg(silver)
+                .add_modifier(Modifier::BOLD),
+            header: on(rgb(0xCBD5E1)).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(cursor_bg)
+                .add_modifier(Modifier::BOLD),
+            dir: on(rgb(0xFFFFFF)).add_modifier(Modifier::BOLD),
+            exec: on(rgb(0x4ADE80)),
+            link: on(rgb(0x38BDF8)),
+            dim: on(rgb(0x6E7687)),
+            ok: on(rgb(0x4ADE80)),
+            warn: on(rgb(0xFBBF24)),
+            bad: on(rgb(0xF87171)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(rgb(0xFFFFFF))
+                .bg(rgb(0xDC2626))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(text).bg(raised),
+            news: Style::new().fg(text).bg(news_bg),
+            news_accent: Style::new()
+                .fg(silver)
+                .bg(news_bg)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(muted).bg(news_bg),
+            gate_band: Style::new()
+                .fg(rgb(0x090A0D))
+                .bg(rgb(0xFBBF24))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(rgb(0xFBBF24)).bg(rgb(0x090A0D)),
+            busy: on(rgb(0x6E7687)).add_modifier(Modifier::ITALIC),
+            marked: on(rgb(0xFDE047)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(muted).bg(ground),
+            key_label: Style::new().fg(text).bg(rgb(0x222733)),
+            key_disabled: Style::new().fg(rgb(0x4B5263)).bg(rgb(0x13161E)),
+            cmdline: on(text),
+            message: on(rgb(0x4ADE80)),
+            error: on(rgb(0xF87171)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(text).bg(raised),
+            popup_border: Style::new().fg(rgb(0x94A3B8)).bg(raised),
+            label: Style::new().fg(muted),
+            popup_label: Style::new()
+                .fg(rgb(0xCBD5E1))
+                .add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(rgb(0x7D8698)),
+            popup_ok: Style::new().fg(rgb(0x4ADE80)),
+            popup_warn: Style::new()
+                .fg(rgb(0xFBBF24))
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(rgb(0xF87171))
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(rgb(0xC084FC))
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(rgb(0x86EFAC)),
+            syn_comment: Style::new()
+                .fg(rgb(0x6B7280))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(rgb(0xFDBA74)),
+            syn_type: Style::new().fg(rgb(0x67E8F9)),
+            syn_func: Style::new().fg(rgb(0x60A5FA)),
+            syn_var: Style::new().fg(rgb(0xFDE68A)),
+            popup_dark: true,
+            light_bg: false,
+            zebra_bg: Some(rgb(0x101319)),
+            rich: false,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Black (OLED / Noir) skin adapted for 256-color terminals.
+    fn black_256() -> Self {
+        let ground = Color::Indexed(232); // #080808 jet black
+        let raised = Color::Indexed(235); // #262626 gunmetal
+        let news_bg = Color::Indexed(236); // #303030
+        let silver = Color::Indexed(254); // #e4e4e4
+        let text = Color::Indexed(255);
+        let muted = Color::Indexed(245);
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Black",
+            ground: on(text),
+            panel: on(text),
+            border: on(Color::Indexed(239)),
+            border_active: on(silver),
+            border_type: BorderType::Rounded,
+            border_type_active: BorderType::Rounded,
+            title_active: Style::new()
+                .fg(ground)
+                .bg(silver)
+                .add_modifier(Modifier::BOLD),
+            header: on(Color::Indexed(252)).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(text)
+                .bg(Color::Indexed(238))
+                .add_modifier(Modifier::BOLD),
+            dir: on(text).add_modifier(Modifier::BOLD),
+            exec: on(Color::Indexed(114)),
+            link: on(Color::Indexed(81)),
+            dim: on(muted),
+            ok: on(Color::Indexed(114)),
+            warn: on(Color::Indexed(221)),
+            bad: on(Color::Indexed(203)).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(text)
+                .bg(Color::Indexed(160))
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(text).bg(raised),
+            news: Style::new().fg(text).bg(news_bg),
+            news_accent: Style::new()
+                .fg(silver)
+                .bg(news_bg)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(muted).bg(news_bg),
+            gate_band: Style::new()
+                .fg(ground)
+                .bg(Color::Indexed(221))
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::Indexed(221)).bg(ground),
+            busy: on(muted).add_modifier(Modifier::ITALIC),
+            marked: on(Color::Indexed(227)).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(muted).bg(ground),
+            key_label: Style::new().fg(text).bg(Color::Indexed(237)),
+            key_disabled: Style::new().fg(Color::Indexed(241)).bg(raised),
+            cmdline: on(text),
+            message: on(Color::Indexed(114)),
+            error: on(Color::Indexed(203)).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(text).bg(raised),
+            popup_border: Style::new().fg(Color::Indexed(248)).bg(raised),
+            label: Style::new().fg(muted),
+            popup_label: Style::new()
+                .fg(Color::Indexed(252))
+                .add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(muted),
+            popup_ok: Style::new().fg(Color::Indexed(114)),
+            popup_warn: Style::new()
+                .fg(Color::Indexed(221))
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(Color::Indexed(203))
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::Indexed(177))
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::Indexed(114)),
+            syn_comment: Style::new()
+                .fg(Color::Indexed(244))
+                .add_modifier(Modifier::ITALIC),
+            syn_number: Style::new().fg(Color::Indexed(215)),
+            syn_type: Style::new().fg(Color::Indexed(117)),
+            syn_func: Style::new().fg(Color::Indexed(111)),
+            syn_var: Style::new().fg(Color::Indexed(223)),
+            popup_dark: true,
+            light_bg: false,
+            zebra_bg: None,
+            rich: false,
+            limited_font: false,
+            ascii: false,
+        }
+    }
+
+    /// Black (Noir) skin for 16-color consoles (`TERM=linux` / serial TTYs).
+    fn black_ansi16() -> Self {
+        let ground = Color::Black;
+        let on = |fg: Color| Style::new().fg(fg).bg(ground);
+        Self {
+            name: "Black",
+            ground: on(Color::White),
+            panel: on(Color::White),
+            border: on(Color::DarkGray),
+            border_active: on(Color::White),
+            border_type: BorderType::Plain,
+            border_type_active: BorderType::Double,
+            title_active: Style::new()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+            header: on(Color::White).add_modifier(Modifier::BOLD),
+            cursor: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+            dir: on(Color::White).add_modifier(Modifier::BOLD),
+            exec: on(Color::LightGreen),
+            link: on(Color::LightCyan),
+            dim: on(Color::DarkGray),
+            ok: on(Color::LightGreen),
+            warn: on(Color::LightYellow),
+            bad: on(Color::LightRed).add_modifier(Modifier::BOLD),
+            armed: Style::new()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+            menu_bar: Style::new().fg(Color::White).bg(Color::Black),
+            news: Style::new().fg(Color::Gray).bg(Color::Black),
+            news_accent: Style::new()
+                .fg(Color::White)
+                .bg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+            news_dim: Style::new().fg(Color::DarkGray).bg(Color::Black),
+            gate_band: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+            gate_stripe: Style::new().fg(Color::LightYellow).bg(Color::Black),
+            busy: on(Color::DarkGray),
+            marked: on(Color::LightYellow).add_modifier(Modifier::BOLD),
+            key_num: Style::new().fg(Color::Gray).bg(Color::Black),
+            key_label: Style::new().fg(Color::Black).bg(Color::Gray),
+            key_disabled: Style::new().fg(Color::DarkGray).bg(Color::Black),
+            cmdline: on(Color::White),
+            message: on(Color::LightGreen),
+            error: on(Color::LightRed).add_modifier(Modifier::BOLD),
+            popup: Style::new().fg(Color::White).bg(Color::Black),
+            popup_border: Style::new().fg(Color::White).bg(Color::Black),
+            label: Style::new().fg(Color::Gray),
+            popup_label: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            popup_dim: Style::new().fg(Color::Gray),
+            popup_ok: Style::new().fg(Color::LightGreen),
+            popup_warn: Style::new()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+            popup_bad: Style::new()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+            syn_keyword: Style::new()
+                .fg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD),
+            syn_string: Style::new().fg(Color::LightGreen),
+            syn_comment: Style::new().fg(Color::Gray),
+            syn_number: Style::new().fg(Color::LightYellow),
+            syn_type: Style::new().fg(Color::LightCyan),
+            syn_func: Style::new().fg(Color::LightBlue),
+            syn_var: Style::new().fg(Color::White),
+            popup_dark: true,
+            light_bg: false,
+            zebra_bg: None,
+            rich: false,
+            limited_font: true,
             ascii: false,
         }
     }

@@ -3,6 +3,23 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.13.0] - 2026-12-19
+
+### Added
+- **Two New Skins — `Light` (Paper) & `Black` (OLED / Noir) (`Ctrl+T` cycles all 4 skins):**
+  - **`Light` (Paper):** Soft off-white canvas (`#F6F7F9`), deep charcoal ink (`#181A1F`), cool-grey rules, graphite active title pill, mist-slate selection highlight, crisp floating `#FFFFFF` modals, and tuned light-mode IDE syntax & semantic colors (`white`/`paper` config aliases).
+  - **`Black` (OLED / Noir):** Deep obsidian canvas (`#090A0D`), elevated gunmetal chrome & keycaps (`#13161E` / `#222733`), razor-sharp silver-white active borders & inverted title pill, steel-slate cursor, luminance-aware `● Status` indicator, and vibrant dark-OLED syntax colors (`noir`/`oled`/`dark` config aliases).
+  - Both skins ship with full `256-color`, `16-color`, and pure `ASCII` fallbacks.
+- **`UI style: Rich / Flat` Setting (`Ctrl+S` → `UI style`) & TrueColor Visual Polish:**
+  - **`Rich` (default on TrueColor terminals; auto-falls back to `Flat` on 16-color/ASCII/serial):**
+    - **Modal backdrop dimming + 2×1 shaded drop shadows** around every popup (`Settings`, `Search`, `Help`, `F3 View`, `Status`, `Approve`, `Transfer`, etc., plus classic black shadows on `Classic`).
+    - **High-resolution 1/8th-block vertical-gradient area graphs (`▁▂▃▄▅▆▇█`)** across `Performance`, `Network` (with contrasting dual-series RX/TX overlay), and `Agent` live decode-speed charts, plus smooth per-cell RGB gradients on top bars, section headers (`░▒▓`), gauges, per-core CPU meters, and Agent GPU/VRAM/CTX bars.
+    - **Subtle zebra row striping** on panel listings and **crisp ~130 ms ease-out micro-transitions** on panel focus switches and modal opens (zero idle CPU once settled).
+  - **`Flat`:** Pure solid colors, classic Braille graphs, zero shadows or transitions.
+
+### Improved
+- **Top-Bar Dual-Panel Visibility in `Detail` & `Full` Layouts:** Always shows both `Left: <panel>` and `Right: <panel>` with a `▸` active marker (plus `[Detail]` / `[Full]` badge) so you always see what panel `Tab` will switch to.
+
 ## [1.12.1] - 2026-12-19
 
 ### Improved

@@ -195,6 +195,11 @@ pub struct App {
     saved_agent: Option<Box<dyn Provider>>,
     /// Last Search specification used in this session (reused to preserve mode/flags on Ctrl+F).
     last_search: Option<crate::provider::find::SearchSpec>,
+    /// Micro-transition clocks (zero idle CPU: only active for ~130 ms on focus/modal changes).
+    focus_anim: Option<Instant>,
+    popup_anim: Option<Instant>,
+    last_active_seen: usize,
+    last_popup_seen: bool,
 }
 
 pub(super) fn home() -> PathBuf {
@@ -260,6 +265,10 @@ impl App {
             host: crate::ticker::hostname(),
             saved_agent: None,
             last_search: None,
+            focus_anim: None,
+            popup_anim: None,
+            last_active_seen: 0,
+            last_popup_seen: false,
         };
         app.apply_config();
         if let Some(why) = broken {
@@ -286,6 +295,11 @@ impl App {
         if let Some(t) = Theme::by_name_for(&self.config.skin, caps) {
             self.theme = t;
         }
+        self.theme.rich = self.config.ui_style == crate::config::UiStyle::Rich
+            && !caps.limited_font
+            && !caps.ascii
+            && (caps.colors == crate::theme::ColorCaps::TrueColor
+                || self.theme.name == "Classic");
         self.probe.set_llm_url(&self.config.llm_url);
         crate::llm::set_api_key_env(&self.config.llm_api_key_env);
         for p in &mut self.panels {
@@ -335,6 +349,44 @@ impl App {
 
     pub fn any_loading(&self) -> bool {
         self.panels.iter().any(|p| p.provider.loading())
+    }
+
+    /// True during the brief (~130 ms) ease-out transition after a panel focus switch or modal open.
+    /// Returns false immediately once settled so idle CPU stays at zero.
+    pub fn animating(&self) -> bool {
+        if !self.theme.rich || cfg!(test) {
+            return false;
+        }
+        const ANIM_WINDOW: Duration = Duration::from_millis(140);
+        self.focus_anim
+            .is_some_and(|t| t.elapsed() < ANIM_WINDOW)
+            || self
+                .popup_anim
+                .is_some_and(|t| t.elapsed() < ANIM_WINDOW)
+    }
+
+    /// Cubic ease-out progress (`0.0..=1.0`) for panel focus crossfade (`1.0` when settled or Flat).
+    pub fn focus_progress(&self) -> f32 {
+        if !self.theme.rich || cfg!(test) {
+            return 1.0;
+        }
+        let Some(at) = self.focus_anim else {
+            return 1.0;
+        };
+        let t = (at.elapsed().as_secs_f32() / 0.13).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Cubic ease-out progress (`0.0..=1.0`) for modal backdrop fade-in (`1.0` when settled or Flat).
+    pub fn popup_progress(&self) -> f32 {
+        if !self.theme.rich || cfg!(test) {
+            return 1.0;
+        }
+        let Some(at) = self.popup_anim else {
+            return 1.0;
+        };
+        let t = (at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
     }
 
     /// Stop any in-flight Agent stream, tool, or benchmark before exiting.
@@ -1302,6 +1354,21 @@ impl App {
             }
         }
         let mut mutated = false;
+        if self.active != self.last_active_seen {
+            self.last_active_seen = self.active;
+            if self.theme.rich {
+                self.focus_anim = Some(Instant::now());
+            }
+        }
+        let popup_open = self.popup.is_some();
+        if popup_open && !self.last_popup_seen {
+            if self.theme.rich {
+                self.popup_anim = Some(Instant::now());
+            }
+        } else if !popup_open {
+            self.popup_anim = None;
+        }
+        self.last_popup_seen = popup_open;
         for side in 0..2 {
             self.panels[side].poll();
             if let Some((text, error)) = self.panels[side].provider.take_bench_verdict() {

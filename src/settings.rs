@@ -4,7 +4,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{App, Layout, Popup};
-use crate::config::{DisplayMode, FileSort, Headline, LayoutPref, Refresh};
+use crate::config::{DisplayMode, FileSort, Headline, LayoutPref, Refresh, UiStyle};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum Setting {
     Editor,
     Skin,
     Display,
+    UiStyle,
     FileSort,
     VimKeys,
     Layout,
@@ -27,10 +28,11 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 15] = [
+    pub const ALL: [Setting; 16] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
+        Setting::UiStyle,
         Setting::FileSort,
         Setting::VimKeys,
         Setting::Layout,
@@ -57,6 +59,7 @@ impl Setting {
             Setting::Editor => "Editor",
             Setting::Skin => "Skin",
             Setting::Display => "Display mode",
+            Setting::UiStyle => "UI style",
             Setting::FileSort => "File sort",
             Setting::VimKeys => "Vim navigation",
             Setting::Layout => "Layout at start",
@@ -80,6 +83,9 @@ impl Setting {
             Setting::Skin => "also Ctrl+T",
             Setting::Display => {
                 "auto / truecolor / 256 / 16-color / ASCII (fix tmux or serial console live)"
+            }
+            Setting::UiStyle => {
+                "rich: shadows, backdrop dim, gradients, zebra rows & transitions; flat: solid"
             }
             Setting::FileSort => "Files panel order: name, size, modified, or extension (also Alt+S)",
             Setting::VimKeys => "on: j/k/h/l/g/G and / navigate panels when command line is empty",
@@ -149,6 +155,13 @@ impl App {
                     format!("auto → {}", effective.summary())
                 } else {
                     c.display.label().to_string()
+                }
+            }
+            Setting::UiStyle => {
+                if c.ui_style == UiStyle::Rich && !self.theme.rich {
+                    "rich (flat on this TTY)".into()
+                } else {
+                    c.ui_style.label().to_string()
                 }
             }
             Setting::FileSort => c.file_sort.label().to_string(),
@@ -229,6 +242,7 @@ impl App {
                 let cur = self.display_override.take().unwrap_or(c.display);
                 c.display = cycle(&DisplayMode::ALL, cur, dir);
             }
+            Setting::UiStyle => c.ui_style = cycle(&UiStyle::ALL, c.ui_style, dir),
             Setting::FileSort => c.file_sort = cycle(&FileSort::ALL, c.file_sort, dir),
             Setting::VimKeys => c.vim_keys = !c.vim_keys,
             Setting::Layout => {

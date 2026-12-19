@@ -1666,13 +1666,96 @@ fn ctrl_c_never_quits() {
 #[test]
 fn ctrl_t_switches_skin() {
     let (_dir, mut app) = setup();
-    let before = app.theme.name;
-    app.handle_key(KeyEvent {
-        modifiers: KeyModifiers::CONTROL,
-        ..key(KeyCode::Char('t'))
-    });
-    assert_ne!(app.theme.name, before);
+    assert_eq!(app.theme.name, "Rusty");
+    app.handle_key(ctrl('t'));
+    assert_eq!(app.theme.name, "Classic");
+    app.handle_key(ctrl('t'));
+    assert_eq!(app.theme.name, "Light");
+    assert!(app.theme.light_bg);
+    app.handle_key(ctrl('t'));
+    assert_eq!(app.theme.name, "Black");
+    assert!(!app.theme.light_bg && app.theme.popup_dark);
+    app.handle_key(ctrl('t'));
+    assert_eq!(app.theme.name, "Rusty");
     assert!(app.cmdline.is_empty(), "ctrl+t is not typed");
+}
+
+#[test]
+fn light_theme_and_rich_vs_flat_ui_style_render_gradients_zebra_and_shadows() {
+    use ratatui::style::Color;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (dir, mut app) = setup();
+    fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    fs::write(dir.path().join("beta.txt"), "b").unwrap();
+    fs::write(dir.path().join("gamma.txt"), "c").unwrap();
+    app.refresh_all();
+
+    // Switch to Light theme (Paper) in default Rich mode.
+    app.config.skin = "paper".into();
+    app.apply_config();
+    assert_eq!(app.theme.name, "Light");
+    assert!(app.theme.light_bg && app.theme.rich);
+    assert!(app.theme.zebra_bg.is_some());
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buf_rich = term.backend().buffer().clone();
+    // Top menu bar left and middle-left background cells differ due to subtle RGB gradient.
+    assert_ne!(
+        buf_rich[(1, 0)].bg,
+        buf_rich[(45, 0)].bg,
+        "Rich mode should render a subtle horizontal gradient across the top menu bar"
+    );
+
+    // Open Settings modal in Rich mode: corner background cell (0, 2) gets dimmed by backdrop scrim.
+    let before_scrim = buf_rich[(0, 2)].bg;
+    app.open_settings();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buf_modal_rich = term.backend().buffer().clone();
+    assert_ne!(
+        buf_modal_rich[(0, 2)].bg,
+        before_scrim,
+        "Rich mode should softly dim the backdrop behind open modals"
+    );
+
+    // Switch UI style to Flat: backdrop stays un-dimmed and menu bar is uniform solid color.
+    app.config.ui_style = crate::config::UiStyle::Flat;
+    app.apply_config();
+    assert!(!app.theme.rich);
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buf_modal_flat = term.backend().buffer().clone();
+    assert_eq!(
+        buf_modal_flat[(1, 0)].bg,
+        buf_modal_flat[(45, 0)].bg,
+        "Flat mode should keep menu bar solid"
+    );
+    assert_eq!(
+        buf_modal_flat[(0, 2)].bg,
+        app.theme.ground.bg.unwrap_or(Color::Reset),
+        "Flat mode should not dim the backdrop"
+    );
+
+    // Black (OLED / Noir) theme renders cleanly in Rich mode and top bar shows both panels in Detail/Full.
+    app.popup = None;
+    app.config.skin = "noir".into();
+    app.config.ui_style = crate::config::UiStyle::Rich;
+    app.apply_config();
+    assert_eq!(app.theme.name, "Black");
+    assert!(app.theme.rich && app.theme.popup_dark);
+    app.switch_source(1, Source::Performance).unwrap();
+    app.active = 1;
+    app.layout = Layout::Detail;
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let top_row: String = (0..110)
+        .map(|x| term.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(
+        top_row.contains("Left: Files")
+            && top_row.contains("▸ Right: Performance")
+            && top_row.contains("[Detail]"),
+        "expected both panels and active marker in Detail layout top bar: {top_row}"
+    );
 }
 
 fn ctrl(c: char) -> KeyEvent {
