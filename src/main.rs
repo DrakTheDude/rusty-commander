@@ -13,6 +13,7 @@ mod mcp;
 mod net;
 mod provider;
 mod rmtree;
+mod session;
 mod settings;
 mod theme;
 mod ticker;
@@ -231,6 +232,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             app.after_terminal(result, run.verify);
         }
     }
+    // Save last workspace (panels, folders, active side, layout) when Restore session is enabled.
+    app.save_session();
     // Quitting with jobs still running (confirmed): stop them the way Ctrl+C does, so a
     // half-done copy removes its partial file, and give them a moment to do it.
     app.stop_background();

@@ -3862,3 +3862,116 @@ fn archive_f5_extracts_member_into_opposite_panel_via_app_fkey() {
         "# Extracted OK\n"
     );
 }
+
+#[test]
+fn session_save_and_restore_panels_folders_active_and_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("workspace");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("alpha.txt"), "a").unwrap();
+    fs::write(sub.join("target.txt"), "b").unwrap();
+    let cfg = dir.path().join("config.toml");
+    let session_path = dir.path().join("state").join("session.json");
+
+    let mut app = App::new(dir.path().to_path_buf(), cfg.clone()).unwrap();
+    assert!(app.config.restore_session);
+    app.session_file = Some(session_path.clone());
+    app.open_files(0, sub.clone(), Some("target.txt".into()))
+        .unwrap();
+    app.switch_source(1, Source::Agent).unwrap();
+    app.active = 1;
+    app.layout = Layout::Detail;
+    app.save_session();
+    assert!(session_path.exists());
+
+    let mut reopened = App::new(dir.path().to_path_buf(), cfg).unwrap();
+    reopened.restore_session_from(&session_path);
+    assert_eq!(reopened.panels[0].provider.source(), Source::Files);
+    assert_eq!(
+        reopened.panels[0].provider.current_dir(),
+        Some(sub.as_path())
+    );
+    assert_eq!(
+        reopened.panels[0].key_at(reopened.panels[0].cursor).as_deref(),
+        Some("target.txt")
+    );
+    assert_eq!(reopened.panels[1].provider.source(), Source::Agent);
+    assert_eq!(reopened.active, 1);
+    assert_eq!(reopened.layout, Layout::Detail);
+}
+
+#[test]
+fn session_restore_disabled_leaves_default_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let cfg = dir.path().join("config.toml");
+    let session_path = dir.path().join("state").join("session.json");
+
+    let mut app = App::new(dir.path().to_path_buf(), cfg.clone()).unwrap();
+    app.session_file = Some(session_path.clone());
+    app.open_files(0, sub.clone(), None).unwrap();
+    app.switch_source(1, Source::Agent).unwrap();
+    app.active = 1;
+    app.layout = Layout::Detail;
+    app.save_session();
+
+    // Disable Restore session in Settings and verify it persists to config.toml.
+    app.change_setting(crate::settings::Setting::RestoreSession, 1);
+    assert!(!app.config.restore_session);
+    assert_eq!(
+        app.setting_value(crate::settings::Setting::RestoreSession),
+        "off"
+    );
+
+    let mut reopened = App::new(dir.path().to_path_buf(), cfg).unwrap();
+    assert!(!reopened.config.restore_session);
+    reopened.restore_session_from(&session_path);
+    assert_eq!(reopened.panels[0].provider.source(), Source::Files);
+    assert_eq!(reopened.panels[0].provider.current_dir(), Some(dir.path()));
+    assert_eq!(reopened.panels[1].provider.source(), Source::Files);
+    assert_eq!(reopened.active, 0);
+    assert_eq!(reopened.layout, Layout::Split);
+}
+
+#[test]
+fn session_restore_handles_vanished_folder_and_unavailable_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    fs::create_dir(&keep).unwrap();
+    let cfg = dir.path().join("config.toml");
+    let session_path = dir.path().join("state").join("session.json");
+
+    crate::session::save(
+        &session_path,
+        &crate::session::WorkspaceSession {
+            left: crate::session::PanelSnapshot {
+                source: "files".into(),
+                last_dir: dir.path().join("deleted_dir"),
+                cursor_key: None,
+            },
+            right: crate::session::PanelSnapshot {
+                // Test caps pin k8s as Cap::Missing, so switch_source fails and falls back to Files.
+                source: "kubernetes".into(),
+                last_dir: keep.clone(),
+                cursor_key: None,
+            },
+            active: 99,
+            layout: crate::config::LayoutPref::Full,
+        },
+    )
+    .unwrap();
+
+    let mut reopened = App::new(dir.path().to_path_buf(), cfg).unwrap();
+    reopened.restore_session_from(&session_path);
+    assert_eq!(reopened.panels[0].provider.source(), Source::Files);
+    assert_eq!(reopened.panels[0].provider.current_dir(), Some(dir.path()));
+    assert_eq!(reopened.panels[1].provider.source(), Source::Files);
+    assert_eq!(
+        reopened.panels[1].provider.current_dir(),
+        Some(keep.as_path())
+    );
+    assert_eq!(reopened.active, 1);
+    assert_eq!(reopened.layout, Layout::Full);
+    assert!(reopened.message.is_none());
+}

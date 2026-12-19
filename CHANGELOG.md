@@ -3,6 +3,14 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.14.0] - 2026-12-19
+
+### Added
+- **Workspace Session Restore (`Ctrl+S` → `Restore session`, default `on`):**
+  - Automatically saves your workspace on exit to `$XDG_STATE_HOME/rusty-commander/session.json` — including both panels' active sources (`Agent`, `Files`, `Performance`, `Containers`, `Kubernetes`, `Services`, `Processes`, `Network`, `Jobs`, `Applications`, `Search`), their folders, selected item keys, active side, and current layout (`Split`, `Detail`, or `Full`) — and seamlessly restores it on reopen.
+  - Turning **`Restore session`** off in Settings reverts startup to fresh dual-pane `Files` in your launch directory using `Layout at start`.
+  - Hardened persistence: `0700` state directory, atomic `0600` `O_CREAT|O_EXCL|O_NOFOLLOW` writes, `O_NOFOLLOW|O_NONBLOCK` + regular-file/owner/64 KiB cap reads (protected inside `app_private_dirs()`), and silent fallback to `Files` if a saved folder was deleted or a provider is unavailable.
+
 ## [1.13.0] - 2026-12-19
 
 ### Added

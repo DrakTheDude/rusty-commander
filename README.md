@@ -226,7 +226,7 @@ rusty-commander [OPTIONS]
 | `Ctrl+O` | Drop into your interactive shell in the active folder (`Ctrl+D` or `exit` returns) |
 | `bg <cmd>` | Run `<cmd>` as a detached durable background shell job (`F2 → Jobs`) |
 | `Ctrl+T` | Cycle skin (**Rusty** / **Classic** / **Light** / **Black**) |
-| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, **UI style** Rich/Flat, File sort, Vim mode, Delete to Trash, layout, refresh, editor, LLM URL/model/API key env) |
+| `Ctrl+S` | Open **Settings** (`~/.config/rusty-commander/config.toml` — skin, live **Display mode**, **UI style** Rich/Flat, File sort, Vim mode, Delete to Trash, layout, **Restore session**, refresh, editor, LLM URL/model/API key env) |
 | `● Status` (top bar) | Click to toggle **System Status** (host, uptime, display mode, all 5 subsystem checks, LLM & MCP servers, durable jobs) |
 | `Ctrl+Q` / `×` | Quit (durable background jobs keep running) |
 

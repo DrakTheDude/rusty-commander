@@ -16,6 +16,7 @@ pub enum Setting {
     FileSort,
     VimKeys,
     Layout,
+    RestoreSession,
     Refresh,
     Hidden,
     Mouse,
@@ -28,7 +29,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 16] = [
+    pub const ALL: [Setting; 17] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
@@ -36,6 +37,7 @@ impl Setting {
         Setting::FileSort,
         Setting::VimKeys,
         Setting::Layout,
+        Setting::RestoreSession,
         Setting::Refresh,
         Setting::Hidden,
         Setting::Mouse,
@@ -63,6 +65,7 @@ impl Setting {
             Setting::FileSort => "File sort",
             Setting::VimKeys => "Vim navigation",
             Setting::Layout => "Layout at start",
+            Setting::RestoreSession => "Restore session",
             Setting::Refresh => "Auto-refresh",
             Setting::Hidden => "Hidden files",
             Setting::Mouse => "Mouse",
@@ -89,7 +92,10 @@ impl Setting {
             }
             Setting::FileSort => "Files panel order: name, size, modified, or extension (also Alt+S)",
             Setting::VimKeys => "on: j/k/h/l/g/G and / navigate panels when command line is empty",
-            Setting::Layout => "F9 changes it for this session",
+            Setting::Layout => "starting layout when Restore session is off (F9 changes live)",
+            Setting::RestoreSession => {
+                "on: reopen last panels, folders, active side & layout on start"
+            }
             Setting::Refresh => "how often panels re-read on their own",
             Setting::Hidden => "dot-files in Files panels",
             Setting::Mouse => "on: click ≡, rows, keys; select text with Shift+drag",
@@ -121,6 +127,14 @@ pub fn layout_from(p: LayoutPref) -> Layout {
         LayoutPref::Split => Layout::Split,
         LayoutPref::Detail => Layout::Detail,
         LayoutPref::Full => Layout::Full,
+    }
+}
+
+pub fn layout_pref_from(l: Layout) -> LayoutPref {
+    match l {
+        Layout::Split => LayoutPref::Split,
+        Layout::Detail => LayoutPref::Detail,
+        Layout::Full => LayoutPref::Full,
     }
 }
 
@@ -167,6 +181,7 @@ impl App {
             Setting::FileSort => c.file_sort.label().to_string(),
             Setting::VimKeys => on_off(c.vim_keys),
             Setting::Layout => layout_from(c.layout).label().to_string(),
+            Setting::RestoreSession => on_off(c.restore_session),
             Setting::Refresh => c.refresh.label().to_string(),
             Setting::Hidden => if c.show_hidden { "shown" } else { "hidden" }.to_string(),
             Setting::Mouse => on_off(c.mouse),
@@ -250,6 +265,7 @@ impl App {
                 c.layout = cycle(&[Split, Detail, Full], c.layout, dir);
                 self.layout = layout_from(c.layout);
             }
+            Setting::RestoreSession => c.restore_session = !c.restore_session,
             Setting::Refresh => c.refresh = cycle(&Refresh::ALL, c.refresh, dir),
             Setting::Hidden => c.show_hidden = !c.show_hidden,
             Setting::Mouse => c.mouse = !c.mouse,

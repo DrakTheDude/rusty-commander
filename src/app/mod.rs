@@ -179,6 +179,8 @@ pub struct App {
     pub history: History,
     /// Shares opened before (the Network view lists them); None in tests.
     pub shares_file: Option<PathBuf>,
+    /// Last workspace session (panels, folders, active side, layout); None in tests.
+    pub session_file: Option<PathBuf>,
     /// The ticker's clock: scroll position and still-mode item both derive from it.
     pub started: Instant,
     /// When the last Backspace deleted text (or was swallowed). See `BACKSPACE_HOLD`.
@@ -257,6 +259,7 @@ impl App {
             // Tests keep history in memory; they never touch ~/.local/state.
             history: History::load((!cfg!(test)).then(crate::history::default_path)),
             shares_file: (!cfg!(test)).then(crate::net::recent_path),
+            session_file: (!cfg!(test)).then(crate::session::default_path),
             started: Instant::now(),
             backspace_guard: None,
             last_click: None,
@@ -271,6 +274,9 @@ impl App {
             last_popup_seen: false,
         };
         app.apply_config();
+        if let Some(sf) = app.session_file.clone() {
+            app.restore_session_from(&sf);
+        }
         if let Some(why) = broken {
             app.message_error(format!("Settings: {why}. Using defaults; not saving."));
         }
@@ -1531,6 +1537,80 @@ impl App {
         panel.state = TableState::default();
         panel.new_listing();
         Ok(())
+    }
+
+    /// Capture the current workspace (panels, folders, active side, layout) for session restore.
+    pub fn snapshot_session(&self) -> crate::session::WorkspaceSession {
+        let snap = |side: usize| {
+            let p = &self.panels[side];
+            let last_dir = p
+                .provider
+                .current_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| p.last_dir.clone());
+            let cursor_key = p.key_at(p.cursor).filter(|k| k != "loading");
+            crate::session::PanelSnapshot {
+                source: crate::session::source_to_key(p.provider.source()).to_string(),
+                last_dir,
+                cursor_key,
+            }
+        };
+        crate::session::WorkspaceSession {
+            left: snap(0),
+            right: snap(1),
+            active: self.active,
+            layout: crate::settings::layout_pref_from(self.layout),
+        }
+    }
+
+    /// Persist the current workspace to `session_file` when `restore_session` is enabled.
+    pub fn save_session(&self) {
+        if !self.config.restore_session {
+            return;
+        }
+        if let Some(path) = &self.session_file {
+            let _ = crate::session::save(path, &self.snapshot_session());
+        }
+    }
+
+    /// Restore panels, folders, active side, and layout from `path` when `restore_session` is on.
+    /// Any vanished folder or unavailable provider falls back silently to `Files`.
+    pub fn restore_session_from(&mut self, path: &Path) {
+        if !self.config.restore_session {
+            return;
+        }
+        let Some(session) = crate::session::load(path) else {
+            return;
+        };
+        for (side, snap) in [(0usize, &session.left), (1usize, &session.right)] {
+            let dir_ok = std::fs::metadata(&snap.last_dir).is_ok_and(|m| m.is_dir());
+            if dir_ok {
+                self.panels[side].last_dir = snap.last_dir.clone();
+            }
+            let src = crate::session::source_from_key(&snap.source).unwrap_or(Source::Files);
+            if src == Source::Files {
+                if dir_ok {
+                    let _ = self.open_files(side, snap.last_dir.clone(), snap.cursor_key.clone());
+                } else if let Some(key) = &snap.cursor_key
+                    && let Some(i) = self.panels[side].index_of(key)
+                {
+                    self.panels[side].cursor = i;
+                    self.panels[side].fit_cursor();
+                }
+            } else if self.switch_source(side, src).is_ok() {
+                if let Some(key) = &snap.cursor_key
+                    && let Some(i) = self.panels[side].index_of(key)
+                {
+                    self.panels[side].cursor = i;
+                    self.panels[side].fit_cursor();
+                }
+            } else if dir_ok {
+                let _ = self.open_files(side, snap.last_dir.clone(), None);
+            }
+        }
+        self.active = session.active.min(1);
+        self.last_active_seen = self.active;
+        self.layout = layout_from(session.layout);
     }
 
     pub fn refresh_all(&mut self) {

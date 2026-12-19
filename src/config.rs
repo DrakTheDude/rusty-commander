@@ -237,6 +237,9 @@ pub struct Config {
     /// Optional Vim navigation keys (`j/k/h/l/g/G/`) when the command line is empty.
     pub vim_keys: bool,
     pub layout: LayoutPref,
+    /// Reopen last panels, folders, active side, and layout on startup.
+    #[serde(default = "default_true")]
+    pub restore_session: bool,
     pub refresh: Refresh,
     pub show_hidden: bool,
     /// Mouse clicks (⚙ button, later rows and keys). Costs plain drag-to-select in the
@@ -273,6 +276,7 @@ impl Default for Config {
             file_sort: FileSort::Name,
             vim_keys: false,
             layout: LayoutPref::Split,
+            restore_session: true,
             refresh: Refresh::Normal,
             show_hidden: true,
             mouse: true,
