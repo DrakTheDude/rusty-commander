@@ -35,7 +35,7 @@ fn build_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "List files and folders in a directory (defaults to the other Files panel's current folder if path is omitted or relative). Read-only.",
+                "description": "List files and folders in a directory with size, modified/created UTC timestamps (when available), and permissions (defaults to the other Files panel's current folder if path is omitted or relative). Read-only.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -50,7 +50,7 @@ fn build_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "find_files",
-                "description": "Recursively search for files and folders by name substring or glob pattern (* and ?, case-insensitive) without following symlinks or crossing filesystems. Read-only.",
+                "description": "Recursively search for files and folders by name substring or glob pattern (* and ?, case-insensitive) returning path, size, modified/created UTC timestamps (when available), and permissions, without following symlinks or crossing filesystems. Read-only.",
                 "parameters": {
                     "type": "object",
                     "properties": {

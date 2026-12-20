@@ -12,6 +12,28 @@ use crate::provider::sanitize;
 use super::policy::*;
 use super::{MAX_READ_BYTES, ReadOnlyPlan, ToolExecution};
 
+fn format_system_time(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn attach_file_meta(obj: &mut serde_json::Map<String, Value>, meta: &fs::Metadata) {
+    if let Ok(m) = meta.modified() {
+        obj.insert("modified".into(), json!(format_system_time(m)));
+    }
+    if let Ok(c) = meta.created() {
+        obj.insert("created".into(), json!(format_system_time(c)));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        obj.insert(
+            "mode".into(),
+            json!(format!("{:04o}", meta.permissions().mode() & 0o7777)),
+        );
+    }
+}
+
 /// Execute an approved read-only plan (safe to run on a background thread).
 pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
     match plan {
@@ -77,7 +99,7 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                 } else {
                     "file"
                 };
-                rows.push((is_dir, name, kind, size));
+                rows.push((is_dir, name, kind, size, meta));
             }
             rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let total = rows.len();
@@ -85,12 +107,15 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
             let entries: Vec<Value> = rows
                 .into_iter()
                 .take(limit)
-                .map(|(_, name, kind, size)| {
-                    json!({
-                        "name": name,
-                        "kind": kind,
-                        "bytes": size,
-                    })
+                .map(|(_, name, kind, size, meta)| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".into(), json!(name));
+                    obj.insert("kind".into(), json!(kind));
+                    obj.insert("bytes".into(), json!(size));
+                    if let Some(m) = &meta {
+                        attach_file_meta(&mut obj, m);
+                    }
+                    Value::Object(obj)
                 })
                 .collect();
             let v = json!({
@@ -203,12 +228,25 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                             .unwrap_or(&path)
                             .display()
                             .to_string();
-                        matches.push(json!({
-                            "path": path.display().to_string(),
-                            "rel": rel,
-                            "kind": if is_link { "link" } else if is_dir { "dir" } else { "file" },
-                            "bytes": if is_dir || is_link { 0 } else { meta.len() },
-                        }));
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("path".into(), json!(path.display().to_string()));
+                        obj.insert("rel".into(), json!(rel));
+                        obj.insert(
+                            "kind".into(),
+                            json!(if is_link {
+                                "link"
+                            } else if is_dir {
+                                "dir"
+                            } else {
+                                "file"
+                            }),
+                        );
+                        obj.insert(
+                            "bytes".into(),
+                            json!(if is_dir || is_link { 0 } else { meta.len() }),
+                        );
+                        attach_file_meta(&mut obj, &meta);
+                        matches.push(Value::Object(obj));
                     }
                     if is_dir && meta.dev() == dev {
                         subdirs.push(path);

@@ -3,6 +3,11 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.3] - 2026-12-20
+
+### Improved
+- **Agent File Metadata in `find_files` & `list_files` (`src/tools/readonly.rs`, `src/tools/schema.rs`):** Both read-only file tools now return `modified` (RFC3339 UTC), `created` (RFC3339 UTC birth time when supported by the filesystem), and Unix `mode` permissions (4-digit octal) alongside path, kind, and size, reusing the existing `symlink_metadata` call with no extra syscalls.
+
 ## [2.0.2] - 2026-12-20
 
 ### Fixed

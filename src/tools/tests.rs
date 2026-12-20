@@ -349,7 +349,25 @@ fn find_files_matches_glob_recursively_without_following_symlinks() {
     };
     let exec = execute_read_only(plan);
     assert!(exec.ok && !exec.mutated, "{exec:?}");
-    assert!(exec.result_json.contains("app.log"), "{}", exec.result_json);
+    let v: serde_json::Value = serde_json::from_str(&exec.result_json).unwrap();
+    let matches = v["matches"].as_array().expect("matches array");
+    assert_eq!(matches.len(), 1, "{}", exec.result_json);
+    assert!(
+        matches[0]["rel"].as_str().is_some_and(|s| s.ends_with("app.log")),
+        "{}",
+        exec.result_json
+    );
+    assert!(
+        matches[0]["modified"].as_str().is_some_and(|s| s.ends_with('Z')),
+        "expected RFC3339 UTC modified timestamp: {}",
+        exec.result_json
+    );
+    #[cfg(unix)]
+    assert!(
+        matches[0]["mode"].as_str().is_some_and(|s| s.len() == 4),
+        "expected 4-digit octal mode: {}",
+        exec.result_json
+    );
     assert!(
         !exec.result_json.contains("README.md"),
         "{}",
