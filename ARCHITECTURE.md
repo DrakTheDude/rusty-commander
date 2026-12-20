@@ -6,7 +6,7 @@
 
 1. **Zero async runtime, minimal dependencies:** No Tokio, no OpenSSL/C libraries. Blocking work (directory stats, `docker stats`, `nvidia-smi`/`amdgpu` sampling, LLM HTTP/SSE streaming) runs on bounded OS threads communicating over `std::sync::mpsc`.
 2. **Uniform `Provider` contract:** Every panel (`Files`, `Jobs`, `Containers`, `Kubernetes`, `Network`, `Performance`, `Processes`, `Services`, `Applications`, `Agent`, `Find`) implements the `Provider` trait in `src/provider/mod.rs`. The shell (menu bar, panel frames, headline bar, command line, F-key bar) never hardcodes provider-specific layout logic.
-3. **Model-external safety enforcement:** The local LLM never executes commands or file operations directly. All 30 tools pass through a deterministic Rust state machine (`src/tools/`) that classifies tools (`ReadOnly` / `Gated` / `Denied`), validates arguments and protected targets, issues single-use 60-second `PendingApproval` tokens, re-checks TOCTOU preconditions at execution time, and verifies real postconditions afterwards.
+3. **Model-external safety enforcement:** The local LLM never executes commands or file operations directly. All 35 built-in tools (plus any configured external MCP tools) pass through a deterministic Rust state machine (`src/tools/`) that classifies tools (`ReadOnly` / `Gated` / `Denied`), validates arguments and protected targets, issues single-use 60-second `PendingApproval` tokens, re-checks TOCTOU preconditions at execution time, and verifies real postconditions afterwards.
 4. **Adaptive terminal rendering:** `src/theme.rs` detects color depth (`TrueColor`, `Color256`, `Ansi16`) and font/locale limits (`TERM=linux`, serial `vt*`, `LANG=C`, `--color`, `--ascii`) and adapts palettes, chart markers, borders, and redraw cadence accordingly.
 
 ## Module Map
@@ -46,9 +46,10 @@ src/
 │   └── winhost.rs     Optional WSL2 Windows host telemetry reader
 ├── durable_jobs.rs    Detached `setsid` worker engine (`--run-job`) & atomic JSON job store
 ├── jobs.rs            In-process worker pool for short background tasks & verdicts
-├── llm.rs             Pure-Rust HTTP/1.1 + SSE client with `<think>` stripping & tool-call parsing
-├── ui.rs              Ratatui layout, rendering, charts, popups, and ASCII buffer sanitizer
-├── theme.rs           Semantic theme roles, terminal capability detection, glyph fallbacks
+├── llm.rs             Pure-Rust HTTP/1.1 + SSE client (`rustls` + `ring`) with tool-call parsing
+├── mcp.rs             Native MCP client (`stdio` + Streamable HTTP/HTTPS) and `--mcp-server`
+├── ui.rs              Ratatui layout, rendering, Rich 1/8-block charts, popups, ASCII sanitizer
+├── theme.rs           4 skins (Rusty/Classic/Light/Black), Rich/Flat polish, capability detection
 ├── ticker.rs          Bottom headline bar ticker & contextual hints
 ├── viewer.rs          Built-in `F3 View` syntax/Markdown/image-header/hex file viewer
 ├── highlight.rs       Zero-dependency IDE-style syntax & unified diff highlighter
@@ -60,6 +61,7 @@ src/
 ├── rmtree.rs          Measured recursive deletion with symlink & mount-boundary guards
 ├── transfer.rs        Safe copy/move destination & overwrite/rename/skip dialog
 ├── net.rs             UNC/SMB share parsing, mount probing, and `~/.ssh/config` parser
+├── session.rs         Hardened workspace session persistence (`session.json`, `0700`/`0600`)
 └── history.rs         Persistent command-line history with space-prefix privacy rule
 ```
 

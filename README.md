@@ -61,6 +61,15 @@ Two-pane navigation with `F3 View`, archive browsing, non-clobbering copy/move, 
 
 ![Classic Norton Commander skin showing Performance Detail GPU graph and live Settings overlay](screenshots/classic-settings.jpg)
 
+### Light (Paper) & Black (OLED / Noir) Skins + `Ctrl+F` Search
+Cycle between all four skins (**Rusty**, **Classic**, **Light**, **Black**) anytime with `Ctrl+T`, toggle **`UI style`** (`Rich` vs `Flat`), and search filenames & file contents recursively with `Ctrl+F` (with stacked `Files`/`Content` sections and `F9` syntax-highlighted match preview).
+
+![Light (Paper) skin with modal backdrop dimming, drop shadow, and live Settings overlay](screenshots/light-theme.png)
+
+![Black (OLED / Noir) skin showing Performance Detail telemetry and per-core meters](screenshots/black-theme.png)
+
+![Search panel with stacked Files and Content sections and F9 syntax-highlighted context preview](screenshots/search-panel.png)
+
 ### Performance Telemetry & Network Diagnostics (`F9 Detail`)
 Live 2-minute graphs for NVIDIA/AMD GPUs, per-core CPU, memory, WSL2 Windows host telemetry, and network RX/TX rates alongside listening ports and SSH/SMB discovery.
 

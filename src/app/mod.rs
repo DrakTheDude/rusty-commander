@@ -303,9 +303,7 @@ impl App {
         }
         self.theme.rich = self.config.ui_style == crate::config::UiStyle::Rich
             && !caps.limited_font
-            && !caps.ascii
-            && (caps.colors == crate::theme::ColorCaps::TrueColor
-                || self.theme.name == "Classic");
+            && !caps.ascii;
         self.probe.set_llm_url(&self.config.llm_url);
         crate::llm::set_api_key_env(&self.config.llm_api_key_env);
         for p in &mut self.panels {

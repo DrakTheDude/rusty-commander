@@ -23,7 +23,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if theme.rich && focus_t < 0.999
         && let (Some(rest), Some(act)) = (theme.border.fg, theme.border_active.fg)
     {
-        theme.border_active = theme.border_active.fg(lerp_color(rest, act, focus_t));
+        let mode = theme_color_mode(&theme);
+        theme.border_active = theme
+            .border_active
+            .fg(lerp_theme_color(rest, act, focus_t, mode));
     }
     // Paint the ground everywhere first, so no cell keeps the terminal's own colour by accident.
     f.render_widget(Block::new().style(theme.ground), f.area());
@@ -200,7 +203,100 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-// ---- Rich TrueColor visual effects (zero deps, zero idle CPU) ---------------- //
+// ---- Rich visual effects (TrueColor + 256-color + Classic, zero deps) ---- //
+
+fn color_to_rgb(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Black => Some((0, 0, 0)),
+        Color::Red => Some((170, 0, 0)),
+        Color::Green => Some((0, 170, 0)),
+        Color::Yellow => Some((170, 85, 0)),
+        Color::Blue => Some((0, 0, 170)),
+        Color::Magenta => Some((170, 0, 170)),
+        Color::Cyan => Some((0, 170, 170)),
+        Color::Gray => Some((170, 170, 170)),
+        Color::DarkGray => Some((85, 85, 85)),
+        Color::LightRed => Some((255, 85, 85)),
+        Color::LightGreen => Some((85, 255, 85)),
+        Color::LightYellow => Some((255, 255, 85)),
+        Color::LightBlue => Some((85, 85, 255)),
+        Color::LightMagenta => Some((255, 85, 255)),
+        Color::LightCyan => Some((85, 255, 255)),
+        Color::White => Some((255, 255, 255)),
+        Color::Indexed(idx) => {
+            if idx < 16 {
+                const ANSI16: [(u8, u8, u8); 16] = [
+                    (0, 0, 0),
+                    (128, 0, 0),
+                    (0, 128, 0),
+                    (128, 128, 0),
+                    (0, 0, 128),
+                    (128, 0, 128),
+                    (0, 128, 128),
+                    (192, 192, 192),
+                    (128, 128, 128),
+                    (255, 0, 0),
+                    (0, 255, 0),
+                    (255, 255, 0),
+                    (0, 0, 255),
+                    (255, 0, 255),
+                    (0, 255, 255),
+                    (255, 255, 255),
+                ];
+                Some(ANSI16[idx as usize])
+            } else if idx < 232 {
+                const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+                let n = idx - 16;
+                Some((
+                    STEPS[(n / 36) as usize],
+                    STEPS[((n / 6) % 6) as usize],
+                    STEPS[(n % 6) as usize],
+                ))
+            } else {
+                let v = 8 + (idx - 232) * 10;
+                Some((v, v, v))
+            }
+        }
+        Color::Reset => None,
+    }
+}
+
+fn rgb_to_indexed(r: u8, g: u8, b: u8) -> u8 {
+    // Grayscale ramp when channels are nearly neutral (excluding pure black/white cube corners).
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c - min_c <= 8 && max_c > 4 && min_c < 248 {
+        let gray = ((r as u16 + g as u16 + b as u16) / 3) as i32;
+        let idx = ((gray - 8 + 5) / 10).clamp(0, 23) as u8;
+        return 232 + idx;
+    }
+    let to_cube = |v: u8| -> u8 {
+        const STEPS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+        let vi = v as i32;
+        STEPS
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (vi - **s).abs())
+            .map_or(0, |(i, _)| i as u8)
+    };
+    16 + 36 * to_cube(r) + 6 * to_cube(g) + to_cube(b)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeColorMode {
+    TrueColor,
+    Color256,
+    Ansi16,
+}
+
+fn theme_color_mode(t: &Theme) -> ThemeColorMode {
+    match t.ground.bg.or(t.panel.bg).or(t.ok.fg) {
+        Some(Color::Rgb(..)) => ThemeColorMode::TrueColor,
+        Some(Color::Indexed(..)) => ThemeColorMode::Color256,
+        _ => ThemeColorMode::Ansi16,
+    }
+}
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
@@ -209,53 +305,78 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    match (a, b) {
-        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            Color::Rgb(lerp_u8(r1, r2, t), lerp_u8(g1, g2, t), lerp_u8(b1, b2, t))
+fn lerp_theme_color(a: Color, b: Color, t: f32, mode: ThemeColorMode) -> Color {
+    match mode {
+        ThemeColorMode::Ansi16 => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
         }
-        _ => b,
+        ThemeColorMode::TrueColor | ThemeColorMode::Color256 => {
+            let (Some((r1, g1, b1)), Some((r2, g2, b2))) = (color_to_rgb(a), color_to_rgb(b))
+            else {
+                return b;
+            };
+            let (r, g, bl) = (lerp_u8(r1, r2, t), lerp_u8(g1, g2, t), lerp_u8(b1, b2, t));
+            if mode == ThemeColorMode::TrueColor {
+                Color::Rgb(r, g, bl)
+            } else {
+                Color::Indexed(rgb_to_indexed(r, g, bl))
+            }
+        }
     }
 }
 
-fn shift_rgb(c: Color, delta: i16) -> Color {
-    match c {
-        Color::Rgb(r, g, b) => Color::Rgb(
-            (r as i16 + delta).clamp(0, 255) as u8,
-            (g as i16 + delta).clamp(0, 255) as u8,
-            (b as i16 + delta).clamp(0, 255) as u8,
-        ),
-        other => other,
+fn shift_theme_color(c: Color, delta: i16, mode: ThemeColorMode) -> Color {
+    let Some((r, g, b)) = color_to_rgb(c) else {
+        return c;
+    };
+    let nr = (r as i16 + delta).clamp(0, 255) as u8;
+    let ng = (g as i16 + delta).clamp(0, 255) as u8;
+    let nb = (b as i16 + delta).clamp(0, 255) as u8;
+    match mode {
+        ThemeColorMode::TrueColor => Color::Rgb(nr, ng, nb),
+        ThemeColorMode::Color256 => Color::Indexed(rgb_to_indexed(nr, ng, nb)),
+        ThemeColorMode::Ansi16 => c,
     }
 }
 
-fn scale_rgb(c: Color, factor: f32) -> Color {
-    match c {
-        Color::Rgb(r, g, b) => Color::Rgb(
-            ((r as f32) * factor).round().clamp(0.0, 255.0) as u8,
-            ((g as f32) * factor).round().clamp(0.0, 255.0) as u8,
-            ((b as f32) * factor).round().clamp(0.0, 255.0) as u8,
-        ),
-        other => other,
+fn scale_theme_color(c: Color, factor: f32, mode: ThemeColorMode) -> Color {
+    let Some((r, g, b)) = color_to_rgb(c) else {
+        return c;
+    };
+    let nr = ((r as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    let ng = ((g as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    let nb = ((b as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    match mode {
+        ThemeColorMode::TrueColor => Color::Rgb(nr, ng, nb),
+        ThemeColorMode::Color256 => Color::Indexed(rgb_to_indexed(nr, ng, nb)),
+        ThemeColorMode::Ansi16 => c,
     }
 }
 
 /// Smooth horizontal gradient across the top menu bar (leaves button chips untouched).
 fn apply_menu_gradient(buf: &mut ratatui::buffer::Buffer, area: Rect, t: &Theme) {
-    let Some(base_bg @ Color::Rgb(..)) = t.menu_bar.bg else {
+    let mode = theme_color_mode(t);
+    if mode == ThemeColorMode::Ansi16 {
+        return;
+    }
+    let Some(base_bg) = t.menu_bar.bg else {
         return;
     };
     if area.width < 4 || area.height == 0 {
         return;
     }
-    let left_bg = shift_rgb(base_bg, if t.light_bg { 7 } else { 10 });
-    let right_bg = shift_rgb(base_bg, if t.light_bg { -9 } else { -11 });
+    let left_bg = shift_theme_color(base_bg, if t.light_bg { 7 } else { 10 }, mode);
+    let right_bg = shift_theme_color(base_bg, if t.light_bg { -9 } else { -11 }, mode);
     let denom = (area.width.saturating_sub(1)).max(1) as f32;
     for x in area.x..area.right() {
         let cell = &mut buf[(x, area.y)];
         if cell.bg == base_bg {
             let frac = (x - area.x) as f32 / denom;
-            cell.set_bg(lerp_color(left_bg, right_bg, frac));
+            cell.set_bg(lerp_theme_color(left_bg, right_bg, frac, mode));
         }
     }
 }
@@ -266,19 +387,23 @@ fn apply_modal_backdrop(buf: &mut ratatui::buffer::Buffer, area: Rect, t: &Theme
     if p <= 0.01 {
         return;
     }
-    let is_rgb = matches!(t.ground.bg, Some(Color::Rgb(..)));
-    if is_rgb {
+    let mode = theme_color_mode(t);
+    if mode != ThemeColorMode::Ansi16 {
         let (scrim, bg_amt, fg_amt) = if t.light_bg {
             (Color::Rgb(0xC2, 0xCA, 0xD6), 0.34 * p, 0.42 * p)
         } else {
-            let dark_base = scale_rgb(t.ground.bg.unwrap_or(Color::Rgb(0, 0, 0)), 0.30);
+            let dark_base = scale_theme_color(
+                t.ground.bg.unwrap_or(Color::Rgb(0, 0, 0)),
+                0.30,
+                mode,
+            );
             (dark_base, 0.50 * p, 0.50 * p)
         };
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
                 let cell = &mut buf[(x, y)];
-                cell.bg = lerp_color(cell.bg, scrim, bg_amt);
-                cell.fg = lerp_color(cell.fg, scrim, fg_amt);
+                cell.bg = lerp_theme_color(cell.bg, scrim, bg_amt, mode);
+                cell.fg = lerp_theme_color(cell.fg, scrim, fg_amt, mode);
             }
         }
     } else {
@@ -303,16 +428,16 @@ fn apply_drop_shadow(
     if p <= 0.05 || modal.width >= bounds.width || modal.height >= bounds.height {
         return;
     }
-    let is_rgb = matches!(t.ground.bg, Some(Color::Rgb(..)));
+    let mode = theme_color_mode(t);
     let darken = |cell: &mut ratatui::buffer::Cell| {
-        if is_rgb {
+        if mode != ThemeColorMode::Ansi16 {
             let factor = if t.light_bg {
                 1.0 - 0.24 * p
             } else {
                 1.0 - 0.58 * p
             };
-            cell.bg = scale_rgb(cell.bg, factor);
-            cell.fg = scale_rgb(cell.fg, factor);
+            cell.bg = scale_theme_color(cell.bg, factor, mode);
+            cell.fg = scale_theme_color(cell.fg, factor, mode);
         } else {
             cell.set_bg(Color::Black);
             cell.set_fg(Color::DarkGray);
@@ -333,13 +458,14 @@ fn apply_drop_shadow(
     }
 }
 
-/// Smooth TrueColor gradient line for section headers (`░▒▓ ... ▓▒░`) when `Rich` is enabled.
+/// Smooth gradient line for section headers (`░▒▓ ... ▓▒░`) when `Rich` is enabled.
 fn gradient_header_line(text: &str, t: &Theme) -> Line<'static> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len().max(1);
     let (Some(start), Some(end)) = (t.header.fg, t.dim.fg) else {
         return Line::from(text.to_string());
     };
+    let mode = theme_color_mode(t);
     let denom = (n.saturating_sub(1)).max(1) as f32;
     Line::from(
         chars
@@ -348,7 +474,7 @@ fn gradient_header_line(text: &str, t: &Theme) -> Line<'static> {
             .map(|(i, c)| {
                 let frac = ((i as f32 / denom) * 0.65).clamp(0.0, 1.0);
                 let style = Style::new()
-                    .fg(lerp_color(start, end, frac))
+                    .fg(lerp_theme_color(start, end, frac, mode))
                     .add_modifier(Modifier::BOLD);
                 Span::styled(c.to_string(), style)
             })
@@ -703,7 +829,11 @@ fn draw_panel(
                 } else {
                     text.clone()
                 };
-                if is_header && col_idx == 0 && t.rich && matches!(t.header.fg, Some(Color::Rgb(..))) {
+                if is_header
+                    && col_idx == 0
+                    && t.rich
+                    && theme_color_mode(t) != ThemeColorMode::Ansi16
+                {
                     return gradient_header_line(&shown, t);
                 }
                 let line = Line::from(shown);
@@ -1154,11 +1284,12 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
     };
     let n = src.chars().count().max(1);
     let fg = |s: Style| Style::default().fg(s.fg.unwrap_or_default());
+    let mode = theme_color_mode(t);
     let smooth_rgb = t.rich
-        && matches!(
-            (t.ok.fg, t.warn.fg, t.bad.fg),
-            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
-        );
+        && mode != ThemeColorMode::Ansi16
+        && t.ok.fg.is_some()
+        && t.warn.fg.is_some()
+        && t.bad.fg.is_some();
     Line::from(
         src.chars()
             .enumerate()
@@ -1167,11 +1298,11 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
                 let style = if smooth_rgb {
                     let (ok, warn, bad) = (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
                     let col = if at <= 0.65 {
-                        lerp_color(ok, warn, (at / 0.65) as f32 * 0.55)
+                        lerp_theme_color(ok, warn, (at / 0.65) as f32 * 0.55, mode)
                     } else if at <= 0.88 {
-                        lerp_color(ok, warn, 0.55 + ((at - 0.65) / 0.23) as f32 * 0.45)
+                        lerp_theme_color(ok, warn, 0.55 + ((at - 0.65) / 0.23) as f32 * 0.45, mode)
                     } else {
-                        lerp_color(warn, bad, ((at - 0.88) / 0.12) as f32)
+                        lerp_theme_color(warn, bad, ((at - 0.88) / 0.12) as f32, mode)
                     };
                     Style::default().fg(col)
                 } else if at <= 0.7 {
@@ -2158,11 +2289,12 @@ fn draw_agent_details(
 fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'static>> {
     const CELL: usize = 14; // label 2, space, 10 meter, gap
     let per_line = (width as usize / CELL).max(1);
+    let mode = theme_color_mode(t);
     let smooth_rgb = t.rich
-        && matches!(
-            (t.ok.fg, t.warn.fg, t.bad.fg),
-            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
-        );
+        && mode != ThemeColorMode::Ansi16
+        && t.ok.fg.is_some()
+        && t.warn.fg.is_some()
+        && t.bad.fg.is_some();
     bars.chunks(per_line)
         .map(|chunk| {
             Line::from(
@@ -2174,9 +2306,9 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
                             let (ok, warn, bad) =
                                 (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
                             let col = if f <= 0.75 {
-                                lerp_color(ok, warn, f / 0.75)
+                                lerp_theme_color(ok, warn, f / 0.75, mode)
                             } else {
-                                lerp_color(warn, bad, (f - 0.75) / 0.25)
+                                lerp_theme_color(warn, bad, (f - 0.75) / 0.25, mode)
                             };
                             Style::default().fg(col)
                         } else if *frac >= 0.95 {
@@ -2199,16 +2331,17 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
         .collect()
 }
 
-/// Smooth TrueColor gradient color along `0.0..=1.0` (`ok` → `warn` → `bad`).
+/// Smooth gradient color along `0.0..=1.0` (`ok` → `warn` → `bad`) adapted to the theme's color mode.
 fn rich_heat_color(frac: f32, t: &Theme) -> Color {
     let f = frac.clamp(0.0, 1.0);
     let (Some(ok), Some(warn), Some(bad)) = (t.ok.fg, t.warn.fg, t.bad.fg) else {
         return t.border_active.fg.unwrap_or(Color::White);
     };
+    let mode = theme_color_mode(t);
     if f <= 0.65 {
-        lerp_color(ok, warn, f / 0.65)
+        lerp_theme_color(ok, warn, f / 0.65, mode)
     } else {
-        lerp_color(warn, bad, (f - 0.65) / 0.35)
+        lerp_theme_color(warn, bad, (f - 0.65) / 0.35, mode)
     }
 }
 
@@ -2294,9 +2427,10 @@ fn draw_rich_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Th
         .map(|(_, v)| resample_window(v, WINDOW, plot_w as usize));
 
     let buf = f.buffer_mut();
+    let mode = theme_color_mode(t);
     let base_bg = t.panel.bg.unwrap_or(Color::Reset);
     let axis_fg = t.dim.fg.unwrap_or(Color::Gray);
-    let grid_fg = lerp_color(base_bg, axis_fg, 0.35);
+    let grid_fg = lerp_theme_color(base_bg, axis_fg, 0.35, mode);
     let sec_fg = t.syn_type.fg.unwrap_or(t.border_active.fg.unwrap_or(Color::Cyan));
 
     // 1. Y-axis ticks & vertical rule.
@@ -2343,7 +2477,9 @@ fn draw_rich_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Th
                 let col = rich_heat_color(frac_y, t);
                 cell.set_symbol(BLOCKS[sub]);
                 cell.set_fg(col);
-                cell.set_bg(base_bg);
+                // Set bg=col on full blocks so fractional DPI/line-height in Windows Terminal/WSL
+                // never reveals a 1px horizontal background seam between stacked graph rows.
+                cell.set_bg(if sub == 8 { col } else { base_bg });
             } else if y == mid_row && plot_h >= 4 && col_idx % 2 == 0 {
                 cell.set_symbol("·");
                 cell.set_fg(grid_fg);
@@ -2460,14 +2596,7 @@ fn draw_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Theme) 
     if area.height < 3 {
         return;
     }
-    if t.rich
-        && !t.limited_font
-        && !t.ascii
-        && matches!(
-            (t.ok.fg, t.warn.fg, t.bad.fg),
-            (Some(Color::Rgb(..)), Some(Color::Rgb(..)), Some(Color::Rgb(..)))
-        )
-    {
+    if t.rich && !t.limited_font && !t.ascii {
         draw_rich_graph(f, area, g, t);
         return;
     }
@@ -2494,9 +2623,9 @@ fn draw_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Theme) 
         .zip(styles)
         .enumerate()
         .map(|(i, (((name, _), pts), style))| {
-            // The first series is filled to the axis (btop style); a second one stays a line
-            // so it is not hidden behind the first.
-            let kind = if i == 0 {
+            // Use continuous lines for Braille so sparse/short histories never render with
+            // vertical column gaps; keep Bar for block/ASCII console markers.
+            let kind = if i == 0 && (t.ascii || t.limited_font) {
                 GraphType::Bar
             } else {
                 GraphType::Line
@@ -3814,6 +3943,57 @@ mod tests {
         assert_ne!(
             top_cell.fg, bot_cell.fg,
             "vertical gradient should shift RGB color from bottom to crest"
+        );
+    }
+
+    #[test]
+    fn rich_graph_and_effects_work_in_256_color_and_classic_without_leaking_rgb() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        fn fmt_pct(v: f64) -> String {
+            format!("{v:.0}%")
+        }
+        let g = crate::provider::Graph {
+            series: vec![("CPU".into(), vec![25.0, 60.0, 95.0])],
+            max: 100.0,
+            fmt: fmt_pct,
+            bars: Vec::new(),
+        };
+
+        let mut t256 = Theme::by_name_for(
+            "Rusty",
+            crate::theme::TermCaps {
+                colors: crate::theme::ColorCaps::Color256,
+                limited_font: false,
+                ascii: false,
+            },
+        )
+        .unwrap();
+        t256.rich = true;
+
+        let mut term = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        term.draw(|f| draw_graph(f, f.area(), &g, &t256)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let bot = &buf[(49, 7)];
+        assert!(
+            matches!(bot.symbol(), "█" | "▇" | "▆" | "▅" | "▄" | "▃" | "▂" | "▁"),
+            "expected smooth block bar in 256-color Rich mode, got {:?}",
+            bot.symbol()
+        );
+        assert!(matches!(bot.fg, Color::Indexed(_)));
+        if bot.symbol() == "█" {
+            assert_eq!(bot.bg, bot.fg, "full block should set bg=fg to prevent DPI seams");
+        }
+
+        let mut tc = Theme::classic();
+        tc.rich = true;
+        let mut term_c = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        term_c.draw(|f| draw_graph(f, f.area(), &g, &tc)).unwrap();
+        let bot_c = &term_c.backend().buffer()[(49, 7)];
+        assert!(
+            matches!(bot_c.symbol(), "█" | "▇" | "▆" | "▅" | "▄" | "▃" | "▂" | "▁"),
+            "expected smooth block bar in Classic Rich mode, got {:?}",
+            bot_c.symbol()
         );
     }
 }

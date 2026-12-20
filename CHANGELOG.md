@@ -3,6 +3,18 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.14.1] - 2026-12-20
+
+### Fixed & Polished
+- **`UI style: Rich` on 256-Color & `Classic` Consoles:**
+  - Enabled `UiStyle::Rich` on `256-color` terminals (`TERM=xterm-256color` without `COLORTERM=truecolor` / `WT_SESSION`, such as SSH, `tmux`, and `screen`) instead of silently downgrading to flat mode.
+  - Added `256-color` (`Color::Indexed`) and `Classic` (`Ansi16`) support to `draw_rich_graph`, modal backdrop dimming, drop shadows, menu/header gradients, gauges, and per-core CPU meters without leaking 24-bit RGB escapes.
+- **Seamless Graphs Across Terminals & DPI Scaling:**
+  - Set `bg = fg` on full `█` blocks in `draw_rich_graph` to prevent 1px horizontal seams between stacked graph rows under fractional DPI/line-height in Windows Terminal/WSL.
+  - Switched `Flat` mode's `Braille` fallback in `draw_graph` from `GraphType::Bar` to `GraphType::Line` so short/sparse histories (such as Agent `Decode Speed`) never render with vertical column gaps.
+- **Documentation & Screenshots:**
+  - Added `Light`, `Black`, and `Ctrl+F` Search screenshots to `README.md` and updated `ARCHITECTURE.md` and `SECURITY.md` for `35` built-in tools, `mcp.rs`, and `session.rs`.
+
 ## [1.14.0] - 2026-12-19
 
 ### Added
