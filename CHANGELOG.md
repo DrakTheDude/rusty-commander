@@ -3,6 +3,11 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.4] - 2026-12-20
+
+### Added
+- **`Shift+F7` Full Bench (3× avg) (`src/llm.rs`, `src/provider/agent.rs`, `src/app/`, `src/ui.rs`):** Added a 3-run averaged benchmark mode alongside `F7` Quick Bench (1×). Reuses the `[1/3]..[3/3]` queue and double-press confirmation, aggregates valid runs using mean decode/prefill/TTFT, peak VRAM, and summed `tool_passed/tool_total` (with per-task `passed/total runs` notes so flaky tool calls remain visible). Saved results add a backwards-compatible `runs` field (default `1`), display a `×3` tag in leaderboards/`F6 Board`, and include a `Runs` column in Markdown exports.
+
 ## [2.0.3] - 2026-12-20
 
 ### Improved

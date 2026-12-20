@@ -1355,6 +1355,30 @@ impl App {
         rows
     }
 
+    pub(super) fn trigger_full_bench(&mut self, armed: Option<Armed>) {
+        let side = self.active;
+        let this = Armed {
+            side,
+            item: "agent:full-bench".into(),
+            key: 7,
+        };
+        if armed.as_ref() == Some(&this) {
+            if let Err(e) = self.panels[side].provider.start_full_bench() {
+                self.error(e);
+            }
+            return;
+        }
+        let model = crate::provider::sanitize(if self.config.llm_model.trim().is_empty() {
+            crate::llm::DEFAULT_LLM_MODEL
+        } else {
+            self.config.llm_model.trim()
+        });
+        self.message_error(format!(
+            "WARNING: Full Bench (3× avg) clears current chat & graph and runs {model} 3 times — Shift+F7 again to start (any other key cancels)"
+        ));
+        self.armed = Some(this);
+    }
+
     pub(super) fn start_batch_bench_all(&mut self, side: usize) {
         let cached = self.probe.llm_models();
         let res = if !cached.is_empty() {
@@ -1394,8 +1418,8 @@ impl App {
             sort.label(),
             chrono::Utc::now().to_rfc3339()
         ));
-        md.push_str("| Model | Score | Decode | Prefill | TTFT | VRAM | Status |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---|\n");
+        md.push_str("| Model | Score | Decode | Prefill | TTFT | VRAM | Runs | Status |\n");
+        md.push_str("|---|---:|---:|---:|---:|---:|---:|---|\n");
         for r in &rows {
             let score = format!("{}/{} ({:.0}%)", r.tool_passed, r.tool_total, r.quality_pct());
             let dec = r
@@ -1408,10 +1432,11 @@ impl App {
             let vram = r
                 .vram_used_mib
                 .map_or_else(|| "—".into(), |m| format!("{:.1} GiB", m as f64 / 1024.0));
+            let runs = r.runs.max(1);
             let st = r.error.as_deref().unwrap_or("ok");
             md.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} |\n",
-                r.model, score, dec, pre, ttft, vram, st
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
+                r.model, score, dec, pre, ttft, vram, runs, st
             ));
         }
 

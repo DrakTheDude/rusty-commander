@@ -4059,6 +4059,7 @@ fn bench_workbench_board_sort_export_and_batch_filter() {
                 passed: true,
                 note: String::new(),
             }],
+            runs: 1,
         },
         crate::llm::BenchResult {
             model: "gemma-4-31b-think".into(),
@@ -4076,6 +4077,7 @@ fn bench_workbench_board_sort_export_and_batch_filter() {
                 passed: true,
                 note: String::new(),
             }],
+            runs: 1,
         },
     ];
     fs::write(&bench_path, serde_json::to_string(&sample).unwrap()).unwrap();

@@ -360,6 +360,8 @@ pub struct AgentProvider {
     bench_queue: VecDeque<String>,
     bench_batch_total: usize,
     bench_batch_done: usize,
+    /// When running `Shift+F7` Full Bench (3× avg), collects each run before aggregating.
+    bench_accum: Option<(String, Vec<BenchResult>)>,
     bench_path: Option<PathBuf>,
     session_path: Option<PathBuf>,
     prompt_history: crate::history::History,
@@ -452,6 +454,7 @@ impl AgentProvider {
             bench_queue: VecDeque::new(),
             bench_batch_total: 0,
             bench_batch_done: 0,
+            bench_accum: None,
             bench_path,
             session_path,
             prompt_history,
@@ -672,6 +675,7 @@ impl AgentProvider {
         self.bench_queue.clear();
         self.bench_batch_total = 0;
         self.bench_batch_done = 0;
+        self.bench_accum = None;
         self.start_bench_for(model, true)
     }
 
@@ -1131,10 +1135,11 @@ impl AgentProvider {
 
     fn stop_stream(&mut self) -> bool {
         let mut stopped = false;
-        if !self.bench_queue.is_empty() {
+        if !self.bench_queue.is_empty() || self.bench_accum.is_some() {
             self.bench_queue.clear();
             self.bench_batch_total = 0;
             self.bench_batch_done = 0;
+            self.bench_accum = None;
             stopped = true;
         }
         if let Some(bench) = self.active_bench.take() {
@@ -1559,15 +1564,31 @@ impl Provider for AgentProvider {
                             false,
                         ));
                     }
-                    // Replace prior entry for the same model so the leaderboard stays clean.
-                    if let Some(existing) =
-                        self.bench_results.iter_mut().find(|r| r.model == res.model)
+                    let entry_to_store = if let Some((acc_model, samples)) = &mut self.bench_accum
+                        && acc_model == &res.model
                     {
-                        *existing = res;
+                        samples.push(res);
+                        if self.bench_queue.is_empty() {
+                            Some(llm::aggregate_bench_runs(samples))
+                        } else {
+                            None
+                        }
                     } else {
-                        self.bench_results.push(res);
+                        Some(res)
+                    };
+                    if let Some(final_res) = entry_to_store {
+                        // Replace prior entry for the same model so the leaderboard stays clean.
+                        if let Some(existing) = self
+                            .bench_results
+                            .iter_mut()
+                            .find(|r| r.model == final_res.model)
+                        {
+                            *existing = final_res;
+                        } else {
+                            self.bench_results.push(final_res);
+                        }
+                        self.persist_bench();
                     }
-                    self.persist_bench();
                     if !cfg!(test) {
                         self.probe_context_limit();
                     }
@@ -1578,6 +1599,7 @@ impl Provider for AgentProvider {
                     self.bench_queue.clear();
                     self.bench_batch_total = 0;
                     self.bench_batch_done = 0;
+                    self.bench_accum = None;
                     if let Some(b) = &self.active_bench
                         && let Some(last) = self.entries.last_mut()
                         && last.role == ChatRole::Bench
@@ -1599,6 +1621,7 @@ impl Provider for AgentProvider {
                 self.bench_queue.clear();
                 self.bench_batch_total = 0;
                 self.bench_batch_done = 0;
+                self.bench_accum = None;
                 changed = true;
             }
             self.active_bench = None;
@@ -1608,8 +1631,28 @@ impl Provider for AgentProvider {
                     self.bench_queue.clear();
                     self.bench_batch_total = 0;
                     self.bench_batch_done = 0;
+                    self.bench_accum = None;
                 }
                 changed = true;
+            } else if let Some((acc_model, samples)) = self.bench_accum.take() {
+                let valid_runs = samples.iter().filter(|r| r.error.is_none()).count();
+                if valid_runs > 0 {
+                    let agg = llm::aggregate_bench_runs(&samples);
+                    let tps_s = agg
+                        .decode_tps
+                        .map_or_else(|| "—".into(), |v| format!("{v:.0} tok/s"));
+                    self.bench_verdict = Some((
+                        format!(
+                            "Full bench {} ({valid_runs}× avg): {tps_s} · {}/{} score",
+                            sanitize(&acc_model),
+                            agg.tool_passed,
+                            agg.tool_total
+                        ),
+                        false,
+                    ));
+                }
+                self.bench_batch_total = 0;
+                self.bench_batch_done = 0;
             } else if self.bench_batch_total > 1 {
                 self.bench_verdict = Some((
                     format!("Batch bench complete ({} models)", self.bench_batch_done),
@@ -2068,11 +2111,29 @@ impl Provider for AgentProvider {
             bail!("No LLM endpoint configured (press Ctrl+S to set it)");
         }
         self.reset_for_bench();
+        self.bench_accum = None;
         self.bench_queue = filtered.into_iter().collect();
         self.bench_batch_total = self.bench_queue.len();
         self.bench_batch_done = 0;
         let first = self.bench_queue.pop_front().unwrap();
         self.start_bench_for(first, false)
+    }
+
+    fn start_full_bench(&mut self) -> Result<()> {
+        const FULL_BENCH_RUNS: usize = 3;
+        if self.streaming() {
+            bail!("Agent is busy (press F8 or Ctrl+C to stop it first)");
+        }
+        if self.url.trim().is_empty() {
+            bail!("No LLM endpoint configured (press Ctrl+S to set it)");
+        }
+        let model = self.effective_model();
+        self.reset_for_bench();
+        self.bench_queue = std::iter::repeat_n(model.clone(), FULL_BENCH_RUNS - 1).collect();
+        self.bench_batch_total = FULL_BENCH_RUNS;
+        self.bench_batch_done = 0;
+        self.bench_accum = Some((model.clone(), Vec::with_capacity(FULL_BENCH_RUNS)));
+        self.start_bench_for(model, false)
     }
 
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
@@ -2481,6 +2542,7 @@ mod tests {
             error: None,
             measured_at: "2026-12-05T15:00:00Z".into(),
             tasks: Vec::new(),
+            runs: 1,
         });
         p1.persist_bench();
 
@@ -2757,5 +2819,31 @@ mod tests {
         );
         // Stop cleanly so the background thread exits immediately.
         assert!(p.stop_stream());
+    }
+
+    #[test]
+    fn start_full_bench_queues_three_runs_of_active_model() {
+        let cfg = Config {
+            llm_url: "http://127.0.0.1:1/v1".into(),
+            llm_model: "qwen-test".into(),
+            ..Default::default()
+        };
+        let mut p = AgentProvider::new_with_paths(&cfg, None, None);
+
+        p.start_full_bench().unwrap();
+
+        assert_eq!(p.bench_batch_total, 3);
+        assert_eq!(p.bench_batch_done, 0);
+        assert_eq!(p.bench_queue.len(), 2);
+        assert!(p.bench_queue.iter().all(|m| m == "qwen-test"));
+        assert!(p.bench_accum.as_ref().is_some_and(|(m, v)| m == "qwen-test" && v.is_empty()));
+        let active = p.active_bench.as_ref().expect("first run active");
+        assert!(
+            active.step_label.starts_with("[1/3] "),
+            "unexpected step label: {}",
+            active.step_label
+        );
+        assert!(p.stop_stream());
+        assert!(p.bench_accum.is_none());
     }
 }

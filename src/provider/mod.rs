@@ -429,6 +429,11 @@ pub trait Provider {
         anyhow::bail!("batch benchmark is only available in Agent")
     }
 
+    /// Run a 3-run averaged Full Bench against the active model (Agent panel only).
+    fn start_full_bench(&mut self) -> Result<()> {
+        anyhow::bail!("full benchmark is only available in Agent")
+    }
+
     /// One-shot verdict message `(text, is_error)` emitted when an `F7 Bench` finishes.
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
         None

@@ -2854,7 +2854,11 @@ fn draw_agent_full_workbench(
         for res in ranked.iter().take(max_rows) {
             let active = res.model == d.model;
             let mark = if active { "▸ " } else { "  " };
-            let name_clean = sanitize(&res.model);
+            let name_clean = if res.runs > 1 {
+                format!("{} ×{}", sanitize(&res.model), res.runs)
+            } else {
+                sanitize(&res.model)
+            };
             let name_fit: String = if name_clean.chars().count() > max_name {
                 name_clean
                     .chars()
@@ -3218,7 +3222,11 @@ fn draw_agent_details(
         for res in ranked.into_iter().take(max_rows) {
             let active = res.model == d.model;
             let mark = if active { "▸ " } else { "  " };
-            let name_clean = sanitize(&res.model);
+            let name_clean = if res.runs > 1 {
+                format!("{} ×{}", sanitize(&res.model), res.runs)
+            } else {
+                sanitize(&res.model)
+            };
             let name_fit: String = if name_clean.chars().count() > max_name {
                 name_clean
                     .chars()
@@ -4262,7 +4270,11 @@ fn draw_bench_board(
             } else {
                 " "
             };
-            let clean = crate::provider::sanitize(&r.model);
+            let clean = if r.runs > 1 {
+                format!("{} ×{}", crate::provider::sanitize(&r.model), r.runs)
+            } else {
+                crate::provider::sanitize(&r.model)
+            };
             let name_fit: String = if clean.chars().count() > max_name {
                 clean
                     .chars()

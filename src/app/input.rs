@@ -116,6 +116,13 @@ impl App {
                     self.open_bench_board(self.active);
                 }
             }
+            KeyCode::F(7)
+                if self.is_agent_active()
+                    && key.modifiers.contains(KeyModifiers::SHIFT)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.trigger_full_bench(armed);
+            }
             KeyCode::F(n) if (4..=8).contains(&n) && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.fkey(n, armed)
             }

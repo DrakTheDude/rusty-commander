@@ -1431,7 +1431,11 @@ pub struct BenchTaskResult {
     pub note: String,
 }
 
-/// Summary of an interactive `F7 Bench` benchmark run against one local model.
+fn default_bench_runs() -> u32 {
+    1
+}
+
+/// Summary of an interactive `F7 Bench` (1×) or `Shift+F7 Full Bench` (3× avg) run against one local model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BenchResult {
     pub model: String,
@@ -1448,6 +1452,107 @@ pub struct BenchResult {
     pub measured_at: String,
     #[serde(default)]
     pub tasks: Vec<BenchTaskResult>,
+    /// Number of completed runs aggregated into this entry (`1` for Quick Bench, `3` for Full Bench).
+    #[serde(default = "default_bench_runs")]
+    pub runs: u32,
+}
+
+/// Aggregate multiple benchmark runs of the same model into a single averaged `BenchResult`.
+///
+/// Uses the arithmetic mean for continuous speed metrics (`decode_tps`, `prompt_tps`, `ttft_ms`),
+/// peak `vram_used_mib`, and summed `tool_passed / tool_total` so flaky tool calls remain visible
+/// (e.g. `23/24` = `96%` across 3 runs rather than rounding away a failure).
+pub fn aggregate_bench_runs(results: &[BenchResult]) -> BenchResult {
+    let valid: Vec<&BenchResult> = results.iter().filter(|r| r.error.is_none()).collect();
+    if valid.is_empty() {
+        return results
+            .last()
+            .cloned()
+            .expect("aggregate_bench_runs requires at least one result");
+    }
+    if valid.len() == 1 {
+        let mut single = valid[0].clone();
+        single.runs = single.runs.max(1);
+        return single;
+    }
+
+    let last = valid.last().copied().unwrap();
+    let mean_f64 = |vals: Vec<f64>| -> Option<f64> {
+        (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
+    };
+    let decode_tps = mean_f64(valid.iter().filter_map(|r| r.decode_tps).collect());
+    let prompt_tps = mean_f64(valid.iter().filter_map(|r| r.prompt_tps).collect());
+    let ttft_ms = mean_f64(
+        valid
+            .iter()
+            .filter_map(|r| r.ttft_ms.map(|m| m as f64))
+            .collect(),
+    )
+    .map(|v| v.round() as u64);
+    let tool_passed: usize = valid.iter().map(|r| r.tool_passed).sum();
+    let tool_total: usize = valid.iter().map(|r| r.tool_total).sum();
+    let reasoning_passed = {
+        let flags: Vec<bool> = valid.iter().filter_map(|r| r.reasoning_passed).collect();
+        (!flags.is_empty()).then(|| flags.iter().all(|&b| b))
+    };
+    let vram_used_mib = valid.iter().filter_map(|r| r.vram_used_mib).max();
+
+    // Merge per-task pass counts while preserving order.
+    let mut task_order: Vec<String> = Vec::new();
+    let mut task_stats: std::collections::HashMap<String, (usize, usize, String)> =
+        std::collections::HashMap::new();
+    for r in &valid {
+        for t in &r.tasks {
+            if !task_stats.contains_key(&t.name) {
+                task_order.push(t.name.clone());
+            }
+            let entry = task_stats
+                .entry(t.name.clone())
+                .or_insert_with(|| (0, 0, String::new()));
+            entry.1 += 1;
+            if t.passed {
+                entry.0 += 1;
+            }
+            if !t.note.is_empty() {
+                entry.2 = t.note.clone();
+            }
+        }
+    }
+    let tasks = task_order
+        .into_iter()
+        .map(|name| {
+            let (passed, total, last_note) = task_stats.remove(&name).unwrap();
+            let note = if total > 1 {
+                if last_note.is_empty() {
+                    format!("{passed}/{total} runs")
+                } else {
+                    format!("{passed}/{total} runs · {last_note}")
+                }
+            } else {
+                last_note
+            };
+            BenchTaskResult {
+                name,
+                passed: passed == total,
+                note,
+            }
+        })
+        .collect();
+
+    BenchResult {
+        model: last.model.clone(),
+        decode_tps,
+        prompt_tps,
+        ttft_ms,
+        tool_passed,
+        tool_total,
+        reasoning_passed,
+        vram_used_mib,
+        error: None,
+        measured_at: last.measured_at.clone(),
+        tasks,
+        runs: valid.len() as u32,
+    }
 }
 
 impl BenchResult {
@@ -1563,6 +1668,7 @@ pub fn run_quick_bench(
         error: None,
         measured_at: chrono::Utc::now().to_rfc3339(),
         tasks: Vec::new(),
+        runs: 1,
     };
 
     struct BenchStepOut {
@@ -2478,5 +2584,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn aggregate_bench_runs_averages_speeds_sums_scores_and_defaults_runs_to_1() {
+        // Legacy bench.json entry without `runs` deserializes with runs == 1.
+        let legacy_json = r#"{
+            "model":"m1","decode_tps":40.0,"prompt_tps":1000.0,"ttft_ms":200,
+            "tool_passed":7,"tool_total":8,"vram_used_mib":12000,"error":null
+        }"#;
+        let r1: BenchResult = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(r1.runs, 1);
+
+        let mut r2 = r1.clone();
+        r2.decode_tps = Some(50.0);
+        r2.prompt_tps = Some(1100.0);
+        r2.ttft_ms = Some(180);
+        r2.tool_passed = 8;
+        r2.vram_used_mib = Some(12500);
+        r2.tasks = vec![BenchTaskResult {
+            name: "disk_tool".into(),
+            passed: true,
+            note: String::new(),
+        }];
+
+        let mut r3 = r1.clone();
+        r3.decode_tps = Some(60.0);
+        r3.prompt_tps = Some(1200.0);
+        r3.ttft_ms = Some(160);
+        r3.tool_passed = 8;
+        r3.vram_used_mib = Some(12200);
+        r3.tasks = vec![BenchTaskResult {
+            name: "disk_tool".into(),
+            passed: false,
+            note: "timeout".into(),
+        }];
+
+        let agg = aggregate_bench_runs(&[r1, r2, r3]);
+        assert_eq!(agg.runs, 3);
+        assert_eq!(agg.decode_tps, Some(50.0));
+        assert_eq!(agg.prompt_tps, Some(1100.0));
+        assert_eq!(agg.ttft_ms, Some(180));
+        assert_eq!(agg.tool_passed, 23);
+        assert_eq!(agg.tool_total, 24);
+        assert_eq!(agg.vram_used_mib, Some(12500));
+        assert_eq!(agg.tasks.len(), 1);
+        assert!(!agg.tasks[0].passed);
+        assert_eq!(agg.tasks[0].note, "1/2 runs · timeout");
     }
 }
