@@ -374,14 +374,44 @@ pub fn estimate_peak_mem_bw_gbs(gpu_name: &str, cpu_model: &str) -> Option<f64> 
         Some(1792.0)
     } else if combined.contains("rtx 5080") {
         Some(960.0)
+    } else if combined.contains("rtx 5070 ti") {
+        Some(896.0)
+    } else if combined.contains("rtx 5070") {
+        Some(672.0)
     } else if combined.contains("rtx 4090") {
         Some(1008.0)
+    } else if combined.contains("rtx 4080 super") {
+        Some(736.0)
     } else if combined.contains("rtx 4080") {
         Some(717.0)
+    } else if combined.contains("rtx 4070 ti super") {
+        Some(672.0)
+    } else if combined.contains("rtx 4070 ti") || combined.contains("rtx 4070 super") || combined.contains("rtx 4070") {
+        Some(504.0)
+    } else if combined.contains("rtx 4060 ti") {
+        Some(288.0)
+    } else if combined.contains("rtx 4060") {
+        Some(272.0)
+    } else if combined.contains("rtx 3090 ti") {
+        Some(1008.0)
     } else if combined.contains("rtx 3090") {
         Some(936.0)
+    } else if combined.contains("rtx 3080 ti") {
+        Some(912.0)
     } else if combined.contains("rtx 3080") {
         Some(760.0)
+    } else if combined.contains("rtx 3070 ti") {
+        Some(608.0)
+    } else if combined.contains("rtx 3070") || combined.contains("rtx 3060 ti") {
+        Some(448.0)
+    } else if combined.contains("rtx 3060") {
+        Some(360.0)
+    } else if combined.contains("rtx 6000 ada") {
+        Some(960.0)
+    } else if combined.contains("rtx a6000") {
+        Some(768.0)
+    } else if combined.contains("l40s") || combined.contains("l40") {
+        Some(864.0)
     } else if combined.contains("7900 xtx") {
         Some(960.0)
     } else if combined.contains("7900 xt") {
@@ -434,7 +464,7 @@ pub fn probe_hardware_summary() -> HardwareSummary {
     }
 }
 
-/// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits`.
+/// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem --format=csv,noheader,nounits`.
 pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
     text.lines()
         .filter_map(|line| {
@@ -456,6 +486,16 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
                 .map(|v| v.round() as u32);
             let power_w = c.get(5).and_then(|s| s.parse::<f64>().ok());
             let power_limit_w = c.get(6).and_then(|s| s.parse::<f64>().ok());
+            let clock_mhz = c
+                .get(7)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+                .map(|v| v.round() as u32);
+            let mem_clock_mhz = c
+                .get(8)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+                .map(|v| v.round() as u32);
             let mem_bw_gbs = estimate_peak_mem_bw_gbs(&name, "");
             Some(GpuReading {
                 name,
@@ -467,8 +507,8 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
                 temp_c,
                 power_w,
                 power_limit_w,
-                clock_mhz: None,
-                mem_clock_mhz: None,
+                clock_mhz,
+                mem_clock_mhz,
                 mem_bw_gbs,
                 source: "nvidia-smi".into(),
             })
@@ -703,7 +743,7 @@ pub fn read_amdgpu_sysfs(drm_root: &Path, cpu_model: &str) -> Vec<GpuReading> {
 fn query_nvidia_smi_exe(exe: &str) -> Option<Vec<GpuReading>> {
     let o = crate::caps::output_within(
         Command::new(exe).args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem",
             "--format=csv,noheader,nounits",
         ]),
         Duration::from_secs(2),
@@ -2579,5 +2619,23 @@ Pages occupied by compressor:              50000.
             Some(1008.0)
         );
         assert_eq!(estimate_peak_mem_bw_gbs("", "Apple M4 Max"), Some(546.0));
+        assert_eq!(
+            estimate_peak_mem_bw_gbs("NVIDIA GeForce RTX 4070 Ti SUPER", ""),
+            Some(672.0)
+        );
+        assert_eq!(
+            estimate_peak_mem_bw_gbs("NVIDIA GeForce RTX 3090 Ti", ""),
+            Some(1008.0)
+        );
+        let nv9 = parse_nvidia_smi(
+            "NVIDIA GeForce RTX 4090, 42, 19375, 24564, 58, 215.4, 450.0, 2520, 10501\n",
+        );
+        assert_eq!(nv9[0].clock_mhz, Some(2520));
+        assert_eq!(nv9[0].mem_clock_mhz, Some(10501));
+        let nv_na = parse_nvidia_smi(
+            "NVIDIA GeForce RTX 4090, 10, 1000, 24564, 40, [N/A], 450.0, [N/A], [N/A]\n",
+        );
+        assert_eq!(nv_na[0].clock_mhz, None);
+        assert_eq!(nv_na[0].mem_clock_mhz, None);
     }
 }

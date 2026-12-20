@@ -3,6 +3,15 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.2] - 2026-12-20
+
+### Fixed
+- **Full Bench `b` (Batch-All) Queue Reset (`src/provider/agent.rs`):** Fixed `start_batch_bench` wiping `bench_queue` and batch counters when `start_bench_for(first, true)` called `clear_chat()` → `stop_stream()`. Batch runs now keep the `[1/N]` progress prefix and advance cleanly through every chat model on the endpoint.
+- **WSL / NVIDIA GPU Memory Clocks & Bandwidth (`src/provider/perf.rs`):** Extended `nvidia-smi` telemetry (including `/usr/lib/wsl/lib/nvidia-smi` on WSL) to query `clocks.gr,clocks.mem` for live `MCLK`/`SCLK` reporting (falling back cleanly on 7-column output or `[N/A]`), and expanded `estimate_peak_mem_bw_gbs` coverage for additional NVIDIA RTX and workstation GPUs.
+
+### CI / Release
+- **Automated AUR `PKGBUILD` Stamping (`.github/workflows/release.yml`, `packaging/aur/update-pkgbuild.sh`):** Added an `aur-stamp` job at the end of the release pipeline to stamp `pkgver`, the verification comment, and musl tarball SHA-256 checksums in `packaging/aur/PKGBUILD` and commit them back to `main` automatically after each tagged release.
+
 ## [2.0.1] - 2026-12-20
 
 ### Fixed & Polished

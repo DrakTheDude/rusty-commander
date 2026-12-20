@@ -683,20 +683,7 @@ impl AgentProvider {
             bail!("No LLM endpoint configured (press Ctrl+S to set it)");
         }
         if clear {
-            self.clear_chat();
-            self.tps_history.clear();
-            self.last_tps = None;
-            self.tps_sum = 0.0;
-            self.tps_count = 0;
-            self.peak_tps = None;
-            self.last_prompt_tps = None;
-            self.last_ttft_ms = None;
-            self.session_prompt_tokens = 0;
-            self.session_completion_tokens = 0;
-            self.tool_readonly = 0;
-            self.tool_approved = 0;
-            self.tool_denied = 0;
-            self.bench_verdict = None;
+            self.reset_for_bench();
         }
 
         let url = self.url.clone();
@@ -733,6 +720,23 @@ impl AgentProvider {
         });
         self.scroll_from_bottom = 0;
         Ok(())
+    }
+
+    fn reset_for_bench(&mut self) {
+        self.clear_chat();
+        self.tps_history.clear();
+        self.last_tps = None;
+        self.tps_sum = 0.0;
+        self.tps_count = 0;
+        self.peak_tps = None;
+        self.last_prompt_tps = None;
+        self.last_ttft_ms = None;
+        self.session_prompt_tokens = 0;
+        self.session_completion_tokens = 0;
+        self.tool_readonly = 0;
+        self.tool_approved = 0;
+        self.tool_denied = 0;
+        self.bench_verdict = None;
     }
 
     fn effective_model(&self) -> String {
@@ -2060,11 +2064,15 @@ impl Provider for AgentProvider {
         if filtered.is_empty() {
             bail!("No chat models available to benchmark");
         }
+        if self.url.trim().is_empty() {
+            bail!("No LLM endpoint configured (press Ctrl+S to set it)");
+        }
+        self.reset_for_bench();
         self.bench_queue = filtered.into_iter().collect();
         self.bench_batch_total = self.bench_queue.len();
         self.bench_batch_done = 0;
         let first = self.bench_queue.pop_front().unwrap();
-        self.start_bench_for(first, true)
+        self.start_bench_for(first, false)
     }
 
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
@@ -2719,5 +2727,35 @@ mod tests {
         assert!(res.is_some(), "should shrink oversized UTF-8 payload once");
         // Calling a second time must return None (idempotent, never infinite-loops).
         assert!(p.compact_to_budget(50).is_none());
+    }
+
+    #[test]
+    fn start_batch_bench_preserves_queue_and_advances_to_next_model() {
+        let cfg = Config {
+            llm_url: "http://127.0.0.1:1/v1".into(),
+            ..Default::default()
+        };
+        let mut p = AgentProvider::new_with_paths(&cfg, None, None);
+
+        p.start_batch_bench(vec![
+            "model-a".into(),
+            "nomic-embed-text".into(),
+            "model-b".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(p.bench_batch_total, 2, "embed model filtered, 2 remain");
+        assert_eq!(p.bench_batch_done, 0);
+        assert_eq!(p.bench_queue.len(), 1);
+        assert_eq!(p.bench_queue[0], "model-b");
+        let active = p.active_bench.as_ref().expect("first model bench active");
+        assert_eq!(active.model, "model-a");
+        assert!(
+            active.step_label.starts_with("[1/2] "),
+            "unexpected step label: {}",
+            active.step_label
+        );
+        // Stop cleanly so the background thread exits immediately.
+        assert!(p.stop_stream());
     }
 }

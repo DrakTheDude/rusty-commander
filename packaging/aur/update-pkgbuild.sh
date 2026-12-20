@@ -18,6 +18,7 @@ fi
 
 sed -i \
   -e "s/^pkgver=.*/pkgver=${VER}/" \
+  -e "s/^# Stamped from verified v[^ ]* /# Stamped from verified v${VER} /" \
   -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${X86_SHA}')/" \
   -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('${ARM_SHA}')/" \
   "$PKG"

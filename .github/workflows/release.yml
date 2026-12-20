@@ -270,3 +270,36 @@ jobs:
           path: apt-site
       - id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+  aur-stamp:
+    if: startsWith(github.ref, 'refs/tags/') && github.event.repository.private == false
+    needs: [release]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Stamp packaging/aur/PKGBUILD from release checksums
+        run: |
+          chmod +x packaging/aur/update-pkgbuild.sh
+          ver="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS)
+          packaging/aur/update-pkgbuild.sh "$ver" dist/SHA256SUMS
+      - name: Commit & push stamped PKGBUILD to main
+        run: |
+          if git diff --quiet packaging/aur/PKGBUILD; then
+            echo "PKGBUILD already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/aur/PKGBUILD
+          git commit -m "chore(aur): stamp PKGBUILD for ${GITHUB_REF_NAME} [skip ci]"
+          git push origin main
