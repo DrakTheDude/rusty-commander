@@ -4209,3 +4209,84 @@ fn dashboard_ascii_mode_emits_pure_ascii() {
         "non-ASCII character leaked into ASCII Dashboard render: {screen}"
     );
 }
+
+#[test]
+fn dashboard_startup_esc_ctrl_d_skin_sync_and_selected_card_surface() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "needle in alpha\n").unwrap();
+    let mut app = App::new(dir.path().to_path_buf(), no_config()).unwrap();
+
+    // Simulate startup Dashboard (where dash_return is None): Esc must still exit to Files Split!
+    app.switch_source(0, Source::Dashboard).unwrap();
+    app.layout = Layout::Full;
+    assert!(app.dash_return.is_none());
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.panels[0].provider.source(), Source::Files);
+    assert_eq!(app.layout, Layout::Split);
+
+    // Ctrl+D toggles Dashboard open from any panel, and Ctrl+D again returns.
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    app.handle_key(ctrl_d);
+    assert_eq!(app.panels[0].provider.source(), Source::Dashboard);
+    assert_eq!(app.layout, Layout::Full);
+
+    // Ctrl+T while on Dashboard immediately updates the System Status card's Skin label!
+    let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let s_rusty = draw(&mut app);
+    assert!(s_rusty.contains("Skin: Rusty"), "{s_rusty}");
+    app.handle_key(ctrl_t);
+    let s_classic = draw(&mut app);
+    assert!(s_classic.contains("Skin: Classic"), "{s_classic}");
+    app.handle_key(ctrl_t);
+    let s_light = draw(&mut app);
+    assert!(s_light.contains("Skin: Light"), "{s_light}");
+    app.handle_key(ctrl_t);
+    let s_black = draw(&mut app);
+    assert!(s_black.contains("Skin: Black"), "{s_black}");
+
+    // Across all 4 skins, every interior cell of the selected card must keep `theme.cursor.bg`
+    // (no `ground.bg` divider trenches and no `title_active.bg` pill cutouts).
+    for _ in 0..4 {
+        let mut term = Terminal::new(TestBackend::new(132, 40)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let card_rect = app.hit.dash_cards[app.panels[0].cursor];
+        let expected_bg = app.theme.cursor.bg.unwrap();
+        let buf = term.backend().buffer();
+        for y in (card_rect.y + 1)..(card_rect.bottom() - 1) {
+            for x in (card_rect.x + 1)..(card_rect.right() - 1) {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    expected_bg,
+                    "skin {} leaked bg {:?} (expected {:?}) inside selected card at ({x},{y})",
+                    app.theme.name,
+                    buf[(x, y)].bg,
+                    expected_bg
+                );
+            }
+        }
+        app.handle_key(ctrl_t);
+    }
+
+    // Run a real search and confirm the match count propagates onto the Dashboard Search card.
+    app.handle_key(ctrl_d); // return to Files
+    let mut spec = crate::provider::find::SearchSpec::new(dir.path().to_path_buf());
+    spec.query = "needle".into();
+    app.try_start_search(0, spec).unwrap();
+    for _ in 0..40 {
+        app.tick();
+        if !app.panels[0].provider.streaming() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.handle_key(ctrl_d); // toggle back to Dashboard
+    let s_after_search = draw(&mut app);
+    assert!(
+        s_after_search.contains("last: needle") && s_after_search.contains("1 match"),
+        "{s_after_search}"
+    );
+}

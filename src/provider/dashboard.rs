@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -90,6 +90,7 @@ pub struct DashSnapshot {
 pub struct DashLiveState {
     pub cwd: PathBuf,
     pub llm_models_count: usize,
+    pub llm_model_missing: bool,
     pub llm_top_bench: Option<(String, usize, usize, Option<f64>)>,
     pub jobs_active: usize,
     pub jobs_done: usize,
@@ -105,6 +106,7 @@ pub struct DashContext {
     pub bookmarks_count: usize,
     pub llm_model: String,
     pub llm_models_count: usize,
+    pub llm_model_missing: bool,
     pub llm_top_bench: Option<(String, usize, usize, Option<f64>)>,
     pub jobs_active: usize,
     pub jobs_done: usize,
@@ -114,6 +116,10 @@ pub struct DashContext {
 }
 
 type NetSample = (Instant, Vec<(String, u64, u64)>);
+#[cfg(not(target_os = "macos"))]
+type ProcSample = (Instant, std::collections::HashMap<(u32, u64), u64>);
+#[cfg(target_os = "macos")]
+type ProcSample = ();
 
 struct Collector {
     snapshot: Arc<Mutex<DashSnapshot>>,
@@ -121,7 +127,6 @@ struct Collector {
     shared_cwd: Arc<Mutex<PathBuf>>,
     wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl Collector {
@@ -138,23 +143,27 @@ impl Collector {
         let wake_w = Arc::clone(&wake);
         let stop_w = Arc::clone(&stop);
 
-        let handle = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("dash-collector".into())
             .spawn(move || {
                 let mut prev_cpu: Option<CpuTimes> = None;
                 let mut prev_net: Option<NetSample> = None;
+                let mut prev_procs: Option<ProcSample> = None;
                 let mut last_slow = Instant::now() - Duration::from_secs(60);
                 let mut force_slow = true;
                 let mut cached_apps: Option<usize> = None;
 
-                while !stop_w.load(Ordering::Relaxed) {
+                while !stop_w.load(Ordering::Acquire) {
                     let cwd_now = cwd_w
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| PathBuf::from("/"));
                     let caps_now = caps_w.lock().ok().and_then(|g| g.clone());
 
-                    let fast = collect_fast(&mut prev_cpu, &mut prev_net, &cwd_now);
+                    let fast = collect_fast(&mut prev_cpu, &mut prev_net, &mut prev_procs, &cwd_now);
+                    if stop_w.load(Ordering::Acquire) {
+                        break;
+                    }
                     let run_slow = force_slow || last_slow.elapsed() >= Duration::from_secs(6);
                     force_slow = false;
 
@@ -165,10 +174,13 @@ impl Collector {
                                 .ok()
                                 .map(|p| p.items().len());
                         }
-                        Some(collect_slow(caps_now.as_ref(), cached_apps))
+                        Some(collect_slow(caps_now.as_ref(), cached_apps, &stop_w))
                     } else {
                         None
                     };
+                    if stop_w.load(Ordering::Acquire) {
+                        break;
+                    }
 
                     if let Ok(mut s) = snap_w.lock() {
                         s.cpu_pct = fast.cpu_pct.or(s.cpu_pct);
@@ -223,7 +235,6 @@ impl Collector {
             shared_cwd,
             wake,
             stop,
-            handle,
         }
     }
 
@@ -239,11 +250,10 @@ impl Collector {
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Signal the detached collector to stop immediately without blocking the UI thread
+        // on `join()` if a CLI probe (`docker`/`systemctl`/`kubectl`) is mid-flight.
+        self.stop.store(true, Ordering::Release);
         self.trigger(false);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -295,21 +305,14 @@ impl DashboardProvider {
     }
 
     /// Sync live app state that lives outside the background collector (jobs, LLM models/bench, search).
-    pub fn sync_live_state(
-        &mut self,
-        llm_models_count: usize,
-        llm_top_bench: Option<(String, usize, usize, Option<f64>)>,
-        jobs_active: usize,
-        jobs_done: usize,
-        jobs_running_label: Option<String>,
-        last_search: Option<(String, usize)>,
-    ) {
-        self.ctx.llm_models_count = llm_models_count;
-        self.ctx.llm_top_bench = llm_top_bench;
-        self.ctx.jobs_active = jobs_active;
-        self.ctx.jobs_done = jobs_done;
-        self.ctx.jobs_running_label = jobs_running_label;
-        self.ctx.last_search = last_search;
+    pub fn sync_live_state(&mut self, live: &DashLiveState) {
+        self.ctx.llm_models_count = live.llm_models_count;
+        self.ctx.llm_model_missing = live.llm_model_missing;
+        self.ctx.llm_top_bench = live.llm_top_bench.clone();
+        self.ctx.jobs_active = live.jobs_active;
+        self.ctx.jobs_done = live.jobs_done;
+        self.ctx.jobs_running_label = live.jobs_running_label.clone();
+        self.ctx.last_search = live.last_search.clone();
         self.rebuild_cards();
     }
 
@@ -374,10 +377,16 @@ impl DashboardProvider {
             crate::provider::sanitize(&self.ctx.llm_model)
         };
         let skin_str = if self.ctx.skin.trim().is_empty() {
-            "rusty".to_string()
+            "Rusty".to_string()
         } else {
-            crate::provider::sanitize(&self.ctx.skin)
+            crate::theme::Theme::by_name_for(&self.ctx.skin, crate::theme::TermCaps::full())
+                .map(|t| t.name.to_string())
+                .unwrap_or_else(|| crate::provider::sanitize(&self.ctx.skin))
         };
+        let has_fast_sample = snap.mem_total.is_some()
+            || snap.cwd_total_bytes.is_some()
+            || snap.cpu_pct.is_some()
+            || snap.proc_total.is_some();
 
         // 1. Performance (rotates CPU -> GPU -> RAM)
         let (perf_lines, perf_meter, perf_page) = {
@@ -394,7 +403,8 @@ impl DashboardProvider {
                 ),
                 (Some(g), Some(t), _) => format!("GPU {g:.0}% · {t:.0}C"),
                 (Some(g), None, _) => format!("GPU {g:.0}%"),
-                _ => "No GPU / idle".into(),
+                _ if !has_fast_sample => "GPU …".into(),
+                _ => "No GPU".into(),
             };
             let mem_line = match (snap.mem_used, snap.mem_total) {
                 (Some(u), Some(t)) if t > 0 => {
@@ -441,7 +451,12 @@ impl DashboardProvider {
         let proc_lines = vec![
             (
                 snap.proc_total
-                    .map(|n| format!("{n} processes"))
+                    .map(|n| {
+                        format!(
+                            "{n} process{}",
+                            if n == 1 { "" } else { "es" }
+                        )
+                    })
                     .unwrap_or_else(|| "Processes …".into()),
                 DashTone::Accent,
             ),
@@ -464,14 +479,20 @@ impl DashboardProvider {
                     Some(("OK".into(), DashTone::Ok))
                 };
                 let l2 = if fail > 0 {
-                    (format!("{fail} failed units"), DashTone::Bad)
+                    (
+                        format!(
+                            "{fail} failed unit{}",
+                            if fail == 1 { "" } else { "s" }
+                        ),
+                        DashTone::Bad,
+                    )
                 } else {
                     ("0 failed units".into(), DashTone::Ok)
                 };
                 (
                     badge,
                     vec![
-                        (format!("{act} active units"), DashTone::Accent),
+                        (format!("{act} running"), DashTone::Accent),
                         l2,
                         ("Start / Stop / Logs".into(), DashTone::Dim),
                     ],
@@ -566,7 +587,12 @@ impl DashboardProvider {
             };
             let ports = snap
                 .net_ports
-                .map(|p| format!("{p} listening ports"))
+                .map(|p| {
+                    format!(
+                        "{p} listening port{}",
+                        if p == 1 { "" } else { "s" }
+                    )
+                })
                 .unwrap_or_else(|| "Shares & sockets".into());
             let pages = [
                 vec![
@@ -601,7 +627,11 @@ impl DashboardProvider {
                 _ => None,
             };
             let bm = if self.ctx.bookmarks_count > 0 {
-                format!("{} bookmarks · Alt+S sort", self.ctx.bookmarks_count)
+                format!(
+                    "{} bookmark{} · Alt+S sort",
+                    self.ctx.bookmarks_count,
+                    if self.ctx.bookmarks_count == 1 { "" } else { "s" }
+                )
             } else {
                 "Ctrl+B bookmarks · Alt+S sort".into()
             };
@@ -610,7 +640,8 @@ impl DashboardProvider {
                 vec![(cwd_str, DashTone::Accent), (bm, DashTone::Normal)],
             ];
             let idx = phase % pages.len();
-            (pages[idx].clone(), disk_frac, Some((idx, pages.len())))
+            let meter = (idx == 0).then_some(disk_frac).flatten();
+            (pages[idx].clone(), meter, Some((idx, pages.len())))
         };
 
         // 8. Jobs
@@ -639,11 +670,38 @@ impl DashboardProvider {
         };
 
         // 9. Agent (rotates model/server -> top bench score)
-        let (agent_lines, agent_page) = {
-            let srv = if self.ctx.llm_models_count > 0 {
-                format!("{} models on server", self.ctx.llm_models_count)
+        let (agent_badge_ov, agent_lines, agent_page) = {
+            let badge_ov = self
+                .ctx
+                .llm_model_missing
+                .then(|| ("MODEL?".to_string(), DashTone::Warn));
+            let (p0_l1, p0_l2, p0_l3) = if self.ctx.llm_model_missing {
+                (
+                    (model_str.clone(), DashTone::Warn),
+                    (
+                        format!(
+                            "not on server ({} live)",
+                            self.ctx.llm_models_count
+                        ),
+                        DashTone::Warn,
+                    ),
+                    ("F5 pick model · F7 Bench".into(), DashTone::Dim),
+                )
             } else {
-                "35 gated tools · MCP".into()
+                let srv = if self.ctx.llm_models_count > 0 {
+                    format!(
+                        "{} model{} on server",
+                        self.ctx.llm_models_count,
+                        if self.ctx.llm_models_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "35 gated tools · MCP".into()
+                };
+                (
+                    (model_str.clone(), DashTone::Accent),
+                    (srv, DashTone::Normal),
+                    ("F7 Bench · F6 Board".into(), DashTone::Dim),
+                )
             };
             let bench = if let Some((m, p, tot, tps)) = &self.ctx.llm_top_bench {
                 let speed = tps.map(|v| format!(" · {v:.0} t/s")).unwrap_or_default();
@@ -652,26 +710,35 @@ impl DashboardProvider {
                 "F7 Bench · F6 Board".into()
             };
             let pages = [
-                vec![
-                    (model_str.clone(), DashTone::Accent),
-                    (srv, DashTone::Normal),
-                    ("F7 Bench · F6 Board".into(), DashTone::Dim),
-                ],
+                vec![p0_l1, p0_l2, p0_l3],
                 vec![
                     (bench, DashTone::Accent),
-                    (model_str, DashTone::Normal),
+                    (
+                        model_str,
+                        if self.ctx.llm_model_missing {
+                            DashTone::Warn
+                        } else {
+                            DashTone::Normal
+                        },
+                    ),
                     ("F6 Board · Enter chat".into(), DashTone::Dim),
                 ],
             ];
             let idx = phase % pages.len();
-            (pages[idx].clone(), Some((idx, pages.len())))
+            (badge_ov, pages[idx].clone(), Some((idx, pages.len())))
         };
 
         // 10. Search
         let search_lines = if let Some((q, hits)) = &self.ctx.last_search {
             vec![
                 (format!("last: {}", crate::provider::sanitize(q)), DashTone::Accent),
-                (format!("{hits} matches"), DashTone::Normal),
+                (
+                    format!(
+                        "{hits} match{}",
+                        if *hits == 1 { "" } else { "es" }
+                    ),
+                    DashTone::Normal,
+                ),
                 ("Ctrl+F new search".into(), DashTone::Dim),
             ]
         } else {
@@ -686,7 +753,12 @@ impl DashboardProvider {
         let apps_lines = vec![
             (
                 snap.app_count
-                    .map(|n| format!("{n} desktop launchers"))
+                    .map(|n| {
+                        format!(
+                            "{n} desktop launcher{}",
+                            if n == 1 { "" } else { "s" }
+                        )
+                    })
                     .unwrap_or_else(|| "Desktop launchers".into()),
                 DashTone::Accent,
             ),
@@ -722,7 +794,7 @@ impl DashboardProvider {
             ("network", Some(Source::Network), "Network", None, None, net_page, net_lines),
             ("files", Some(Source::Files), "Files", None, files_meter, files_page, files_lines),
             ("jobs", Some(Source::Jobs), "Jobs", jobs_badge_ov, None, None, jobs_lines),
-            ("agent", Some(Source::Agent), "Agent & Bench", None, None, agent_page, agent_lines),
+            ("agent", Some(Source::Agent), "Agent & Bench", agent_badge_ov, None, agent_page, agent_lines),
             ("search", Some(Source::Find), "Search", None, None, None, search_lines),
             ("apps", Some(Source::Apps), "Applications", None, None, None, apps_lines),
             ("system", None, "System Status", None, None, None, sys_lines),
@@ -805,6 +877,7 @@ impl DashboardProvider {
 fn collect_fast(
     prev_cpu: &mut Option<CpuTimes>,
     prev_net: &mut Option<NetSample>,
+    prev_procs: &mut Option<ProcSample>,
     cwd: &Path,
 ) -> DashSnapshot {
     let mut s = DashSnapshot::default();
@@ -888,8 +961,8 @@ fn collect_fast(
         }
     }
 
-    // Processes (count + top CPU process).
-    let (ptot, ptop) = sample_processes_fast();
+    // Processes (count + top CPU process; direct `/proc` tick deltas on Linux, `/bin/ps` on macOS).
+    let (ptot, ptop) = sample_processes_fast(prev_procs);
     s.proc_total = ptot;
     s.top_proc = ptop;
 
@@ -902,11 +975,18 @@ fn collect_fast(
     s
 }
 
-fn collect_slow(caps: Option<&Caps>, cached_apps: Option<usize>) -> DashSnapshot {
+fn collect_slow(
+    caps: Option<&Caps>,
+    cached_apps: Option<usize>,
+    stop: &AtomicBool,
+) -> DashSnapshot {
     let mut s = DashSnapshot {
         app_count: cached_apps,
         ..DashSnapshot::default()
     };
+    if stop.load(Ordering::Acquire) {
+        return s;
+    }
 
     let allow = |cap: Option<&Cap>| !matches!(cap, Some(Cap::Missing(_)));
 
@@ -932,7 +1012,8 @@ fn collect_slow(caps: Option<&Caps>, cached_apps: Option<usize>) -> DashSnapshot
                 let _unit = parts.next();
                 let _load = parts.next();
                 let act = parts.next().unwrap_or("");
-                if act == "active" {
+                let sub = parts.next().unwrap_or("");
+                if act == "active" && sub == "running" {
                     active += 1;
                 } else if act == "failed" {
                     failed += 1;
@@ -941,6 +1022,10 @@ fn collect_slow(caps: Option<&Caps>, cached_apps: Option<usize>) -> DashSnapshot
             s.svc_active = Some(active);
             s.svc_failed = Some(failed);
         }
+    }
+
+    if stop.load(Ordering::Acquire) {
+        return s;
     }
 
     // docker containers
@@ -965,6 +1050,10 @@ fn collect_slow(caps: Option<&Caps>, cached_apps: Option<usize>) -> DashSnapshot
         }
     }
 
+    if stop.load(Ordering::Acquire) {
+        return s;
+    }
+
     // kubernetes context & pods
     if allow(caps.map(|c| &c.k8s)) && caps::in_path("kubectl") {
         let mut ctx_cmd = Command::new("kubectl");
@@ -976,6 +1065,9 @@ fn collect_slow(caps: Option<&Caps>, cached_apps: Option<usize>) -> DashSnapshot
             if !c.is_empty() {
                 s.k8s_ctx = Some(c);
             }
+        }
+        if stop.load(Ordering::Acquire) {
+            return s;
         }
         let mut pods_cmd = Command::new("kubectl");
         pods_cmd.args(["get", "pods", "-A", "--no-headers"]);
@@ -1023,12 +1115,74 @@ fn count_listening_ports_proc() -> Option<usize> {
     Some(ports)
 }
 
-fn sample_processes_fast() -> (Option<usize>, Option<String>) {
+#[cfg(not(target_os = "macos"))]
+fn sample_processes_fast(prev: &mut Option<ProcSample>) -> (Option<usize>, Option<String>) {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return (None, None);
+    };
+    // SAFETY: sysconf reads a kernel constant and has no preconditions.
+    let tck = {
+        let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if v > 0 { v as f64 } else { 100.0 }
+    };
+    let now = Instant::now();
+    let dt = prev
+        .as_ref()
+        .map(|(t, _)| now.duration_since(*t).as_secs_f64())
+        .filter(|&d| d >= 0.05);
+
+    let mut cur = std::collections::HashMap::with_capacity(
+        prev.as_ref().map_or(256, |(_, m)| m.len() + 16),
+    );
+    let mut count = 0usize;
+    let mut best_live: Option<(f64, String)> = None;
+    let mut best_total: Option<(u64, String)> = None;
+
+    for entry in rd.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(st) = crate::provider::processes::read_stat(pid) else {
+            continue;
+        };
+        // Exclude kthreadd (PID 2) and kernel worker threads, matching `ProcessesProvider`.
+        if pid == 2 || st.ppid == 2 {
+            continue;
+        }
+        count += 1;
+        let key = (pid, st.start);
+        if let (Some(dt), Some((_, old_map))) = (dt, prev.as_ref())
+            && let Some(&old_ticks) = old_map.get(&key)
+        {
+            let pct = (st.ticks.saturating_sub(old_ticks) as f64 / tck / dt) * 100.0;
+            if best_live.as_ref().is_none_or(|(bp, _)| pct > *bp) {
+                best_live = Some((pct, st.comm.clone()));
+            }
+        } else if dt.is_none()
+            && best_total.as_ref().is_none_or(|(bt, _)| st.ticks > *bt)
+        {
+            best_total = Some((st.ticks, st.comm.clone()));
+        }
+        cur.insert(key, st.ticks);
+    }
+
+    let top = if let Some((pct, name)) = best_live {
+        Some(format!("{name} {pct:.1}%"))
+    } else {
+        best_total.map(|(_, name)| format!("{name} …"))
+    };
+    *prev = Some((now, cur));
+    (Some(count), top)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_processes_fast(_prev: &mut Option<ProcSample>) -> (Option<usize>, Option<String>) {
     let mut cmd = Command::new("ps");
-    #[cfg(target_os = "macos")]
     cmd.args(["-Ao", "pcpu=,comm=", "-r"]);
-    #[cfg(not(target_os = "macos"))]
-    cmd.args(["-eo", "pcpu=,comm=", "--sort=-%cpu"]);
     let Ok(out) = caps::output_within(&mut cmd, Duration::from_millis(800)) else {
         return (None, None);
     };
@@ -1099,14 +1253,7 @@ impl Provider for DashboardProvider {
         live: &DashLiveState,
     ) {
         self.sync_context(caps, config, &live.cwd);
-        self.sync_live_state(
-            live.llm_models_count,
-            live.llm_top_bench.clone(),
-            live.jobs_active,
-            live.jobs_done,
-            live.jobs_running_label.clone(),
-            live.last_search.clone(),
-        );
+        self.sync_live_state(live);
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1124,7 +1271,7 @@ impl Provider for DashboardProvider {
     }
 
     fn status(&self, _idx: usize) -> String {
-        "Arrows/Tab select · Enter or click opens panel · F5 refreshes · Esc returns".into()
+        "Arrows/Tab select · Enter/click opens panel · F5 refreshes · Ctrl+D/Esc returns".into()
     }
 
     fn activate(&mut self, _i: usize) -> Result<Nav> {
@@ -1139,12 +1286,23 @@ impl Provider for DashboardProvider {
             ("Panel".into(), card.title.to_string()),
             ("Status".into(), card.badge.clone()),
         ];
+        const LABELS: [&str; 3] = ["Summary", "Detail", "Shortcuts"];
         for (idx, (line, _)) in card.lines.iter().enumerate() {
-            rows.push((format!("Metric {}", idx + 1), line.clone()));
+            let lbl = LABELS.get(idx).copied().unwrap_or("Info");
+            rows.push((lbl.into(), line.clone()));
+        }
+        if let Some((idx, total)) = card.page
+            && total > 1
+        {
+            rows.push(("Card page".into(), format!("{} of {total} (auto-rotates)", idx + 1)));
         }
         if let Some(why) = &card.unavailable_reason {
             rows.push(("Note".into(), why.clone()));
         }
+        rows.push((
+            "Open".into(),
+            "Enter opens panel · Ctrl+D toggles Dashboard".into(),
+        ));
         rows
     }
 
@@ -1188,6 +1346,7 @@ mod tests {
             &DashLiveState {
                 cwd: PathBuf::from("/tmp"),
                 llm_models_count: 4,
+                llm_model_missing: false,
                 llm_top_bench: Some(("gemma-4-31b".into(), 8, 8, Some(11.2))),
                 jobs_active: 1,
                 jobs_done: 3,
@@ -1236,15 +1395,20 @@ mod tests {
         assert!(cards[9].lines[0].0.contains("last: timeout"));
         assert!(cards[10].lines[0].0.contains("24 desktop launchers"));
 
-        // Phase 0: Performance shows CPU + meter, Agent shows model.
+        // Phase 0: Performance shows CPU + meter, Files shows disk + meter, Agent shows model.
         assert!(cards[0].meter.is_some());
         assert_eq!(cards[0].page, Some((0, 3)));
+        assert!(cards[6].meter.is_some());
 
-        // Phase 1: Performance rotates to GPU usage, Agent rotates to top bench score!
+        // Phase 1: Performance rotates to GPU usage, Files rotates to bookmarks (no disk meter!), Agent rotates to top bench score!
         p.set_phase_for_test(1);
         let cards1 = p.dashboard_cards().unwrap();
         assert!(cards1[0].lines[0].0.contains("GPU 12%"));
         assert_eq!(cards1[0].page, Some((1, 3)));
+        assert!(
+            cards1[6].meter.is_none(),
+            "Files bookmarks page must not render disk free meter"
+        );
         assert!(cards1[8].lines[0].0.contains("8/8 gemma-4-31b"));
 
         // Phase 2: Performance rotates to RAM usage.
@@ -1255,10 +1419,66 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_warns_missing_llm_model_singular_units_and_presample_gpu() {
+        let mut p = DashboardProvider::new("testhost");
+        // Before first fast sample arrives, GPU line says "GPU …", not "No GPU".
+        p.set_phase_for_test(0);
+        let pre = p.dashboard_cards().unwrap();
+        assert_eq!(pre[0].lines[1].0, "GPU …");
+
+        let caps = Caps {
+            sudo: Cap::Ok("ok".into()),
+            systemd: Cap::Ok("ok".into()),
+            docker: Cap::Ok("ok".into()),
+            llm: Cap::Ok("ok".into()),
+            k8s: Cap::Ok("ok".into()),
+        };
+        let cfg = Config::default();
+        p.sync_dashboard(
+            &caps,
+            &cfg,
+            &DashLiveState {
+                cwd: PathBuf::from("/tmp"),
+                llm_models_count: 5,
+                llm_model_missing: true,
+                llm_top_bench: None,
+                jobs_active: 0,
+                jobs_done: 0,
+                jobs_running_label: None,
+                last_search: Some(("needle".into(), 1)),
+            },
+        );
+        p.set_snapshot_for_test(DashSnapshot {
+            mem_total: Some(16 * 1024 * 1024 * 1024),
+            proc_total: Some(1),
+            svc_active: Some(12),
+            svc_failed: Some(1),
+            net_ports: Some(1),
+            app_count: Some(1),
+            ..DashSnapshot::default()
+        });
+        let cards = p.dashboard_cards().unwrap();
+        // Sampled with no GPU present -> "No GPU".
+        assert_eq!(cards[0].lines[1].0, "No GPU");
+        // Singular grammar across cards.
+        assert_eq!(cards[1].lines[0].0, "1 process");
+        assert_eq!(cards[2].lines[0].0, "12 running");
+        assert_eq!(cards[2].lines[1].0, "1 failed unit");
+        assert_eq!(cards[5].lines[1].0, "1 listening port");
+        assert_eq!(cards[9].lines[1].0, "1 match");
+        assert_eq!(cards[10].lines[0].0, "1 desktop launcher");
+        // Configured LLM model absent from live server -> MODEL? warning badge.
+        assert_eq!(cards[8].badge, "MODEL?");
+        assert_eq!(cards[8].badge_tone, DashTone::Warn);
+        assert!(cards[8].lines[1].0.contains("not on server (5 live)"));
+    }
+
+    #[test]
     fn collect_fast_samples_host_without_panicking() {
         let mut prev_cpu = None;
         let mut prev_net = None;
-        let snap = collect_fast(&mut prev_cpu, &mut prev_net, Path::new("/"));
+        let mut prev_procs = None;
+        let snap = collect_fast(&mut prev_cpu, &mut prev_net, &mut prev_procs, Path::new("/"));
         assert!(snap.mem_total.is_some());
         assert!(snap.cwd_total_bytes.is_some());
     }

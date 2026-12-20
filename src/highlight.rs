@@ -137,6 +137,10 @@ pub fn highlight_line(line: &str, lang: Lang, base: Style, t: &Theme) -> Vec<Spa
     if trimmed.starts_with("… (+") && trimmed.ends_with(")") {
         return vec![Span::styled(line.to_string(), t.dim)];
     }
+    // Plain text (`text`/`txt` fences, ASCII diagrams): render verbatim without tokenizing numbers or quotes.
+    if lang == Lang::Plain {
+        return vec![Span::styled(line.to_string(), base)];
+    }
     // Unified diff: headers/hunks in type color, additions in ok (green), removals in bad (red).
     if lang == Lang::Diff {
         let style = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@")

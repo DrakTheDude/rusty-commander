@@ -810,6 +810,9 @@ impl App {
                             let removed = self.panels[side]
                                 .provider
                                 .remove_bench_result(&picked);
+                            if removed {
+                                self.top_bench_dirty = true;
+                            }
                             let remaining = self.sorted_bench_results(side, cur_sort).len();
                             if let Some(Popup::Bench {
                                 selected,

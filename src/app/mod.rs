@@ -206,6 +206,11 @@ pub struct App {
     dash_return: Option<(Source, Layout)>,
     /// Last Search specification used in this session (reused to preserve mode/flags on Ctrl+F).
     last_search: Option<crate::provider::find::SearchSpec>,
+    /// Match count recorded for `last_search` (updated live as streaming search results arrive).
+    last_search_hits: usize,
+    /// Cached top benchmark score from `bench.json` (reloaded only when dirty, never every tick).
+    top_bench_cache: Option<(String, usize, usize, Option<f64>)>,
+    pub(super) top_bench_dirty: bool,
     /// Micro-transition clocks (zero idle CPU: only active for ~130 ms on focus/modal changes).
     focus_anim: Option<Instant>,
     popup_anim: Option<Instant>,
@@ -278,6 +283,9 @@ impl App {
             saved_agent: None,
             dash_return: None,
             last_search: None,
+            last_search_hits: 0,
+            top_bench_cache: None,
+            top_bench_dirty: !cfg!(test),
             focus_anim: None,
             popup_anim: None,
             last_active_seen: 0,
@@ -333,6 +341,58 @@ impl App {
         if let Some(saved) = &mut self.saved_agent {
             let _ = saved.configure(&self.config);
         }
+        self.sync_dashboards();
+    }
+
+    /// True when the LLM endpoint reported models and `config.llm_model` is not among them.
+    pub fn is_llm_model_missing(&self) -> bool {
+        let cur = self.config.llm_model.trim();
+        if cur.is_empty() {
+            return false;
+        }
+        let models = self.probe.llm_models();
+        !models.is_empty() && !models.iter().any(|m| m == cur)
+    }
+
+    /// Push fresh config/caps/live context into any open Dashboard panel immediately.
+    pub(super) fn sync_dashboards(&mut self) {
+        self.refresh_top_bench_if_dirty();
+        let caps = self.probe.get();
+        for side in 0..2 {
+            if self.panels[side].provider.source() == Source::Dashboard {
+                let last_dir = self.panels[side].last_dir.clone();
+                let live = self.dash_live_state_for_dir(&last_dir);
+                self.panels[side]
+                    .provider
+                    .sync_dashboard(&caps, &self.config, &live);
+            }
+        }
+    }
+
+    pub(super) fn refresh_top_bench_if_dirty(&mut self) {
+        if !self.top_bench_dirty {
+            return;
+        }
+        self.top_bench_dirty = false;
+        if cfg!(test) {
+            self.top_bench_cache = None;
+            return;
+        }
+        let bench_path = crate::history::default_path().with_file_name("bench.json");
+        let mut results = crate::provider::agent::load_bench_from(&bench_path);
+        results.sort_by(|a, b| {
+            b.quality_pct()
+                .total_cmp(&a.quality_pct())
+                .then_with(|| {
+                    b.decode_tps
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                })
+        });
+        self.top_bench_cache = results
+            .into_iter()
+            .next()
+            .map(|r| (r.model, r.tool_passed, r.tool_total, r.decode_tps));
     }
 
     pub fn is_agent_active(&self) -> bool {
@@ -588,7 +648,7 @@ impl App {
             format!("rusty-commander {}", env!("CARGO_PKG_VERSION")),
         ));
         let host_line = match crate::ticker::uptime() {
-            Some(up) => format!("{} · up {}", self.host, crate::jobs::human_duration(up)),
+            Some(up) => format!("{} · up {}", self.host, crate::ticker::format_uptime(up)),
             None => self.host.clone(),
         };
         rows.push(("Host".into(), host_line));
@@ -645,6 +705,8 @@ impl App {
                 } else {
                     llm_url.to_string()
                 }
+            } else if self.is_llm_model_missing() {
+                format!("{llm_url} · {model} (not on server — F5 in Agent)")
             } else {
                 format!("{llm_url} · {model}")
             }
@@ -920,6 +982,7 @@ impl App {
         let (mut provider, job) = FindProvider::start_spec(spec.clone())?;
         provider.configure(&self.config);
         self.last_search = Some(spec);
+        self.last_search_hits = 0;
         let panel = &mut self.panels[side];
         panel.last_dir = root;
         let old = std::mem::replace(&mut panel.provider, Box::new(provider));
@@ -935,6 +998,9 @@ impl App {
 
     /// Put Files in this panel at `dir`, cursor on `select`.
     pub(super) fn open_files(&mut self, side: usize, dir: PathBuf, select: Option<String>) -> Result<()> {
+        if let Some(hits) = self.panels[side].provider.search_hit_count() {
+            self.last_search_hits = hits;
+        }
         let mut provider = FilesProvider::new(dir.clone())?;
         if provider.configure(&self.config) {
             provider.refresh()?;
@@ -1547,7 +1613,11 @@ impl App {
         self.last_popup_seen = popup_open;
         for side in 0..2 {
             self.panels[side].poll();
+            if let Some(hits) = self.panels[side].provider.search_hit_count() {
+                self.last_search_hits = hits;
+            }
             if let Some((text, error)) = self.panels[side].provider.take_bench_verdict() {
+                self.top_bench_dirty = true;
                 self.message = None;
                 self.jobs.verdict = Some(crate::jobs::Verdict {
                     text,
@@ -1568,6 +1638,7 @@ impl App {
                     .is_some_and(|every| p.last_refresh.elapsed() >= every);
             if visible && due {
                 if self.panels[side].provider.source() == Source::Dashboard {
+                    self.refresh_top_bench_if_dirty();
                     let last_dir = self.panels[side].last_dir.clone();
                     let live = self.dash_live_state_for_dir(&last_dir);
                     let caps = self.probe.get();
@@ -1581,6 +1652,7 @@ impl App {
         if let Some(saved) = &mut self.saved_agent {
             saved.poll();
             if let Some((text, error)) = saved.take_bench_verdict() {
+                self.top_bench_dirty = true;
                 self.message = None;
                 self.jobs.verdict = Some(crate::jobs::Verdict {
                     text,
@@ -1677,14 +1749,19 @@ impl App {
         if let Some(why) = self.unavailable(src) {
             anyhow::bail!("{}: {why}", src.label());
         }
-        let panel = &mut self.panels[side];
-        if panel.provider.source() == src {
+        if self.panels[side].provider.source() == src {
             return Ok(());
         }
-        if let Some(d) = panel.provider.current_dir() {
-            panel.last_dir = d.to_path_buf();
+        if let Some(hits) = self.panels[side].provider.search_hit_count() {
+            self.last_search_hits = hits;
         }
-        let last_dir = panel.last_dir.clone();
+        if let Some(d) = self.panels[side].provider.current_dir() {
+            self.panels[side].last_dir = d.to_path_buf();
+        }
+        let last_dir = self.panels[side].last_dir.clone();
+        if src == Source::Dashboard {
+            self.refresh_top_bench_if_dirty();
+        }
         let provider: Box<dyn Provider> = match src {
             Source::Dashboard => {
                 let mut d = DashboardProvider::new(&self.host);
@@ -1692,7 +1769,7 @@ impl App {
                 d.sync_dashboard(&self.probe.get(), &self.config, &live);
                 Box::new(d)
             }
-            Source::Files => Box::new(FilesProvider::new(panel.last_dir.clone())?),
+            Source::Files => Box::new(FilesProvider::new(last_dir.clone())?),
             Source::Jobs => Box::new(JobsProvider::with_dir(self.durable.dir().to_path_buf())?),
             Source::Network => Box::new(NetworkProvider::new(self.shares_file.clone())?),
             Source::Apps => Box::new(AppsProvider::new()?),
@@ -1705,7 +1782,7 @@ impl App {
                 .saved_agent
                 .take()
                 .unwrap_or_else(|| Box::new(AgentProvider::new(&self.config))),
-            Source::Find => Box::new(FindProvider::empty(panel.last_dir.clone())),
+            Source::Find => Box::new(FindProvider::empty(last_dir)),
         };
         let panel = &mut self.panels[side];
         let mut provider = provider;
@@ -1724,39 +1801,23 @@ impl App {
     }
 
     fn dash_live_state_for_dir(&self, cwd: &Path) -> crate::provider::dashboard::DashLiveState {
-        let jobs = crate::durable_jobs::list_jobs(self.durable.dir());
-        let jobs_active = jobs.iter().filter(|j| j.status.is_active()).count();
-        let jobs_done = jobs.len().saturating_sub(jobs_active);
-        let jobs_running_label = jobs
-            .iter()
-            .find(|j| j.status.is_active())
-            .map(|j| format!("{} ({})", j.label, j.progress_summary()));
+        let (jobs_active, jobs_done, jobs_running_label) = self.durable.summary();
         let llm_models_count = self.probe.llm_models().len();
-        let llm_top_bench = if !cfg!(test) {
-            let bench_path = crate::history::default_path().with_file_name("bench.json");
-            let mut results = crate::provider::agent::load_bench_from(&bench_path);
-            results.sort_by(|a, b| {
-                b.quality_pct()
-                    .total_cmp(&a.quality_pct())
-                    .then_with(|| {
-                        b.decode_tps
-                            .unwrap_or(0.0)
-                            .total_cmp(&a.decode_tps.unwrap_or(0.0))
-                    })
-            });
-            results.into_iter().next().map(|r| {
-                (r.model, r.tool_passed, r.tool_total, r.decode_tps)
-            })
-        } else {
-            None
-        };
+        let llm_model_missing = self.is_llm_model_missing();
+        let llm_top_bench = self.top_bench_cache.clone();
+        let live_hits = self
+            .panels
+            .iter()
+            .find_map(|p| p.provider.search_hit_count())
+            .unwrap_or(self.last_search_hits);
         let last_search = self
             .last_search
             .as_ref()
-            .map(|s| (s.query.clone(), 0usize));
+            .map(|s| (s.query.clone(), live_hits));
         crate::provider::dashboard::DashLiveState {
             cwd: cwd.to_path_buf(),
             llm_models_count,
+            llm_model_missing,
             llm_top_bench,
             jobs_active,
             jobs_done,

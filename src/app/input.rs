@@ -174,6 +174,10 @@ impl App {
             KeyCode::Char('b' | 'B') if ctrl => {
                 self.popup = Some(Popup::Bookmarks { selected: 0 });
             }
+            KeyCode::Char('d' | 'D') if ctrl => {
+                self.cancel_prompt();
+                self.toggle_dashboard();
+            }
             KeyCode::Char('a') if ctrl => self.ask_rusty(),
             KeyCode::Char('k') if ctrl && self.is_agent_active() => {
                 if let Some(msg) = self.panels[self.active].provider.chat_compact() {
@@ -433,10 +437,7 @@ impl App {
                 {
                     p.provider.resolve_approval(false, false);
                     self.verdict(format!("Denied: {summary}"), false);
-                } else if idle
-                    && p.provider.source() == Source::Dashboard
-                    && self.dash_return.is_some()
-                {
+                } else if idle && p.provider.source() == Source::Dashboard {
                     self.toggle_dashboard();
                 } else {
                     self.cancel_prompt();

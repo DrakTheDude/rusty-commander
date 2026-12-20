@@ -12,7 +12,6 @@ use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -562,7 +561,9 @@ fn find_amdgpu_hwmon(dev: &Path) -> Option<PathBuf> {
 #[derive(Clone, Debug)]
 struct AmdGpuDevice {
     dev_dir: PathBuf,
+    hwmon_dir: Option<PathBuf>,
     name: String,
+    peak_mem_bw_gbs: Option<f64>,
 }
 
 fn discover_amdgpu_devices(drm_root: &Path, cpu_model: &str, allow_lspci: bool) -> Vec<AmdGpuDevice> {
@@ -610,7 +611,15 @@ fn discover_amdgpu_devices(drm_root: &Path, cpu_model: &str, allow_lspci: bool) 
             })
             .unwrap_or_else(|| "AMD Radeon GPU".into());
 
-        out.push(AmdGpuDevice { dev_dir: dev, name });
+        let hwmon_dir = find_amdgpu_hwmon(&dev);
+        let peak_mem_bw_gbs = estimate_peak_mem_bw_gbs(&name, cpu_model);
+
+        out.push(AmdGpuDevice {
+            dev_dir: dev,
+            hwmon_dir,
+            name,
+            peak_mem_bw_gbs,
+        });
     }
     out
 }
@@ -635,7 +644,10 @@ fn sample_amdgpu_device(card: &AmdGpuDevice) -> Option<GpuReading> {
         (vram_used, vram_total, "VRAM".to_string(), None)
     };
 
-    let hwmon = find_amdgpu_hwmon(dev);
+    let hwmon = card
+        .hwmon_dir
+        .clone()
+        .or_else(|| find_amdgpu_hwmon(dev));
     let temp_c = hwmon
         .as_deref()
         .and_then(|h| read_u64_sysfs(&h.join("temp1_input")))
@@ -660,7 +672,7 @@ fn sample_amdgpu_device(card: &AmdGpuDevice) -> Option<GpuReading> {
     let mem_clock_mhz = fs::read_to_string(dev.join("pp_dpm_mclk"))
         .ok()
         .and_then(|s| parse_pp_dpm_mclk(&s));
-    let mem_bw_gbs = estimate_peak_mem_bw_gbs(&card.name, &read_cpu_model_name());
+    let mem_bw_gbs = card.peak_mem_bw_gbs;
 
     Some(GpuReading {
         name: card.name.clone(),
@@ -713,87 +725,123 @@ fn find_nvidia_smi() -> Option<(&'static str, Vec<GpuReading>)> {
     None
 }
 
-/// One-shot GPU status query across NVIDIA (`nvidia-smi`) and AMD (`amdgpu` sysfs).
-pub fn query_gpus_now() -> Vec<GpuReading> {
-    let mut gpus = Vec::new();
-    if let Some((_, nv)) = find_nvidia_smi() {
-        gpus.extend(nv);
-    }
-    let cpu_model = read_cpu_model_name();
-    for card in discover_amdgpu_devices(Path::new("/sys/class/drm"), &cpu_model, true) {
-        if let Some(r) = sample_amdgpu_device(&card) {
+struct CachedGpuTopology {
+    nv_exe: Option<&'static str>,
+    amd_cards: Vec<AmdGpuDevice>,
+}
+
+fn gpu_topology() -> (&'static CachedGpuTopology, Option<Vec<GpuReading>>) {
+    use std::sync::OnceLock;
+    static TOPO: OnceLock<CachedGpuTopology> = OnceLock::new();
+    let mut initial_nv = None;
+    let topo = TOPO.get_or_init(|| {
+        let nv = find_nvidia_smi();
+        let nv_exe = nv.as_ref().map(|(exe, _)| *exe);
+        initial_nv = nv.map(|(_, readings)| readings);
+        let cpu_model = read_cpu_model_name();
+        let amd_cards = discover_amdgpu_devices(Path::new("/sys/class/drm"), &cpu_model, true);
+        CachedGpuTopology { nv_exe, amd_cards }
+    });
+    (topo, initial_nv)
+}
+
+fn sample_cached_gpus(topo: &CachedGpuTopology, pre_sampled_nv: Option<Vec<GpuReading>>) -> Vec<GpuReading> {
+    let mut gpus = match pre_sampled_nv {
+        Some(nv) => nv,
+        None => topo
+            .nv_exe
+            .and_then(query_nvidia_smi_exe)
+            .unwrap_or_default(),
+    };
+    for card in &topo.amd_cards {
+        if let Some(r) = sample_amdgpu_device(card) {
             gpus.push(r);
         }
     }
     gpus
 }
 
-/// Background GPU sampler: polls NVIDIA (`nvidia-smi`) and/or AMD (`amdgpu` sysfs) off the UI thread every 2 seconds.
+/// One-shot GPU status query across NVIDIA (`nvidia-smi`) and AMD (`amdgpu` sysfs) using cached hardware discovery.
+pub fn query_gpus_now() -> Vec<GpuReading> {
+    let (topo, first_nv) = gpu_topology();
+    sample_cached_gpus(topo, first_nv)
+}
+
+struct SharedGpuState {
+    latest: Mutex<Vec<GpuReading>>,
+    demand: (Mutex<Option<Instant>>, std::sync::Condvar),
+}
+
+fn shared_gpu_worker() -> &'static Arc<SharedGpuState> {
+    use std::sync::{Condvar, OnceLock};
+    static WORKER: OnceLock<Arc<SharedGpuState>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (topo, first_nv) = gpu_topology();
+        let initial = sample_cached_gpus(topo, first_nv);
+        let state = Arc::new(SharedGpuState {
+            latest: Mutex::new(initial),
+            demand: (Mutex::new(Some(Instant::now())), Condvar::new()),
+        });
+        if topo.nv_exe.is_some() || !topo.amd_cards.is_empty() {
+            let st = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("gpu-sampler".into())
+                .spawn(move || {
+                    loop {
+                        // Sleep on Condvar with zero CPU/wakeups whenever no panel has asked for
+                        // GPU readings in the last 5 seconds (e.g. while browsing Files or stashed Agent).
+                        let (lock, cv) = &st.demand;
+                        if let Ok(mut last_req) = lock.lock() {
+                            while last_req.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                *last_req = None;
+                                last_req = cv.wait(last_req).unwrap_or_else(|e| e.into_inner());
+                            }
+                            let _ = cv.wait_timeout(last_req, Duration::from_secs(2));
+                        }
+                        let next = sample_cached_gpus(topo, None);
+                        if !next.is_empty()
+                            && let Ok(mut g) = st.latest.lock()
+                        {
+                            *g = next;
+                        }
+                    }
+                });
+        }
+        state
+    })
+}
+
+/// Shared background GPU sampler: deduplicates concurrent `Performance` & `Agent` readers onto
+/// one demand-driven worker thread that parks cleanly when idle.
 pub(crate) struct GpuSampler {
-    latest: Arc<Mutex<Vec<GpuReading>>>,
-    stop: Arc<AtomicBool>,
+    shared: &'static Arc<SharedGpuState>,
 }
 
 impl GpuSampler {
     pub(crate) fn start() -> Self {
-        let latest = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let l = latest.clone();
-        let s = stop.clone();
-        std::thread::spawn(move || {
-            // Probe NVIDIA and AMD once immediately; exit quietly if neither is present.
-            let nv = find_nvidia_smi();
-            let nv_exe = nv.as_ref().map(|(exe, _)| *exe);
-            let cpu_model = read_cpu_model_name();
-            let amd_cards = discover_amdgpu_devices(Path::new("/sys/class/drm"), &cpu_model, true);
-
-            if nv_exe.is_none() && amd_cards.is_empty() {
-                return;
-            }
-
-            let mut first = nv.map(|(_, g)| g).unwrap_or_default();
-            for card in &amd_cards {
-                if let Some(r) = sample_amdgpu_device(card) {
-                    first.push(r);
-                }
-            }
-            if let Ok(mut g) = l.lock() {
-                *g = first;
-            }
-
-            while !s.load(Ordering::Acquire) {
-                for _ in 0..20 {
-                    if s.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let mut next = nv_exe
-                    .and_then(query_nvidia_smi_exe)
-                    .unwrap_or_default();
-                for card in &amd_cards {
-                    if let Some(r) = sample_amdgpu_device(card) {
-                        next.push(r);
-                    }
-                }
-                if !next.is_empty()
-                    && let Ok(mut g) = l.lock()
-                {
-                    *g = next;
-                }
-            }
-        });
-        Self { latest, stop }
+        let shared = shared_gpu_worker();
+        let (lock, cv) = &shared.demand;
+        if let Ok(mut last_req) = lock.lock() {
+            *last_req = Some(Instant::now());
+            cv.notify_one();
+        }
+        Self { shared }
     }
 
     pub(crate) fn get(&self) -> Vec<GpuReading> {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
-    }
-}
-
-impl Drop for GpuSampler {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        let (lock, cv) = &self.shared.demand;
+        if let Ok(mut last_req) = lock.lock() {
+            let was_asleep = last_req.is_none();
+            *last_req = Some(Instant::now());
+            if was_asleep {
+                cv.notify_one();
+            }
+        }
+        self.shared
+            .latest
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 

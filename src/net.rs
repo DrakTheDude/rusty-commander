@@ -933,10 +933,18 @@ pub fn parse_proc_net_sockets(
     (listeners, est_peers)
 }
 
-/// Best-effort map of socket inode -> `(pid, comm)` by scanning readable `/proc/<pid>/fd` entries.
+/// Best-effort map of target listening socket inodes -> `(pid, comm)` by scanning readable
+/// `/proc/<pid>/fd` entries. Skips processes owned by other UIDs when non-root (avoiding
+/// guaranteed `EACCES` syscalls) and stops early once all `wanted` inodes are resolved.
 #[cfg(not(target_os = "macos"))]
-fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
-    let mut map = HashMap::new();
+fn map_socket_inodes(wanted: &std::collections::HashSet<u64>) -> HashMap<u64, (u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut map = HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return map;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let my_uid = unsafe { libc::geteuid() };
     let Ok(proc_rd) = std::fs::read_dir("/proc") else {
         return map;
     };
@@ -948,6 +956,13 @@ fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
         else {
             continue;
         };
+        if my_uid != 0
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.uid() != my_uid)
+        {
+            continue;
+        }
         let fd_dir = entry.path().join("fd");
         let Ok(fds) = std::fs::read_dir(fd_dir) else {
             continue;
@@ -960,6 +975,7 @@ fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
             let s = link.to_string_lossy();
             if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
                 && let Ok(inode) = rest.parse::<u64>()
+                && wanted.contains(&inode)
             {
                 let name = comm.get_or_insert_with(|| {
                     std::fs::read_to_string(entry.path().join("comm"))
@@ -967,6 +983,9 @@ fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
                         .unwrap_or_else(|_| format!("pid {pid}"))
                 });
                 map.entry(inode).or_insert_with(|| (pid, name.clone()));
+                if map.len() >= wanted.len() {
+                    return map;
+                }
             }
         }
     }
@@ -997,7 +1016,9 @@ pub fn read_listening_ports() -> Vec<ListeningPort> {
         }
     }
 
-    let inodes = map_socket_inodes();
+    let wanted: std::collections::HashSet<u64> =
+        all.values().map(|l| l.inode).filter(|&i| i != 0).collect();
+    let inodes = map_socket_inodes(&wanted);
     all.into_values()
         .map(|mut l| {
             if let Some((pid, proc_name)) = inodes.get(&l.inode) {

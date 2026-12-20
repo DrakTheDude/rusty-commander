@@ -186,8 +186,26 @@ impl App {
             }
             Setting::FileSort => c.file_sort.label().to_string(),
             Setting::VimKeys => on_off(c.vim_keys),
-            Setting::StartupView => c.startup_view.label().to_string(),
-            Setting::Layout => layout_from(c.layout).label().to_string(),
+            Setting::StartupView => {
+                let base = c.startup_view.label();
+                if c.restore_session
+                    && self.session_file.as_ref().is_some_and(|p| p.exists())
+                {
+                    format!("{base} (Restore session overrides)")
+                } else {
+                    base.to_string()
+                }
+            }
+            Setting::Layout => {
+                let base = layout_from(c.layout).label();
+                if c.restore_session
+                    && self.session_file.as_ref().is_some_and(|p| p.exists())
+                {
+                    format!("{base} (Restore session overrides)")
+                } else {
+                    base.to_string()
+                }
+            }
             Setting::RestoreSession => on_off(c.restore_session),
             Setting::Refresh => c.refresh.label().to_string(),
             Setting::Hidden => if c.show_hidden { "shown" } else { "hidden" }.to_string(),

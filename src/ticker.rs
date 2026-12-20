@@ -54,7 +54,7 @@ pub fn hints(src: Source) -> &'static [&'static str] {
     match src {
         Source::Dashboard => &[
             "Arrows or Tab select a card · Enter or click opens that panel",
-            "F5 refreshes · F2 switches panel · Esc returns to previous view",
+            "F5 refreshes · F2 switches panel · Ctrl+D or Esc returns",
         ],
         Source::Files => &[
             "Ctrl+F finds files below this folder",
@@ -117,6 +117,17 @@ const GENERAL: [&str; 4] = [
     "Ctrl+Q quits",
 ];
 
+/// Compact human-readable uptime (`14d 1h` or `3h 7m`), shared by the ticker and System Status.
+pub fn format_uptime(u: Duration) -> String {
+    let m = u.as_secs() / 60;
+    let (d, h, m) = (m / 1440, m / 60 % 24, m % 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else {
+        format!("{h}h {m}m")
+    }
+}
+
 /// Who and where, as one item.
 pub fn info(host: &str, uptime: Option<Duration>, now: &str) -> String {
     let mut s = format!("rusty-commander {}", env!("CARGO_PKG_VERSION"));
@@ -124,13 +135,7 @@ pub fn info(host: &str, uptime: Option<Duration>, now: &str) -> String {
         s.push_str(&format!(" · {host}"));
     }
     if let Some(u) = uptime {
-        let m = u.as_secs() / 60;
-        let (d, h, m) = (m / 1440, m / 60 % 24, m % 60);
-        s.push_str(&if d > 0 {
-            format!(" · up {d}d {h}h")
-        } else {
-            format!(" · up {h}h {m}m")
-        });
+        s.push_str(&format!(" · up {}", format_uptime(u)));
     }
     s.push_str(&format!(" · {now}"));
     s
@@ -288,7 +293,7 @@ pub fn hostname() -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub fn uptime() -> Option<Duration> {
+fn read_os_uptime() -> Option<Duration> {
     let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
     let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::timeval>();
@@ -315,10 +320,20 @@ pub fn uptime() -> Option<Duration> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn uptime() -> Option<Duration> {
+fn read_os_uptime() -> Option<Duration> {
     let t = std::fs::read_to_string("/proc/uptime").ok()?;
     let secs: f64 = t.split_whitespace().next()?.parse().ok()?;
     Some(Duration::from_secs_f64(secs))
+}
+
+/// Host uptime computed from a one-time boot anchor + monotonic `Instant::elapsed()`
+/// (zero `/proc/uptime` or `sysctl` syscalls during 8.33 Hz ticker redraws).
+pub fn uptime() -> Option<Duration> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ANCHOR: OnceLock<Option<(Instant, Duration)>> = OnceLock::new();
+    let anchor = ANCHOR.get_or_init(|| read_os_uptime().map(|u| (Instant::now(), u)));
+    anchor.map(|(t0, u0)| u0 + t0.elapsed())
 }
 
 #[cfg(test)]

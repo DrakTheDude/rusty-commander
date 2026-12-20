@@ -63,6 +63,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Cap::Missing(why) => Some(why),
         _ => None,
     };
+    let llm_notice = match llm_offline.as_deref() {
+        Some(why) => Some(LlmHeroNotice::Offline(why)),
+        None if app.is_llm_model_missing() => Some(LlmHeroNotice::ModelMissing),
+        None => None,
+    };
     let marks = [0, 1].map(|side| RowMarks {
         armed: app.armed_row(side),
         armed_marked: app
@@ -93,7 +98,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     &mut app.panels[side],
                     is_active,
                     false,
-                    llm_offline.as_deref(),
+                    llm_notice,
                     take_marks(side),
                     &theme,
                     &mut chat_max,
@@ -126,7 +131,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 &mut app.panels[active],
                 true,
                 false,
-                llm_offline.as_deref(),
+                llm_notice,
                 take_marks(active),
                 &theme,
                 &mut chat_max,
@@ -151,7 +156,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     &mut app.panels[active],
                     true,
                     true,
-                    llm_offline.as_deref(),
+                    llm_notice,
                     take_marks(active),
                     &theme,
                     &mut chat_max,
@@ -170,7 +175,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     &mut app.panels[active],
                     true,
                     true,
-                    llm_offline.as_deref(),
+                    llm_notice,
                     take_marks(active),
                     &theme,
                     &mut chat_max,
@@ -603,8 +608,8 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect, Rect) {
         Mode::Split => String::new(),
         m => format!("[{}]", m.label()),
     };
-    let left = if app.layout == Mode::Full && app.panels[app.active].provider.source() == Source::Dashboard {
-        format!("  {ptr} Dashboard")
+    let left = if app.layout == Mode::Full {
+        format!("  {ptr} {}", side(app.active))
     } else {
         format!("  {l_lbl}   {r_lbl}")
     };
@@ -912,28 +917,52 @@ fn draw_dashboard_grid(
                 raw_inner
             };
 
+            let mode = theme_color_mode(t);
+            let sel_bg = t.cursor.bg;
+            let sel_fg = t.cursor.fg.unwrap_or(Color::White);
+            let with_sel_bg = |st: Style| -> Style {
+                if let Some(bg) = sel_bg {
+                    st.bg(bg)
+                } else {
+                    st
+                }
+            };
+            let sel_rule_fg = if mode != ThemeColorMode::Ansi16 {
+                sel_bg.map_or(sel_fg, |bg| lerp_theme_color(bg, sel_fg, 0.36, mode))
+            } else {
+                t.border_active.fg.unwrap_or(sel_fg)
+            };
+            let sel_muted_fg = if mode != ThemeColorMode::Ansi16 {
+                sel_bg.map_or(sel_fg, |bg| lerp_theme_color(bg, sel_fg, 0.64, mode))
+            } else {
+                sel_fg
+            };
+            let sel_rule_style = with_sel_bg(Style::new().fg(sel_rule_fg));
+            let sel_muted_style = with_sel_bg(Style::new().fg(sel_muted_fg));
+
             let badge_str = if t.ascii || t.limited_font {
                 t.safe_text(&card.badge)
             } else {
                 card.badge.clone()
             };
             let badge_style = if selected {
-                t.title_active.add_modifier(Modifier::BOLD)
+                if mode != ThemeColorMode::Ansi16
+                    && matches!(
+                        card.badge_tone,
+                        crate::provider::dashboard::DashTone::Bad
+                            | crate::provider::dashboard::DashTone::Warn
+                    )
+                {
+                    let tone_fg = dash_tone_style(card.badge_tone, t).fg.unwrap_or(sel_fg);
+                    with_sel_bg(Style::new().fg(tone_fg).add_modifier(Modifier::BOLD))
+                } else {
+                    t.cursor.add_modifier(Modifier::BOLD)
+                }
             } else {
                 dash_tone_style(card.badge_tone, t).add_modifier(Modifier::BOLD)
             };
             let page_dots = match card.page {
-                Some((idx, total)) if total > 1 => {
-                    let (on, off) = if t.ascii || t.limited_font {
-                        ('*', '.')
-                    } else {
-                        ('●', '○')
-                    };
-                    let dots: String = (0..total)
-                        .map(|i| if i == idx { on } else { off })
-                        .collect();
-                    Some(dots)
-                }
+                Some((idx, total)) if total > 1 => Some((idx, total)),
                 _ => None,
             };
 
@@ -942,7 +971,7 @@ fn draw_dashboard_grid(
             let hair_ch = if t.ascii { "-" } else { "─" };
             let hairline = Line::styled(
                 hair_ch.repeat(w),
-                if selected { t.border_active } else { t.border },
+                if selected { sel_rule_style } else { t.border },
             );
             let clip = |text: &str| -> String {
                 let s = if t.ascii || t.limited_font {
@@ -963,7 +992,7 @@ fn draw_dashboard_grid(
                 let empty = bar_w.saturating_sub(fill);
                 let (fc, ec) = if t.ascii { ("#", ".") } else { ("█", "░") };
                 let bar_style = if selected {
-                    t.title_active
+                    t.cursor.add_modifier(Modifier::BOLD)
                 } else if frac >= 0.90 {
                     t.bad
                 } else if frac >= 0.70 {
@@ -973,19 +1002,42 @@ fn draw_dashboard_grid(
                 };
                 Line::from(vec![
                     Span::styled(fc.repeat(fill), bar_style),
-                    Span::styled(ec.repeat(empty), if selected { t.cursor } else { t.dim }),
-                    Span::styled(pct_lbl, if selected { t.cursor } else { t.dim }),
+                    Span::styled(
+                        ec.repeat(empty),
+                        if selected { sel_rule_style } else { t.dim },
+                    ),
+                    Span::styled(
+                        pct_lbl,
+                        if selected { sel_muted_style } else { t.dim },
+                    ),
                 ])
                 .centered()
             };
             let footer_line = {
                 let mut fspans = vec![Span::styled(badge_str, badge_style)];
-                if let Some(dots) = page_dots {
-                    fspans.push(Span::styled(" · ", if selected { t.cursor } else { t.dim }));
+                if let Some((active_dot, total_dots)) = page_dots {
+                    let (on, off) = if t.ascii || t.limited_font {
+                        ("*", ".")
+                    } else {
+                        ("●", "○")
+                    };
                     fspans.push(Span::styled(
-                        dots,
-                        if selected { t.title_active } else { t.dim },
+                        " · ",
+                        if selected { sel_muted_style } else { t.dim },
                     ));
+                    for di in 0..total_dots {
+                        let is_on = di == active_dot;
+                        let st = if selected {
+                            if is_on {
+                                t.cursor.add_modifier(Modifier::BOLD)
+                            } else {
+                                sel_muted_style
+                            }
+                        } else {
+                            t.dim
+                        };
+                        fspans.push(Span::styled(if is_on { on } else { off }, st));
+                    }
                 }
                 Line::from(fspans).centered()
             };
@@ -1100,6 +1152,12 @@ struct RowMarks {
     busy: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum LlmHeroNotice<'a> {
+    Offline(&'a str),
+    ModelMissing,
+}
+
 /// Returns the table area (header row first), for mouse hits.
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
@@ -1108,7 +1166,7 @@ fn draw_panel(
     panel: &mut Panel,
     active: bool,
     full_screen: bool,
-    llm_offline: Option<&str>,
+    llm_notice: Option<LlmHeroNotice<'_>>,
     marks: RowMarks,
     t: &Theme,
     chat_max_scroll: &mut usize,
@@ -1139,9 +1197,13 @@ fn draw_panel(
     .areas(inner);
 
     if let Some(cards) = p.dashboard_cards() {
-        let hit = draw_dashboard_grid(f, list, cards, &shown, panel.cursor, active, t);
+        let (hit_cards, hit_cols) =
+            draw_dashboard_grid(f, list, cards, &shown, panel.cursor, active, t);
+        let total_rows = shown.len().div_ceil(hit_cols.max(1));
+        let card_h = (list.height / total_rows.max(1) as u16).clamp(4, 10);
+        let vis_rows = (list.height / card_h).max(1) as usize;
         if let Some(out) = dash_out {
-            *out = Some(hit);
+            *out = Some((hit_cards, hit_cols));
         }
         let rule_ch = if t.ascii { "-" } else { "─" };
         f.render_widget(
@@ -1152,8 +1214,16 @@ fn draw_panel(
             }),
             rule,
         );
+        let mut st_txt = p.status(panel.cursor);
+        if total_rows > vis_rows {
+            let cur_pos = shown.iter().position(|&i| i == panel.cursor).unwrap_or(0);
+            let cur_row = cur_pos / hit_cols.max(1) + 1;
+            let arrows = if t.ascii { "^v" } else { "↑↓" };
+            st_txt = format!("row {cur_row}/{total_rows} {arrows} · {st_txt}");
+        }
+        let st_fit = clip_chars(&t.safe_text(&st_txt), status.width as usize);
         f.render_widget(
-            Paragraph::new(Line::raw(p.status(panel.cursor)).centered()).style(t.panel),
+            Paragraph::new(Line::raw(st_fit).centered()).style(t.panel),
             status,
         );
         return list;
@@ -1162,7 +1232,7 @@ fn draw_panel(
     if let Some(chat) = p.chat_view() {
         let detail = if full_screen { p.agent_detail() } else { None };
         *chat_max_scroll =
-            draw_agent_body(f, list, &chat, detail.as_ref(), full_screen, llm_offline, t);
+            draw_agent_body(f, list, &chat, detail.as_ref(), full_screen, llm_notice, t);
         let rule_ch = if t.ascii { "-" } else { "─" };
         f.render_widget(
             Paragraph::new(rule_ch.repeat(rule.width as usize)).style(if active {
@@ -1173,22 +1243,30 @@ fn draw_panel(
             rule,
         );
         let status_line = if chat.scroll_from_bottom > 0 {
-            Line::styled(
-                format!(
-                    "↑ scrolled back · End for latest · {}",
-                    p.status(panel.cursor)
-                ),
-                t.warn,
-            )
+            let raw = format!(
+                "↑ scrolled back · End for latest · {}",
+                p.status(panel.cursor)
+            );
+            Line::styled(clip_chars(&t.safe_text(&raw), status.width as usize), t.warn)
         } else {
-            Line::raw(p.status(panel.cursor))
+            Line::raw(clip_chars(
+                &t.safe_text(&p.status(panel.cursor)),
+                status.width as usize,
+            ))
         };
         f.render_widget(Paragraph::new(status_line), status);
         return list;
     }
 
     let cols = p.columns();
-    let header = Row::new(cols.iter().map(|c| Line::from(c.title).centered())).style(t.header);
+    let header = Row::new(cols.iter().map(|c| {
+        if c.right {
+            Line::from(c.title).right_aligned()
+        } else {
+            Line::from(c.title)
+        }
+    }))
+    .style(t.header);
     let rows = shown.iter().enumerate().map(|(row_idx, &i)| {
         let it = &p.items()[i];
         let busy = marks.busy.contains(&it.key);
@@ -1236,6 +1314,9 @@ fn draw_panel(
                 } else {
                     text.clone()
                 };
+                if col_idx == 0 && it.key.starts_with("cores:") && !t.ascii {
+                    return style_core_cluster_line(&shown, t);
+                }
                 if is_header
                     && col_idx == 0
                     && t.rich
@@ -1277,18 +1358,22 @@ fn draw_panel(
         rule,
     );
     let line = if !panel.marks.is_empty() {
-        Line::styled(
-            format!(
-                "{} marked · Insert toggles · + − by pattern · * inverts · Esc clears",
-                panel.marks.len()
-            ),
-            t.marked,
-        )
+        let raw = format!(
+            "{} marked · Insert toggles · + − by pattern · * inverts · Esc clears",
+            panel.marks.len()
+        );
+        Line::styled(clip_chars(&t.safe_text(&raw), status.width as usize), t.marked)
     } else if panel.has_selection() {
-        Line::raw(panel.provider.status(panel.cursor))
+        Line::raw(clip_chars(
+            &t.safe_text(&panel.provider.status(panel.cursor)),
+            status.width as usize,
+        ))
     } else {
         Line::styled(
-            format!("No match for \"{}\". Esc clears.", panel.filter),
+            clip_chars(
+                &format!("No match for \"{}\". Esc clears.", panel.filter),
+                status.width as usize,
+            ),
             t.warn,
         )
     };
@@ -1316,7 +1401,7 @@ fn draw_agent_body(
     chat: &crate::provider::agent::ChatView<'_>,
     detail: Option<&crate::provider::agent::AgentDetailView<'_>>,
     full_screen: bool,
-    llm_offline: Option<&str>,
+    llm_notice: Option<LlmHeroNotice<'_>>,
     t: &Theme,
 ) -> usize {
     use crate::provider::agent::ChatRole;
@@ -1354,15 +1439,28 @@ fn draw_agent_body(
             Constraint::Fill(1),
         ])
         .areas(col_area);
+        let hud_max = hud_area.width as usize;
+        let mut hud_used = 1 + cog.chars().count() + " Rusty · ".chars().count();
+        let model_clean = sanitize(chat.model);
+        let model_budget = hud_max.saturating_sub(hud_used + 1);
+        let model_fit = clip_chars(&model_clean, model_budget.max(6));
+        hud_used += model_fit.chars().count();
         let mut hud = vec![
             Span::raw(" "),
             Span::styled(cog, gear_style),
             Span::styled(" Rusty · ", t.header),
-            Span::styled(sanitize(chat.model), t.dir),
+            Span::styled(model_fit, t.dir),
         ];
+        let mut try_push_chip = |txt: String, st: Style| {
+            let cw = txt.chars().count();
+            if hud_used + cw <= hud_max {
+                hud_used += cw;
+                hud.push(Span::styled(txt, st));
+            }
+        };
         if let Some(d) = detail {
             if let Some(tps) = d.last_tps {
-                hud.push(Span::styled(format!(" · {tps:.0} tok/s"), t.ok));
+                try_push_chip(format!(" · {tps:.0} tok/s"), t.ok);
             }
             if let Some(gpu) = &d.gpu {
                 if gpu.vram_total > 0 {
@@ -1373,19 +1471,16 @@ fn draw_agent_body(
                     } else {
                         gpu.mem_label.as_str()
                     };
-                    hud.push(Span::styled(
-                        format!(" · {mlbl} {used_g:.1}/{tot_g:.1}G"),
-                        t.panel,
-                    ));
+                    try_push_chip(format!(" · {mlbl} {used_g:.1}/{tot_g:.1}G"), t.panel);
                 }
-                hud.push(Span::styled(format!(" · GPU {:.0}%", gpu.util_pct), t.dim));
+                try_push_chip(format!(" · GPU {:.0}%", gpu.util_pct), t.dim);
             }
             if d.ctx_limit > 0 && d.last_ctx_tokens > 0 {
                 let pct = ((d.last_ctx_tokens as f64 / d.ctx_limit as f64) * 100.0).min(100.0);
-                hud.push(Span::styled(format!(" · CTX {pct:.0}%"), t.dim));
+                try_push_chip(format!(" · CTX {pct:.0}%"), t.dim);
             }
             if let Some(step) = &d.bench_status {
-                hud.push(Span::styled(format!(" · bench {}", sanitize(step)), t.warn));
+                try_push_chip(format!(" · bench {}", sanitize(step)), t.warn);
             }
         }
         f.render_widget(Paragraph::new(Line::from(hud)).style(t.panel), hud_area);
@@ -1427,17 +1522,29 @@ fn draw_agent_body(
             ]),
             Line::raw(""),
             Line::styled(" Type a message below and press Enter to start.", t.panel),
-            Line::styled(
-                " F5 model · F7 bench · F9 telemetry & full screen · Ctrl+S settings",
-                t.dim,
-            ),
         ];
-        if let Some(why) = llm_offline {
-            hero.push(Line::raw(""));
-            hero.push(Line::from(vec![
-                Span::styled(" ✗ LLM offline: ", t.bad),
-                Span::styled(sanitize(why), t.warn),
-            ]));
+        for wl in wrap_text(
+            "F5 model · F7 bench · F9 telemetry & full screen · Ctrl+S settings",
+            width.saturating_sub(1).max(20),
+        ) {
+            hero.push(Line::styled(format!(" {wl}"), t.dim));
+        }
+        match llm_notice {
+            Some(LlmHeroNotice::Offline(why)) => {
+                hero.push(Line::raw(""));
+                hero.push(Line::from(vec![
+                    Span::styled(" ✗ LLM offline: ", t.bad),
+                    Span::styled(sanitize(why), t.warn),
+                ]));
+            }
+            Some(LlmHeroNotice::ModelMissing) => {
+                hero.push(Line::raw(""));
+                hero.push(Line::from(vec![
+                    Span::styled(" ! Model not on server: ", t.warn),
+                    Span::styled("press F5 to pick a model", t.panel),
+                ]));
+            }
+            None => {}
         }
         if let Some(step) = chat.bench_step {
             hero.push(Line::raw(""));
@@ -1720,9 +1827,54 @@ fn wrap_text(text: &str, max_w: usize) -> Vec<String> {
     out
 }
 
+fn meter_track_bg(t: &Theme) -> Option<Color> {
+    let mode = theme_color_mode(t);
+    if !t.rich || mode == ThemeColorMode::Ansi16 {
+        return None;
+    }
+    let base = t.panel.bg.or(t.ground.bg)?;
+    let hint = t.dim.fg.or(t.border.fg)?;
+    Some(lerp_theme_color(
+        base,
+        hint,
+        if t.light_bg { 0.18 } else { 0.22 },
+        mode,
+    ))
+}
+
+/// Style a 4-core `Performance` cluster cell (`" 0 ██   1 ▎    2      3    "`) so each core's
+/// 3-cell mini-meter gets a visible recessed track groove and heat gradient.
+fn style_core_cluster_line(text: &str, t: &Theme) -> Line<'static> {
+    let chars: Vec<char> = text.chars().collect();
+    // Each core group in `perf.rs` is formatted as `"{i:>2} {meter3}"` joined by `" "` (7 chars/core, last 6).
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 6 <= chars.len() {
+        let lbl: String = chars[pos..pos + 3].iter().collect();
+        let bar: String = chars[pos + 3..pos + 6].iter().collect();
+        spans.push(Span::styled(lbl, t.label));
+        spans.extend(gauge_line(&bar, t).spans);
+        pos += 6;
+        if pos < chars.len() {
+            let sep: String = chars[pos..pos + 1].iter().collect();
+            spans.push(Span::raw(sep));
+            pos += 1;
+        }
+    }
+    if pos < chars.len() {
+        let rest: String = chars[pos..].iter().collect();
+        spans.push(Span::raw(rest));
+    }
+    Line::from(spans)
+}
+
 /// A meter coloured by where each cell sits: smooth RGB gradient (`ok` → `warn` → `bad`)
-/// in `Rich` TrueColor mode, or crisp 70%/90% thresholds on Flat/16-color terminals.
+/// with a subtle recessed track groove in `Rich` TrueColor/256 mode, or crisp 70%/90% thresholds
+/// on Flat/16-color terminals. Empty strings (rows with no meter) stay blank.
 fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
+    if text.is_empty() {
+        return Line::default();
+    }
     let owned;
     let src = if t.limited_font {
         owned = t.safe_text(text);
@@ -1733,6 +1885,7 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
     let n = src.chars().count().max(1);
     let fg = |s: Style| Style::default().fg(s.fg.unwrap_or_default());
     let mode = theme_color_mode(t);
+    let track_bg = meter_track_bg(t);
     let smooth_rgb = t.rich
         && mode != ThemeColorMode::Ansi16
         && t.ok.fg.is_some()
@@ -1743,7 +1896,7 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
             .enumerate()
             .map(|(i, c)| {
                 let at = (i + 1) as f64 / n as f64;
-                let style = if smooth_rgb {
+                let mut style = if smooth_rgb {
                     let (ok, warn, bad) = (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
                     let col = if at <= 0.65 {
                         lerp_theme_color(ok, warn, (at / 0.65) as f32 * 0.55, mode)
@@ -1760,6 +1913,9 @@ fn gauge_line(text: &str, t: &Theme) -> Line<'static> {
                 } else {
                     fg(t.bad)
                 };
+                if let Some(bg) = track_bg {
+                    style = style.bg(bg);
+                }
                 Span::styled(c.to_string(), style)
             })
             .collect::<Vec<_>>(),
@@ -2374,6 +2530,14 @@ fn draw_search_details(
     f.render_widget(Paragraph::new(lines).style(t.panel), inner);
 }
 
+fn fmt_k(n: usize) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// Full-screen (`F9 Full`) LLM Bench Workbench rendered beside Agent Chat:
 /// top-left facts + hardware/BW gauges, top-right live Decode Speed graph,
 /// middle full leaderboard with Rich speed bars, and bottom `[1/8]..[8/8]` task breakdown.
@@ -2418,11 +2582,37 @@ fn draw_agent_full_workbench(
     ])
     .areas(top_area);
 
-    // 1. Top-Left: Session speed + Hardware & Memory BW gauges.
+    // 1. Top-Left: Session speed + right-aligned Hardware & Context gauges (matching Detail view).
+    let hw_w = hw_area.width as usize;
+    let right_pad_line =
+        |prefix: Vec<Span<'static>>, val: String, val_style: Style| -> Line<'static> {
+            let used: usize = prefix.iter().map(|s| s.content.chars().count()).sum();
+            let max_val = hw_w.saturating_sub(used + 2).max(4);
+            let fit_val = clip_chars(&val, max_val);
+            let vlen = fit_val.chars().count();
+            let gap = hw_w.saturating_sub(used + vlen + 1).max(1);
+            let mut spans = prefix;
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(fit_val, val_style));
+            Line::from(spans)
+        };
+    let bar_fallback = |frac: f64| -> Style {
+        if frac >= 0.90 {
+            t.bad
+        } else if frac >= 0.70 {
+            t.warn
+        } else {
+            t.ok
+        }
+    };
+
     let mut hw_lines: Vec<Line<'static>> = vec![
         Line::from(vec![
             Span::styled("Model ", t.label),
-            Span::styled(sanitize(&d.model), t.header),
+            Span::styled(
+                clip_chars(&sanitize(&d.model), hw_w.saturating_sub(7).max(8)),
+                t.header,
+            ),
         ]),
         Line::from(vec![
             Span::styled("Speed ", t.label),
@@ -2438,64 +2628,125 @@ fn draw_agent_full_workbench(
             ),
         ]),
     ];
-    let meter_w = 8;
+    if top_h >= 9 {
+        hw_lines.push(Line::styled(
+            clip_chars(&sec("Hardware & Context"), hw_w.saturating_sub(1).max(10)),
+            t.header,
+        ));
+    }
+    let meter_w = if hw_w >= 38 { 10 } else { 8 };
+    let val_room = hw_w.saturating_sub(5 + meter_w + 2);
     if let Some(gpu) = &d.gpu {
         let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
-        let mut spans = vec![Span::styled("GPU   ", t.label)];
-        spans.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
-        let mut info = format!(" {:>3.0}%", gpu.util_pct);
+        let mut prefix = vec![Span::styled("GPU  ", t.label)];
+        if t.rich {
+            prefix.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
+        } else {
+            prefix.push(Span::styled(fmt_meter(ufrac, meter_w), bar_fallback(ufrac)));
+        }
+        let sep = if val_room >= 16 {
+            if t.ascii { " . " } else { " · " }
+        } else {
+            " "
+        };
+        let mut info = format!("{:.0}%", gpu.util_pct);
         if let Some(c) = gpu.temp_c {
-            info.push_str(&if t.ascii {
-                format!(" {c}C")
+            if t.ascii {
+                info.push_str(&format!("{sep}{c}C"));
             } else {
-                format!(" {c}°C")
-            });
+                info.push_str(&format!("{sep}{c}°C"));
+            }
         }
         if let Some(w) = gpu.power_w {
-            info.push_str(&format!(" {w:.0}W"));
+            info.push_str(&format!("{sep}{w:.0}W"));
         }
-        spans.push(Span::styled(info, t.panel));
-        hw_lines.push(Line::from(spans));
+        hw_lines.push(right_pad_line(prefix, info, t.panel));
+
         if gpu.vram_total > 0 {
             let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
+            let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
+            let tot_g = gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
             let mlbl = if gpu.mem_label.is_empty() {
                 "VRAM"
             } else {
                 gpu.mem_label.as_str()
             };
-            let mut vspans = vec![Span::styled(format!("{mlbl:<6}"), t.label)];
-            vspans.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
-            vspans.push(Span::styled(
-                format!(
-                    " {:.1}/{:.1}G",
-                    gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0),
-                    gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
-                t.panel,
-            ));
-            hw_lines.push(Line::from(vspans));
+            let mut vprefix = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
+            if t.rich {
+                vprefix.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
+            } else {
+                vprefix.push(Span::styled(fmt_meter(vfrac, meter_w), bar_fallback(vfrac)));
+            }
+            let full_v = format!("{used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0);
+            let v_info = if full_v.chars().count() <= val_room {
+                full_v
+            } else {
+                format!("{used_g:.1}/{tot_g:.1}G")
+            };
+            hw_lines.push(right_pad_line(vprefix, v_info, t.panel));
         }
-    }
-    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
-    if let Some(bw) = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs) {
-        let mut mem_txt = format!("~{bw:.0} GB/s");
-        if let Some(s) = d.gpu.as_ref().and_then(|g| g.clock_mhz) {
-            mem_txt.push_str(&format!(" · {s}MHz"));
-        }
-        if d.hw.ram_total_gib > 0.0 {
-            mem_txt.push_str(&format!(" · {:.0}G", d.hw.ram_total_gib));
-        }
-        hw_lines.push(Line::from(vec![
-            Span::styled("Mem   ", t.label),
-            Span::styled(mem_txt, t.panel),
-        ]));
     }
     if d.ctx_limit > 0 {
         let cfrac = (d.last_ctx_tokens as f64 / d.ctx_limit as f64).clamp(0.0, 1.0);
-        let mut cspans = vec![Span::styled("CTX   ", t.label)];
-        cspans.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
-        cspans.push(Span::styled(format!(" {:.0}%", cfrac * 100.0), t.panel));
-        hw_lines.push(Line::from(cspans));
+        let mut cprefix = vec![Span::styled("CTX  ", t.label)];
+        if t.rich {
+            cprefix.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
+        } else {
+            cprefix.push(Span::styled(fmt_meter(cfrac, meter_w), bar_fallback(cfrac)));
+        }
+        let full_c = format!(
+            "{}/{} ({:.0}%)",
+            fmt_k(d.last_ctx_tokens),
+            fmt_k(d.ctx_limit),
+            cfrac * 100.0
+        );
+        let c_info = if full_c.chars().count() <= val_room {
+            full_c
+        } else {
+            format!("{:.0}%", cfrac * 100.0)
+        };
+        hw_lines.push(right_pad_line(cprefix, c_info, t.panel));
+    }
+    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+    let bw = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs);
+    let mclk = (!is_unified)
+        .then(|| d.gpu.as_ref().and_then(|g| g.mem_clock_mhz))
+        .flatten();
+    let sclk = d.gpu.as_ref().and_then(|g| g.clock_mhz);
+    if bw.is_some() || mclk.is_some() || sclk.is_some() || d.hw.ram_total_gib > 0.0 {
+        let mem_room = hw_w.saturating_sub(7);
+        let mut full_parts: Vec<String> = Vec::new();
+        let mut compact_parts: Vec<String> = Vec::new();
+        if let Some(gb) = bw {
+            full_parts.push(format!("~{gb:.0} GB/s"));
+            compact_parts.push(format!("~{gb:.0} GB/s"));
+        }
+        if let Some(m) = mclk {
+            full_parts.push(format!("MCLK {m}MHz"));
+            compact_parts.push(format!("{m}MHz"));
+        } else if let Some(s) = sclk {
+            full_parts.push(format!("SCLK {s}MHz"));
+            compact_parts.push(format!("{s}MHz"));
+        }
+        if d.hw.ram_total_gib > 0.0 {
+            full_parts.push(if is_unified {
+                format!("{:.0}G Unified", d.hw.ram_total_gib)
+            } else {
+                format!("{:.0}G RAM", d.hw.ram_total_gib)
+            });
+            compact_parts.push(format!("{:.0}G", d.hw.ram_total_gib));
+        }
+        let full_mem = full_parts.join(" · ");
+        let mem_txt = if full_mem.chars().count() <= mem_room {
+            full_mem
+        } else {
+            compact_parts.join(" · ")
+        };
+        hw_lines.push(right_pad_line(
+            vec![Span::styled("Mem  ", t.label)],
+            mem_txt,
+            t.panel,
+        ));
     }
     if d.last_prompt_tps.is_some() || d.peak_tps.is_some() {
         let mut extra: Vec<String> = Vec::new();
@@ -2505,13 +2756,14 @@ fn draw_agent_full_workbench(
         if let Some(pk) = d.peak_tps {
             extra.push(format!("peak {pk:.0} t/s"));
         }
-        hw_lines.push(Line::from(vec![
-            Span::styled(
-                if is_unified { "APU   " } else { "Perf  " },
+        hw_lines.push(right_pad_line(
+            vec![Span::styled(
+                if is_unified { "APU  " } else { "Perf " },
                 t.label,
-            ),
-            Span::styled(extra.join(" · "), t.panel),
-        ]));
+            )],
+            extra.join(" · "),
+            t.panel,
+        ));
     }
     f.render_widget(Paragraph::new(hw_lines), hw_area);
 
@@ -2538,7 +2790,8 @@ fn draw_agent_full_workbench(
             draw_graph(f, chart, &graph, t);
         } else {
             f.render_widget(
-                Paragraph::new(Line::styled("Press F7 Bench or F6 Board → b (Batch All)", t.dim)),
+                Paragraph::new(Line::styled("Press F7 Bench or F6 Board → b (Batch All)", t.dim))
+                    .wrap(Wrap { trim: false }),
                 chart,
             );
         }
@@ -2557,10 +2810,12 @@ fn draw_agent_full_workbench(
         ));
     }
     if d.bench_results.is_empty() {
-        bot_lines.push(Line::styled(
+        for wl in wrap_text(
             "No benchmark runs yet. Press F7 Bench (current) or F6 Board → b (Batch All).",
-            t.dim,
-        ));
+            (board_area.width as usize).saturating_sub(1).max(20),
+        ) {
+            bot_lines.push(Line::styled(wl, t.dim));
+        }
     } else {
         let max_decode = d
             .bench_results
@@ -2715,13 +2970,6 @@ fn draw_agent_details(
         return;
     }
 
-    let fmt_k = |n: usize| -> String {
-        if n >= 1000 {
-            format!("{:.1}k", n as f64 / 1000.0)
-        } else {
-            n.to_string()
-        }
-    };
     let bar_style = |frac: f64| -> Style {
         if frac >= 0.90 {
             t.bad
@@ -3093,6 +3341,7 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
     const CELL: usize = 14; // label 2, space, 10 meter, gap
     let per_line = (width as usize / CELL).max(1);
     let mode = theme_color_mode(t);
+    let track_bg = meter_track_bg(t);
     let smooth_rgb = t.rich
         && mode != ThemeColorMode::Ansi16
         && t.ok.fg.is_some()
@@ -3104,7 +3353,7 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
                 chunk
                     .iter()
                     .flat_map(|(label, frac)| {
-                        let style = if smooth_rgb {
+                        let mut style = if smooth_rgb {
                             let f = (*frac as f32).clamp(0.0, 1.0);
                             let (ok, warn, bad) =
                                 (t.ok.fg.unwrap(), t.warn.fg.unwrap(), t.bad.fg.unwrap());
@@ -3121,6 +3370,9 @@ fn meter_lines(bars: &[(String, f64)], width: u16, t: &Theme) -> Vec<Line<'stati
                         } else {
                             t.border_active
                         };
+                        if let Some(bg) = track_bg {
+                            style = style.bg(bg);
+                        }
                         let bar = t.safe_text(&crate::provider::perf::meter(*frac, 10));
                         [
                             Span::styled(format!("{label} "), t.label),
@@ -4138,6 +4390,36 @@ fn draw_bench_board(
     area
 }
 
+/// Fit a value inside `max_chars` cells: left-elide filesystem paths (`~/…/config.toml`)
+/// so the filename at the end stays visible, and right-elide ordinary prose with `…`.
+fn fit_modal_text(text: &str, max_chars: usize) -> String {
+    let n = text.chars().count();
+    if n <= max_chars || max_chars == 0 {
+        return text.chars().take(max_chars).collect();
+    }
+    if max_chars <= 3 {
+        return "…".into();
+    }
+    let trimmed = text.trim_start();
+    let lead_spaces = text.len() - trimmed.len();
+    let is_path = trimmed.starts_with("~/") || trimmed.starts_with('/');
+    if is_path && max_chars > lead_spaces + 6 {
+        let pad = " ".repeat(lead_spaces);
+        let budget = max_chars - lead_spaces;
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            let keep = budget.saturating_sub(3);
+            let rlen = rest.chars().count();
+            let tail: String = rest.chars().skip(rlen.saturating_sub(keep)).collect();
+            return format!("{pad}~/…{tail}");
+        }
+        let keep = budget.saturating_sub(1);
+        let tlen = trimmed.chars().count();
+        let tail: String = trimmed.chars().skip(tlen.saturating_sub(keep)).collect();
+        return format!("{pad}…{tail}");
+    }
+    clip_chars(text, max_chars)
+}
+
 fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> (Rect, Rect) {
     let t = &app.theme;
     let lw = Setting::ALL
@@ -4171,33 +4453,46 @@ fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> (Rect, Rect) {
     let sel = Setting::ALL[st.selected];
     // Size the box by the settings and hints, not by a status or path that may be long.
     let body_w = lines.iter().map(Line::width).max().unwrap_or(40);
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(format!("   {}", sel.hint()), t.popup_label));
-    let keys = if st.editing.is_some() {
-        "   Enter save · Esc cancel"
-    } else {
-        "   ↑ ↓ choose · ← → / Enter change · Esc close"
-    };
-    lines.push(Line::styled(keys, t.popup_dim));
-    match (&app.store.broken, &st.status) {
-        (Some(why), _) => lines.push(Line::styled(format!("   ✗ {why}"), t.popup_bad)),
-        (None, Some((text, err))) => {
-            let text = tilde(text);
-            let style = if *err { t.popup_bad } else { t.popup_ok };
-            let mark = if *err { "✗" } else { "✓" };
-            lines.push(Line::styled(format!("   {mark} {text}"), style));
-        }
-        (None, None) => lines.push(Line::styled(
-            format!("   {}", tilde(&app.store.path.display().to_string())),
-            t.popup_dim,
-        )),
-    }
     let hint_w = Setting::ALL
         .iter()
         .map(|s| s.hint().len() + 3)
         .max()
         .unwrap_or(0);
-    let w = body_w.max(hint_w).max(50) as u16 + 4;
+    let w = (body_w.max(hint_w).max(50) as u16 + 4).min(f.area().width);
+    let inner_w = w.saturating_sub(2) as usize;
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        fit_modal_text(&format!("   {}", sel.hint()), inner_w),
+        t.popup_label,
+    ));
+    let keys = if st.editing.is_some() {
+        "   Enter save · Esc cancel"
+    } else {
+        "   ↑ ↓ choose · ← → / Enter change · Esc close"
+    };
+    lines.push(Line::styled(fit_modal_text(keys, inner_w), t.popup_dim));
+    match (&app.store.broken, &st.status) {
+        (Some(why), _) => lines.push(Line::styled(
+            fit_modal_text(&format!("   ✗ {why}"), inner_w),
+            t.popup_bad,
+        )),
+        (None, Some((text, err))) => {
+            let text = tilde(text);
+            let style = if *err { t.popup_bad } else { t.popup_ok };
+            let mark = if *err { "✗" } else { "✓" };
+            lines.push(Line::styled(
+                fit_modal_text(&format!("   {mark} {text}"), inner_w),
+                style,
+            ));
+        }
+        (None, None) => lines.push(Line::styled(
+            fit_modal_text(
+                &format!("   {}", tilde(&app.store.path.display().to_string())),
+                inner_w,
+            ),
+            t.popup_dim,
+        )),
+    }
     let area = centered(f.area(), w, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     let block = bordered(t, true)
@@ -4556,9 +4851,10 @@ fn draw_popup(
             };
             let lines = vec![
                 section("Navigation & Panels"),
-                row("Tab", "switch active panel"),
+                row("Tab", "switch active panel (cycles cards on Dashboard)"),
                 row("Enter", "open / drill in / run command line (Services & Pods: logs)"),
                 row("Backspace", "go up one level"),
+                row("Ctrl+D", "toggle 2.0 Dashboard overview (Esc returns)"),
                 row("F2", "choose what this panel shows (Files, Search, Jobs, K8s, Agent, …)"),
                 row("F9", "cycle layout: Split / Detail (live graphs & search preview) / Full"),
                 row("F10", "filter this panel as you type (Enter keeps, Esc clears)"),
@@ -4601,7 +4897,7 @@ fn draw_popup(
                 row("Ctrl+S", "settings (skin, display, Rich/Flat UI, sort, Vim, LLM)"),
                 row("Ctrl+Q", "quit (durable background jobs keep running)"),
                 row("Mouse", "click selects, double click opens (as Enter),"),
-                row("", "right click is Esc; F-keys, ● Status and ≡ Settings click too"),
+                row("", "right click is Esc; F-keys, ● Status, ⊞ Dash and ≡ Settings click too"),
             ];
             ("Help".into(), lines)
         }
@@ -4612,6 +4908,7 @@ fn draw_popup(
                 .map(|(k, _)| k.chars().count())
                 .max()
                 .unwrap_or(0);
+            let max_val_w = (f.area().width as usize).saturating_sub(kw + 8).max(16);
             let section_style = t
                 .popup_label
                 .add_modifier(ratatui::style::Modifier::BOLD);
@@ -4625,6 +4922,7 @@ fn draw_popup(
                         if v.is_empty() {
                             return Line::styled(k.clone(), section_style);
                         }
+                        let v_fit = fit_modal_text(v, max_val_w);
                         let prefix = [
                             ("✓ ", t.popup_ok),
                             ("! ", t.popup_warn),
@@ -4640,12 +4938,12 @@ fn draw_popup(
                             Line::from(vec![
                                 Span::styled(mark, mark_style),
                                 Span::styled(format!("{rest:<rest_w$}  "), t.popup_label),
-                                Span::raw(v.clone()),
+                                Span::raw(v_fit),
                             ])
                         } else {
                             Line::from(vec![
                                 Span::styled(format!("{k:<kw$}  "), t.popup_label),
-                                Span::raw(v.clone()),
+                                Span::raw(v_fit),
                             ])
                         }
                     })

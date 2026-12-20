@@ -383,6 +383,11 @@ pub trait Provider {
         None
     }
 
+    /// Total match count in a `Find` panel (used by the Dashboard `Search` summary card).
+    fn search_hit_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Submit a user prompt to an `Agent` panel with live workspace context.
     fn chat_submit(&mut self, _text: &str, _ctx: crate::tools::WorkspaceCtx) -> Result<()> {
         anyhow::bail!("{} is not a chat panel", self.source().label())

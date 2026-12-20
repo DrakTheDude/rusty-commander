@@ -834,7 +834,7 @@ impl FindProvider {
             None if h.is_dir => "folder".into(),
             None => {
                 let (date, _) = fmt_time(h.mtime);
-                format!("{} · {date}", human_size(h.size))
+                format!("{} · {date}", crate::jobs::human_bytes(h.size))
             }
         };
         let key = match h.line {
@@ -887,7 +887,7 @@ impl FindProvider {
                 if g.is_dir {
                     "folder match".into()
                 } else {
-                    format!("filename ({})", human_size(g.size))
+                    format!("filename ({})", crate::jobs::human_bytes(g.size))
                 }
             });
         self.items.push(Item {
@@ -1374,6 +1374,10 @@ impl Provider for FindProvider {
 
     fn search_spec(&self) -> Option<SearchSpec> {
         Some(self.spec.clone())
+    }
+
+    fn search_hit_count(&self) -> Option<usize> {
+        Some(self.hits.len())
     }
 
     fn viewable_path(&self, idx: usize) -> Option<PathBuf> {

@@ -7,7 +7,6 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,85 +191,179 @@ impl Probe {
 const MAX_CMD_STDOUT: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_CMD_STDERR: u64 = 2 * 1024 * 1024; // 2 MiB
 
-/// Run a command with both a wall-clock timeout and bounded stdout/stderr capture (`take(cap)`).
-/// A hung or flooding child (e.g. archive bomb) has its process group killed immediately.
+/// Run a command with both a wall-clock timeout and bounded stdout/stderr capture,
+/// multiplexing both pipes via `libc::poll` directly on the calling thread (zero extra OS threads).
+/// A hung or flooding child (e.g. archive bomb) has its process group killed and reaped immediately.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
-    use std::io::Read;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    fn set_nonblocking(fd: libc::c_int) {
+        // SAFETY: valid open pipe file descriptor owned by `ChildStdout`/`ChildStderr`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
     }
+
+    fn kill_and_reap(child: &mut std::process::Child, pid: libc::pid_t) {
+        // SAFETY: child was spawned with `process_group(0)`, so `-pid` targets its isolated group.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+
+    enum Drain {
+        Open,
+        Eof,
+        Overflow,
+    }
+
+    fn drain_pipe(pipe: &mut impl Read, buf: &mut Vec<u8>, cap: u64) -> Drain {
+        let mut chunk = [0u8; 16384];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return Drain::Eof,
+                Ok(n) => {
+                    if (buf.len() + n) as u64 > cap {
+                        return Drain::Overflow;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Drain::Open,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Drain::Eof,
+            }
+        }
+    }
+
+    cmd.process_group(0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id() as libc::pid_t;
-    let reaped = Arc::new(AtomicBool::new(false));
-    let reaped_bg = reaped.clone();
-    let overflowed = Arc::new(AtomicBool::new(false));
-    let overflowed_out = overflowed.clone();
-    let overflowed_err = overflowed.clone();
-    let (tx, rx) = mpsc::channel();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let deadline = Instant::now() + limit;
 
-    // Drain stdout and stderr concurrently with strict byte caps so a full pipe never deadlocks
-    // and an unbounded stream (e.g. zip/tar bomb) cannot exhaust memory.
-    std::thread::spawn(move || {
-        let t_out = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(s) = stdout_pipe {
-                let _ = s.take(MAX_CMD_STDOUT + 1).read_to_end(&mut buf);
-                if buf.len() as u64 > MAX_CMD_STDOUT {
-                    overflowed_out.store(true, Ordering::Release);
-                    // SAFETY: kill child's own process group on output bomb overflow.
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                    buf.truncate(MAX_CMD_STDOUT as usize);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_fd = stdout_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let err_fd = stderr_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    if out_fd >= 0 {
+        set_nonblocking(out_fd);
+    }
+    if err_fd >= 0 {
+        set_nonblocking(err_fd);
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut out_open = out_fd >= 0;
+    let mut err_open = err_fd >= 0;
+
+    while out_open || err_open {
+        let now = Instant::now();
+        if now >= deadline {
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            kill_and_reap(&mut child, pid);
+            bail!("no answer within {} s", limit.as_secs());
+        }
+
+        let mut pfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 2];
+        let mut nfds = 0usize;
+        let out_slot = if out_open {
+            pfds[nfds] = libc::pollfd {
+                fd: out_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            Some(nfds - 1)
+        } else {
+            None
+        };
+        let err_slot = if err_open {
+            pfds[nfds] = libc::pollfd {
+                fd: err_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            Some(nfds - 1)
+        } else {
+            None
+        };
+
+        let timeout_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        // SAFETY: `pfds` points to `nfds` initialized `pollfd` entries on the stack.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if let (Some(idx), Some(pipe)) = (out_slot, stdout_pipe.as_mut())
+            && pfds[idx].revents != 0
+        {
+            match drain_pipe(pipe, &mut stdout_buf, MAX_CMD_STDOUT) {
+                Drain::Open => {}
+                Drain::Eof => out_open = false,
+                Drain::Overflow => {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    kill_and_reap(&mut child, pid);
+                    bail!("command output exceeded safety limit");
                 }
             }
-            buf
-        });
-        let t_err = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr_pipe {
-                let _ = s.take(MAX_CMD_STDERR + 1).read_to_end(&mut buf);
-                if buf.len() as u64 > MAX_CMD_STDERR {
-                    overflowed_err.store(true, Ordering::Release);
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
-                    buf.truncate(MAX_CMD_STDERR as usize);
+        }
+        if let (Some(idx), Some(pipe)) = (err_slot, stderr_pipe.as_mut())
+            && pfds[idx].revents != 0
+        {
+            match drain_pipe(pipe, &mut stderr_buf, MAX_CMD_STDERR) {
+                Drain::Open => {}
+                Drain::Eof => err_open = false,
+                Drain::Overflow => {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    kill_and_reap(&mut child, pid);
+                    bail!("command output exceeded safety limit");
                 }
             }
-            buf
-        });
-        let stdout = t_out.join().unwrap_or_default();
-        let stderr = t_err.join().unwrap_or_default();
-        let status = child.wait();
-        reaped_bg.store(true, Ordering::Release);
-        let res = status.map(|st| Output {
-            status: st,
-            stdout,
-            stderr,
-        });
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(limit) {
-        Ok(out) => {
-            let out = out?;
-            if overflowed.load(Ordering::Acquire) {
-                bail!("command output exceeded safety limit");
-            }
-            Ok(out)
         }
-        Err(_) => {
-            if !reaped.load(Ordering::Acquire) {
-                // SAFETY: child is in its own process group (`-pid`), killing it and any
-                // pipe-holding grandchildren so the waiter thread exits cleanly.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            bail!("no answer within {} s", limit.as_secs())
+    }
+
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+            });
         }
+        if Instant::now() >= deadline {
+            kill_and_reap(&mut child, pid);
+            bail!("no answer within {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -476,5 +569,32 @@ mod tests {
         let r = output_within(Command::new("sleep").arg("5"), Duration::from_millis(200));
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn concurrent_stdout_and_stderr_pipes_never_deadlock_and_overflow_kills() {
+        // 1. Interleaved 256 KiB stdout + 256 KiB stderr exceeds OS pipe buffers (16-64 KiB)
+        // and must drain cleanly without deadlocking on zero extra threads.
+        let out = output_within(
+            Command::new("/bin/sh").args([
+                "-c",
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null; dd if=/dev/zero bs=4096 count=64 >&2 2>/dev/null",
+            ]),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 262_144);
+
+        // 2. Stderr flood exceeding 2 MiB is killed and reaped immediately with safety error.
+        let err = output_within(
+            Command::new("/bin/sh").args(["-c", "yes x >&2"]),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded safety limit"),
+            "unexpected error: {err}"
+        );
     }
 }

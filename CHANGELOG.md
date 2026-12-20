@@ -3,6 +3,26 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.1] - 2026-12-20
+
+### Fixed & Polished
+- **2.0 Dashboard Visuals, Navigation & Live Card Accuracy (`src/ui.rs`, `src/provider/dashboard.rs`, `src/app/`):**
+  - **Selected-Card Surface Across All 4 Skins:** Eliminated `ground.bg` horizontal divider trenches and `title_active.bg` badge/page-dot pill cutouts inside selected cards across `Rusty`, `Classic`, `Light`, `Black`, `256-color`, `16-color`, and `--ascii`.
+  - **Startup `Esc` & `Ctrl+D` Toggle:** Pressing `Esc` on the startup Dashboard now cleanly opens dual-pane `Files` (`Split`), and **`Ctrl+D`** toggles **`⊞ Dash`** from any panel (documented in `F1 Help` and hints).
+  - **Live Card Sync & Warnings:** `Ctrl+T` immediately updates `Skin:` on `System Status`; `Search` card displays live & completed `FindProvider` match counts; `Files` Page 2 (`bookmarks`) no longer renders a disk-free meter; `Services` counts `running` units with proper singular/plural grammar; pre-sample `Performance` shows `GPU …` instead of `No GPU`; and `Agent & Bench`, `Agent` hero, and `System Status` warn (`MODEL?` / `not on server`) when the configured `llm_model` is absent from a live endpoint.
+  - **Compact Terminal Scroll Indicator:** Shows `row X/Y ↑↓` on cramped terminals (`68×20` / `80×24`) when the Dashboard grid scrolls vertically.
+- **Panel, Modal & Workbench Layout Polish (`src/ui.rs`, `src/highlight.rs`, `src/provider/`):**
+  - **Right-Aligned HW Telemetry in `Agent · Full Bench Workbench`:** Added `░▒▓ Hardware & Context ▓▒░` header and flush-right value alignment (`GPU`, `GTT`/`VRAM`, `CTX`, `Mem`, `APU`/`Perf`) matching `F9 Detail`, plus width-aware top-HUD chips and wrapped empty-state hints.
+  - **Table Alignment & Recessed Meter Grooves:** Aligned table column headers (`left` vs `right`) across all panels, added recessed track grooves to `Performance` `Use` bars, 32-core mini-bars, and `Agent` gauges, compacted long `argv[0]` paths in `Processes`, formatted `Search` file hits with `human_bytes`, stopped tokenizing ```` ```text ```` Markdown blocks in `F3 View`, unified uptime as `14d 2h`, and left-elided long modal config paths (`~/…/config.toml`).
+
+### Performance & Footprint
+- **Zero-Thread `caps::output_within` (`src/caps.rs`):** Replaced the 3-OS-thread subprocess wrapper with a single non-blocking `libc::poll` loop on the caller thread, preserving timeouts, `16 MiB`/`2 MiB` output-bomb caps, and process-group `SIGKILL` + reaping.
+- **Zero-Fork Linux Dashboard & Demand-Driven GPU Sampler (`src/provider/dashboard.rs`, `src/provider/perf.rs`, `src/net.rs`, `src/ticker.rs`):**
+  - Replaced Linux Dashboard's 1.5s `/bin/ps` subprocess fork with in-process `/proc/<pid>/stat` tick deltas, made `Collector::drop` non-blocking on the UI thread, and removed repeated UI-thread `jobs/*.json` and `bench.json` disk reads.
+  - Cached GPU hardware topology once (`OnceLock`) and deduplicated `Agent` and `Performance` onto a single `gpu-sampler` thread that sleeps on a `Condvar` at 0% CPU when idle.
+  - Anchored host uptime once (`OnceLock` + `Instant::elapsed()`) to eliminate 8.33 Hz `/proc/uptime` reads, and filtered `map_socket_inodes` to skip foreign-UID `EACCES` scans and exit early.
+- **Lean Dependencies & Binary Trim (`Cargo.toml`):** Trimmed unused `ratatui` default features (pruning 18 transitive crates including duplicate `time` and proc-macros) and set `codegen-units = 1`, shrinking the stripped release binary by ~10% (`7.2 MiB` → `6.5 MiB`).
+
 ## [2.0.0] - 2026-12-20
 
 ### Added

@@ -343,21 +343,30 @@ impl ProcessesProvider {
         self.items = self
             .procs
             .iter()
-            .map(|p| Item {
-                key: p.key(),
-                name: p.cmd.clone(),
-                cols: vec![
-                    p.stat.pid.to_string(),
-                    sanitize(&p.user),
-                    p.cpu.map_or_else(String::new, |c| format!("{c:.1}")),
-                    crate::provider::perf::bytes(p.mem as f64),
-                ],
-                kind: match p.stat.state {
-                    'Z' | 'D' => ItemKind::Warn,
-                    _ if protected(p, &self.ancestors).is_some() => ItemKind::Dim,
-                    _ if p.uid == self.me => ItemKind::File,
-                    _ => ItemKind::Dim,
-                },
+            .map(|p| {
+                let user_clean = sanitize(&p.user);
+                let user_fit = if user_clean.chars().count() > 9 {
+                    let keep: String = user_clean.chars().take(8).collect();
+                    format!("{keep}…")
+                } else {
+                    user_clean
+                };
+                Item {
+                    key: p.key(),
+                    name: compact_proc_cmd(&p.cmd),
+                    cols: vec![
+                        p.stat.pid.to_string(),
+                        user_fit,
+                        p.cpu.map_or_else(String::new, |c| format!("{c:.1}")),
+                        crate::provider::perf::bytes(p.mem as f64),
+                    ],
+                    kind: match p.stat.state {
+                        'Z' | 'D' => ItemKind::Warn,
+                        _ if protected(p, &self.ancestors).is_some() => ItemKind::Dim,
+                        _ if p.uid == self.me => ItemKind::File,
+                        _ => ItemKind::Dim,
+                    },
+                }
             })
             .collect();
     }
@@ -426,6 +435,24 @@ impl ProcessesProvider {
     }
 }
 
+fn compact_proc_cmd(cmd: &str) -> String {
+    let trimmed = cmd.trim_start();
+    if !trimmed.starts_with('/') {
+        return cmd.to_string();
+    }
+    let (argv0, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    if argv0.len() > 16
+        && let Some(base) = argv0.rsplit('/').next().filter(|b| !b.is_empty())
+    {
+        format!("{base}{rest}")
+    } else {
+        cmd.to_string()
+    }
+}
+
 fn gone_verdict(name: &str, pid: u32, start: u64, sig: libc::c_int) -> Result<String> {
     if !alive(pid, start) {
         return Ok(format!("{name} ended"));
@@ -467,7 +494,14 @@ impl Provider for ProcessesProvider {
     #[cfg(not(target_os = "macos"))]
     fn refresh(&mut self) -> Result<()> {
         let now = Instant::now();
-        let dt = self.last_at.map(|t| now.duration_since(t).as_secs_f64());
+        let raw_dt = self.last_at.map(|t| now.duration_since(t).as_secs_f64());
+        let sample_rates = raw_dt.is_none_or(|d| d >= 0.25);
+        let dt = raw_dt.filter(|&d| d >= 0.25);
+        let prev_cpu: HashMap<String, Option<f64>> = if !sample_rates {
+            self.procs.iter().map(|p| (p.key(), p.cpu)).collect()
+        } else {
+            HashMap::new()
+        };
         let mut procs = Vec::new();
         let mut seen = HashMap::new();
         let mut parents = HashMap::new();
@@ -494,11 +528,15 @@ impl Provider for ProcessesProvider {
                 continue;
             }
             let key = format!("{pid}:{}", stat.start);
-            let cpu = match (dt, self.last.get(&key)) {
-                (Some(dt), Some(before)) if dt > 0.0 => {
-                    Some(stat.ticks.saturating_sub(*before) as f64 / self.tck as f64 / dt * 100.0)
+            let cpu = if !sample_rates {
+                prev_cpu.get(&key).copied().flatten()
+            } else {
+                match (dt, self.last.get(&key)) {
+                    (Some(dt), Some(before)) if dt > 0.0 => {
+                        Some(stat.ticks.saturating_sub(*before) as f64 / self.tck as f64 / dt * 100.0)
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             seen.insert(key, stat.ticks);
             let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
@@ -537,8 +575,15 @@ impl Provider for ProcessesProvider {
             self.ancestors.push(pp);
             at = pp;
         }
-        self.last = seen;
-        self.last_at = Some(now);
+        if sample_rates {
+            self.last = seen;
+            self.last_at = Some(now);
+        } else {
+            // Seed baseline ticks for any newly spawned PID so its next >=250ms sample has a delta.
+            for (k, v) in seen {
+                self.last.entry(k).or_insert(v);
+            }
+        }
         self.procs = procs;
         self.sort_and_build();
         Ok(())

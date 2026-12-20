@@ -921,6 +921,7 @@ pub struct DurableMonitor {
     enabled: bool,
     last_poll: Option<Instant>,
     seen: HashMap<String, DurableStatus>,
+    finished_count: usize,
     pub running: Vec<DurableJob>,
 }
 
@@ -931,6 +932,7 @@ impl DurableMonitor {
             enabled,
             last_poll: None,
             seen: HashMap::new(),
+            finished_count: 0,
             running: Vec::new(),
         };
         if enabled {
@@ -940,7 +942,9 @@ impl DurableMonitor {
             for j in &all {
                 m.seen.insert(j.id.clone(), j.status);
             }
-            m.running = all.into_iter().filter(|j| j.status.is_active()).collect();
+            let active: Vec<DurableJob> = all.into_iter().filter(|j| j.status.is_active()).collect();
+            m.finished_count = m.seen.len().saturating_sub(active.len());
+            m.running = active;
             m.last_poll = Some(Instant::now());
         }
         m
@@ -948,6 +952,16 @@ impl DurableMonitor {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Return `(active_count, finished_count, top_running_summary)` directly from memory (zero disk I/O).
+    pub fn summary(&self) -> (usize, usize, Option<String>) {
+        let active = self.running.len();
+        let top = self
+            .running
+            .first()
+            .map(|j| format!("{} ({})", j.label, j.progress_summary()));
+        (active, self.finished_count, top)
     }
 
     pub fn note_spawned(&mut self, job: DurableJob) {
@@ -969,10 +983,13 @@ impl DurableMonitor {
         }
         self.last_poll = Some(Instant::now());
         let all = list_jobs(&self.dir);
+        let total_on_disk = all.len();
+        let mut on_disk_ids = std::collections::HashSet::with_capacity(total_on_disk);
         let mut landed = Vec::new();
         let mut active = Vec::new();
 
         for job in all {
+            on_disk_ids.insert(job.id.clone());
             let prev = self.seen.insert(job.id.clone(), job.status);
             if job.status.is_active() {
                 active.push(job);
@@ -986,6 +1003,8 @@ impl DurableMonitor {
                 landed.push((msg, is_err));
             }
         }
+        self.seen.retain(|id, _| on_disk_ids.contains(id));
+        self.finished_count = total_on_disk.saturating_sub(active.len());
         self.running = active;
         landed
     }
