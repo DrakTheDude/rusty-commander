@@ -1524,7 +1524,7 @@ fn draw_agent_body(
             Line::styled(" Type a message below and press Enter to start.", t.panel),
         ];
         for wl in wrap_text(
-            "F5 model · F7 bench · F9 telemetry & full screen · Ctrl+S settings",
+            "F5 model · F7 quick bench · Shift+F7 full 3× · F9 full screen · Ctrl+S settings",
             width.saturating_sub(1).max(20),
         ) {
             hero.push(Line::styled(format!(" {wl}"), t.dim));
@@ -2790,7 +2790,10 @@ fn draw_agent_full_workbench(
             draw_graph(f, chart, &graph, t);
         } else {
             f.render_widget(
-                Paragraph::new(Line::styled("Press F7 Bench or F6 Board → b (Batch All)", t.dim))
+                Paragraph::new(Line::styled(
+                    "Press F7 Quick Bench · Shift+F7 Full (3×) · F6 Board",
+                    t.dim,
+                ))
                     .wrap(Wrap { trim: false }),
                 chart,
             );
@@ -2799,7 +2802,7 @@ fn draw_agent_full_workbench(
 
     // 3. Bottom: Full Leaderboard + Active Model Task Breakdown.
     let mut bot_lines: Vec<Line<'static>> = vec![Line::styled(
-        sec("Leaderboard (F6 Board: Sort · Batch-All · Export)"),
+        sec("Leaderboard (F7 Quick · Shift+F7 Full 3× · F6 Board)"),
         t.header,
     )];
     if let Some(step) = &d.bench_status {
@@ -2811,7 +2814,7 @@ fn draw_agent_full_workbench(
     }
     if d.bench_results.is_empty() {
         for wl in wrap_text(
-            "No benchmark runs yet. Press F7 Bench (current) or F6 Board → b (Batch All).",
+            "No benchmark runs yet. Press F7 Quick Bench, Shift+F7 Full (3×), or F6 Board → b (Batch All).",
             (board_area.width as usize).saturating_sub(1).max(20),
         ) {
             bot_lines.push(Line::styled(wl, t.dim));
@@ -2842,6 +2845,7 @@ fn draw_agent_full_workbench(
             let a_ok = a.error.is_none();
             let b_ok = b.error.is_none();
             b_ok.cmp(&a_ok)
+                .then_with(|| (b.runs > 1).cmp(&(a.runs > 1)))
                 .then_with(|| b.quality_pct().total_cmp(&a.quality_pct()))
                 .then_with(|| b.tool_total.cmp(&a.tool_total))
                 .then_with(|| {
@@ -2850,8 +2854,21 @@ fn draw_agent_full_workbench(
                         .total_cmp(&a.decode_tps.unwrap_or(0.0))
                 })
         });
-        let max_rows = (board_area.height as usize).saturating_sub(7).clamp(3, 10);
-        for res in ranked.iter().take(max_rows) {
+        let has_full = ranked.iter().any(|r| r.runs > 1);
+        let has_quick = ranked.iter().any(|r| r.runs <= 1);
+        let max_rows = (board_area.height as usize).saturating_sub(7).clamp(3, 12);
+        let mut last_full: Option<bool> = None;
+        for (row_i, res) in ranked.iter().take(max_rows).enumerate() {
+            let is_full = res.runs > 1;
+            if has_full && has_quick && last_full != Some(is_full) {
+                let lbl = if is_full {
+                    "  ── Full (3× avg) ──"
+                } else {
+                    "  ── Quick (1×) ──"
+                };
+                bot_lines.push(Line::styled(lbl, t.dim));
+                last_full = Some(is_full);
+            }
             let active = res.model == d.model;
             let mark = if active { "▸ " } else { "  " };
             let name_clean = if res.runs > 1 {
@@ -2916,7 +2933,15 @@ fn draw_agent_full_workbench(
             } else {
                 spans.push(Span::styled(bar, t.ok));
             }
-            bot_lines.push(Line::from(spans));
+            let mut line = Line::from(spans);
+            if t.rich
+                && !active
+                && row_i % 2 == 1
+                && let Some(zbg) = t.zebra_bg
+            {
+                line = line.style(Style::new().bg(zbg));
+            }
+            bot_lines.push(line);
         }
 
         // Show wrapped task breakdown (4 chips per row) for the active or top-ranked model.
@@ -4258,11 +4283,24 @@ fn draw_bench_board(
             t.popup_dim,
         ));
     } else {
+        let has_full = rows.iter().any(|r| r.runs > 1);
+        let has_quick = rows.iter().any(|r| r.runs <= 1);
         let max_list = (max_h as usize).saturating_sub(11).clamp(3, 12);
         let sel = selected.min(rows.len().saturating_sub(1));
         let end = (sel + max_list / 2 + 1).max(max_list).min(rows.len());
         let start = end.saturating_sub(max_list);
+        let mut last_full: Option<bool> = None;
         for (idx, r) in rows[start..end].iter().enumerate() {
+            let is_full = r.runs > 1;
+            if has_full && has_quick && last_full != Some(is_full) {
+                let lbl = if is_full {
+                    format!("   {rule_ch}{rule_ch} Full (3× avg) {rule_ch}{rule_ch}")
+                } else {
+                    format!("   {rule_ch}{rule_ch} Quick (1×) {rule_ch}{rule_ch}")
+                };
+                lines.push(Line::styled(lbl, t.popup_dim));
+                last_full = Some(is_full);
+            }
             let abs_idx = start + idx;
             let is_sel = abs_idx == sel;
             let marker = if is_sel {
@@ -4321,7 +4359,14 @@ fn draw_bench_board(
                 } else {
                     spans.push(Span::styled(bar, t.popup_ok));
                 }
-                lines.push(Line::from(spans));
+                let mut line = Line::from(spans);
+                if t.rich
+                    && idx % 2 == 1
+                    && let Some(zbg) = t.zebra_bg
+                {
+                    line = line.style(Style::new().bg(zbg));
+                }
+                lines.push(line);
             }
         }
 
@@ -4380,7 +4425,7 @@ fn draw_bench_board(
         t.popup_dim,
     ));
     lines.push(Line::styled(
-        "   ↑↓ select · ←→/s sort · r bench one · b bench all · e export .md/.json · d del · Esc close",
+        "   ↑↓ · ←→/s sort · r quick · f full 3× · b all · e export · d del · Esc",
         t.popup_dim,
     ));
     if let Some((msg, err)) = status {
@@ -4899,8 +4944,9 @@ fn draw_popup(
                 Line::raw(""),
                 section("AI Agent (Rusty)"),
                 row("Ctrl+A", "Ask Rusty about the selected item (opens Agent opposite)"),
-                row("F4 / F5 / F7", "new chat / pick model / run model benchmark suite"),
-                row("F6 / Enter", "open paused approval gate (only A approves, Esc denies)"),
+                row("F4 / F5", "new chat / pick LLM model"),
+                row("F7 / Shift+F7", "quick bench (1×) / full bench (3× avg)"),
+                row("F6 / Enter", "bench board (or open paused approval gate)"),
                 row("Ctrl+K", "compact older tool outputs to free context window"),
                 row("F8 / Ctrl+C", "stop active stream or benchmark (never quits Rusty)"),
                 Line::raw(""),

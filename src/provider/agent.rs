@@ -1577,11 +1577,13 @@ impl Provider for AgentProvider {
                         Some(res)
                     };
                     if let Some(final_res) = entry_to_store {
-                        // Replace prior entry for the same model so the leaderboard stays clean.
+                        // Replace prior entry for the same `(model, is_full)` slot so a quick
+                        // 1× sanity check never clobbers a 3× Full Bench result (and vice versa).
+                        let is_full = final_res.runs > 1;
                         if let Some(existing) = self
                             .bench_results
                             .iter_mut()
-                            .find(|r| r.model == final_res.model)
+                            .find(|r| r.model == final_res.model && (r.runs > 1) == is_full)
                         {
                             *existing = final_res;
                         } else {
@@ -2082,9 +2084,10 @@ impl Provider for AgentProvider {
         Some(&self.bench_results)
     }
 
-    fn remove_bench_result(&mut self, model: &str) -> bool {
+    fn remove_bench_result(&mut self, model: &str, is_full: bool) -> bool {
         let before = self.bench_results.len();
-        self.bench_results.retain(|r| r.model != model);
+        self.bench_results
+            .retain(|r| !(r.model == model && (r.runs > 1) == is_full));
         if self.bench_results.len() != before {
             self.persist_bench();
             true

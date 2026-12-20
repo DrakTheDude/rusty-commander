@@ -1312,7 +1312,7 @@ impl App {
         rows.sort_by(|a, b| {
             let a_ok = a.error.is_none();
             let b_ok = b.error.is_none();
-            let primary = b_ok.cmp(&a_ok);
+            let primary = b_ok.cmp(&a_ok).then_with(|| (b.runs > 1).cmp(&(a.runs > 1)));
             match sort {
                 BenchSort::Score => primary
                     .then_with(|| b.quality_pct().total_cmp(&a.quality_pct()))

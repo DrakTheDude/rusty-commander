@@ -3,6 +3,16 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.5] - 2026-12-20
+
+### Improved
+- **Separate `Full (3× avg)` & `Quick (1×)` Bench Slots (`src/provider/agent.rs`, `src/app/`, `src/ui.rs`):** Saved benchmark entries are now keyed by `(model, is_full)` so a quick `F7` run never clobbers a `24/24 ×3` Full Bench result (and vice versa). Both `F6 Board` and the `F9 Full` leaderboard group **`Full (3× avg)`** and **`Quick (1×)`** with section dividers, and `d`/`Delete` removes only the selected slot.
+- **`Shift+F7` Discoverability & `F6 Board` Actions (`src/ui.rs`, `src/app/popup.rs`):** Added `F7 / Shift+F7` and `F6` bench board to `F1 Help`, updated Agent hints and `F6 Board` footer, and added `f` in `F6 Board` to launch a 3× Full Bench on the selected model.
+- **Rich Theme Zebra Striping (`src/ui.rs`):** Applied `zebra_bg` to alternating rows in both `F6 Board` and the `F9 Full` leaderboard across Rich themes.
+
+### CI / Release
+- **GitHub Pages Artifact Indexing Delay (`.github/workflows/release.yml`, `.github/workflows/apt-pages.yml`):** Added a 10s wait before `deploy-pages` to avoid transient artifact-index races on release deploys.
+
 ## [2.0.4] - 2026-12-20
 
 ### Added

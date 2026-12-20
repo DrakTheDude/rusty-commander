@@ -777,6 +777,15 @@ impl App {
                         self.popup = None;
                         self.start_batch_bench_all(side);
                     }
+                    KeyCode::Char('f' | 'F') => {
+                        if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
+                            self.set_typed_setting(crate::settings::Setting::LlmModel, picked);
+                            self.popup = None;
+                            if let Err(e) = self.panels[side].provider.start_full_bench() {
+                                self.error(e);
+                            }
+                        }
+                    }
                     KeyCode::Char('r' | 'R') => {
                         if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
                             self.set_typed_setting(crate::settings::Setting::LlmModel, picked);
@@ -806,10 +815,12 @@ impl App {
                         }
                     }
                     KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-                        if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
+                        if let Some((picked, is_full)) =
+                            rows.get(cur_sel).map(|r| (r.model.clone(), r.runs > 1))
+                        {
                             let removed = self.panels[side]
                                 .provider
-                                .remove_bench_result(&picked);
+                                .remove_bench_result(&picked, is_full);
                             if removed {
                                 self.top_bench_dirty = true;
                             }
@@ -822,7 +833,8 @@ impl App {
                             {
                                 *selected = cur_sel.min(remaining.saturating_sub(1));
                                 if removed {
-                                    *st = Some((format!("Removed {picked}"), false));
+                                    let kind = if is_full { "Full 3×" } else { "Quick" };
+                                    *st = Some((format!("Removed {picked} ({kind})"), false));
                                 }
                             }
                         }

@@ -419,8 +419,8 @@ pub trait Provider {
         None
     }
 
-    /// Remove one saved benchmark entry by model id (Agent panel only).
-    fn remove_bench_result(&mut self, _model: &str) -> bool {
+    /// Remove one saved benchmark entry by `(model, is_full)` (Agent panel only).
+    fn remove_bench_result(&mut self, _model: &str, _is_full: bool) -> bool {
         false
     }
 
