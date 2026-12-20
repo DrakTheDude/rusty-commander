@@ -89,13 +89,17 @@ impl App {
             }
             KeyCode::F(6)
                 if self.is_agent_active()
-                    && !key.modifiers.contains(KeyModifiers::ALT)
-                    && self.panels[self.active]
-                        .provider
-                        .pending_approval()
-                        .is_some() =>
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.open_agent_gate(self.active);
+                if self.panels[self.active]
+                    .provider
+                    .pending_approval()
+                    .is_some()
+                {
+                    self.open_agent_gate(self.active);
+                } else {
+                    self.open_bench_board(self.active);
+                }
             }
             KeyCode::F(n) if (4..=8).contains(&n) && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.fkey(n, armed)

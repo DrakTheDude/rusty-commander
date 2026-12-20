@@ -121,19 +121,41 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_details(f, detail_area, &app.panels[active], &theme);
         }
         Mode::Full => {
-            let mut chat_max = 0usize;
-            app.hit.lists[active] = Some(draw_panel(
-                f,
-                body,
-                &mut app.panels[active],
-                true,
-                true,
-                llm_offline.as_deref(),
-                take_marks(active),
-                &theme,
-                &mut chat_max,
-            ));
-            app.hit.chat_max_scroll = chat_max;
+            if app.panels[active].provider.source() == Source::Agent {
+                let [chat_col, bench_col] =
+                    Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                        .areas(body);
+                let mut chat_max = 0usize;
+                app.hit.lists[active] = Some(draw_panel(
+                    f,
+                    chat_col,
+                    &mut app.panels[active],
+                    true,
+                    true,
+                    llm_offline.as_deref(),
+                    take_marks(active),
+                    &theme,
+                    &mut chat_max,
+                ));
+                app.hit.chat_max_scroll = chat_max;
+                if let Some(d) = app.panels[active].provider.agent_detail() {
+                    draw_agent_full_workbench(f, bench_col, &d, &theme);
+                }
+            } else {
+                let mut chat_max = 0usize;
+                app.hit.lists[active] = Some(draw_panel(
+                    f,
+                    body,
+                    &mut app.panels[active],
+                    true,
+                    true,
+                    llm_offline.as_deref(),
+                    take_marks(active),
+                    &theme,
+                    &mut chat_max,
+                ));
+                app.hit.chat_max_scroll = chat_max;
+            }
         }
     }
 
@@ -168,6 +190,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             Some(Popup::Transfer(tr)) => {
                 modal_area = Some(draw_transfer(f, tr, &theme));
+            }
+            Some(Popup::Bench {
+                side,
+                selected,
+                sort,
+                status,
+            }) => {
+                modal_area = Some(draw_bench_board(
+                    f,
+                    app,
+                    *side,
+                    *selected,
+                    *sort,
+                    status.as_ref(),
+                ));
             }
             Some(Popup::FileView(_)) => {}
             Some(p) => {
@@ -538,9 +575,9 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     };
     let layout_tag = match app.layout {
         Mode::Split => String::new(),
-        m => format!("   [{}]", m.label()),
+        m => format!("[{}]", m.label()),
     };
-    let left = format!("  {l_lbl}   {r_lbl}{layout_tag}");
+    let left = format!("  {l_lbl}   {r_lbl}");
     // Compact Status button right beside ≡ Settings: shows aggregate subsystem health on the
     // same cohesive chip style in both Rusty and Classic, and opens the full System Status popup.
     let caps = app.probe.get();
@@ -615,9 +652,32 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
         left
     };
     let left_w = left.chars().count();
-    let pad = (area.width as usize).saturating_sub(left_w + right);
+    let tag_w = layout_tag.chars().count();
+    let total_w = area.width as usize;
+    let center_x = total_w.saturating_sub(tag_w) / 2;
     let open = matches!(app.popup, Some(Popup::Settings(_)));
-    let mut spans = vec![Span::raw(left), Span::raw(" ".repeat(pad))];
+    let mut spans = if !layout_tag.is_empty()
+        && center_x > left_w + 1
+        && center_x + tag_w < total_w.saturating_sub(right)
+    {
+        let pre_pad = center_x - left_w;
+        let post_pad = total_w.saturating_sub(right + center_x + tag_w);
+        vec![
+            Span::raw(left),
+            Span::raw(" ".repeat(pre_pad)),
+            Span::styled(layout_tag, t.menu_bar.add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(post_pad)),
+        ]
+    } else {
+        let joined = if layout_tag.is_empty() {
+            left
+        } else {
+            format!("{left}   {layout_tag}")
+        };
+        let jw = joined.chars().count();
+        let pad = total_w.saturating_sub(jw + right);
+        vec![Span::raw(joined), Span::raw(" ".repeat(pad))]
+    };
     spans.extend(status_spans);
     spans.push(Span::styled(" ", t.menu_bar));
     spans.push(Span::styled(
@@ -631,7 +691,7 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
         if armed { t.armed } else { t.key_label },
     ));
     f.render_widget(Paragraph::new(Line::from(spans)).style(t.menu_bar), area);
-    let x = area.x + (left_w + pad) as u16;
+    let x = area.x + total_w.saturating_sub(right) as u16;
     let status_at = Rect::new(x, area.y, status_w as u16, 1).intersection(area);
     let button_at = Rect::new(x + (status_w + 1) as u16, area.y, bw as u16, 1).intersection(area);
     let close_x = x + (status_w + 1 + bw + clock.len()) as u16;
@@ -1145,6 +1205,47 @@ fn draw_agent_body(
                     width.saturating_sub(3),
                 ) {
                     lines.push(Line::from(vec![Span::raw("   "), Span::styled(wl, t.warn)]));
+                }
+            }
+            ChatRole::Bench => {
+                let model = entry.model.as_deref().unwrap_or("model");
+                let mut head = vec![
+                    Span::styled(" ▸ ", t.border_active),
+                    Span::styled(format!("Quick Bench · {}", sanitize(model)), t.header),
+                ];
+                if let Some(meta) = &entry.meta {
+                    head.push(Span::styled(format!("  [{}]", sanitize(meta)), t.dim));
+                }
+                lines.push(Line::from(head));
+                for raw_line in entry.content.lines() {
+                    let clean = crate::markdown::sanitize_multiline(raw_line);
+                    if let Some(prefix) = clean.strip_suffix(" PASS") {
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix.to_string(), t.panel),
+                            Span::styled(" PASS", t.ok),
+                        ]));
+                    } else if let Some(prefix) = clean.strip_suffix(" FAIL") {
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix.to_string(), t.panel),
+                            Span::styled(" FAIL", t.bad),
+                        ]));
+                    } else if let Some(prefix) = clean.strip_suffix(" running…") {
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix.to_string(), t.panel),
+                            Span::styled(" running…", t.warn),
+                        ]));
+                    } else if clean.trim_start().starts_with("Total") {
+                        let style = if clean.contains("ERROR") || clean.contains("CANCELLED") {
+                            t.bad
+                        } else {
+                            t.header
+                        };
+                        for wl in wrap_text(&clean, width.max(12)) {
+                            lines.push(Line::styled(wl, style));
+                        }
+                    } else {
+                        lines.push(Line::styled(clean, t.dim));
+                    }
                 }
             }
             ChatRole::Error => {
@@ -1926,6 +2027,326 @@ fn draw_search_details(
     f.render_widget(Paragraph::new(lines).style(t.panel), inner);
 }
 
+/// Full-screen (`F9 Full`) LLM Bench Workbench rendered beside Agent Chat:
+/// top-left facts + hardware/BW gauges, top-right live Decode Speed graph,
+/// middle full leaderboard with Rich speed bars, and bottom `[1/8]..[8/8]` task breakdown.
+fn draw_agent_full_workbench(
+    f: &mut Frame,
+    area: Rect,
+    d: &crate::provider::agent::AgentDetailView<'_>,
+    t: &Theme,
+) {
+    use crate::provider::sanitize;
+
+    let block = frame(
+        t,
+        fit_title("Agent · Full Bench Workbench".into(), area.width),
+        false,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 24 || inner.height < 10 {
+        draw_agent_details(f, area, d, t);
+        return;
+    }
+
+    let sec = |title: &str| {
+        if t.ascii {
+            format!(".== {title} ==.")
+        } else if t.limited_font {
+            format!("░▒▒ {title} ▒▒░")
+        } else {
+            format!("░▒▓ {title} ▓▒░")
+        }
+    };
+    let fmt_meter = |frac: f64, w: usize| t.safe_text(&crate::provider::perf::meter(frac, w));
+
+    let top_h = (inner.height / 2).clamp(9, 13);
+    let [top_area, board_area] =
+        Layout::vertical([Constraint::Length(top_h), Constraint::Fill(1)]).areas(inner);
+    let [hw_area, _, graph_area] = Layout::horizontal([
+        Constraint::Percentage(47),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(top_area);
+
+    // 1. Top-Left: Session speed + Hardware & Memory BW gauges.
+    let mut hw_lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled("Model ", t.label),
+            Span::styled(sanitize(&d.model), t.header),
+        ]),
+        Line::from(vec![
+            Span::styled("Speed ", t.label),
+            Span::styled(
+                d.last_tps
+                    .map_or_else(|| "—".into(), |v| format!("{v:.0} tok/s")),
+                t.ok,
+            ),
+            Span::styled(
+                d.last_ttft_ms
+                    .map_or_else(String::new, |ms| format!(" · TTFT {ms}ms")),
+                t.dim,
+            ),
+        ]),
+    ];
+    let meter_w = 8;
+    if let Some(gpu) = &d.gpu {
+        let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
+        let mut spans = vec![Span::styled("GPU   ", t.label)];
+        spans.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
+        let mut info = format!(" {:>3.0}%", gpu.util_pct);
+        if let Some(c) = gpu.temp_c {
+            info.push_str(&if t.ascii {
+                format!(" {c}C")
+            } else {
+                format!(" {c}°C")
+            });
+        }
+        if let Some(w) = gpu.power_w {
+            info.push_str(&format!(" {w:.0}W"));
+        }
+        spans.push(Span::styled(info, t.panel));
+        hw_lines.push(Line::from(spans));
+        if gpu.vram_total > 0 {
+            let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
+            let mlbl = if gpu.mem_label.is_empty() {
+                "VRAM"
+            } else {
+                gpu.mem_label.as_str()
+            };
+            let mut vspans = vec![Span::styled(format!("{mlbl:<6}"), t.label)];
+            vspans.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
+            vspans.push(Span::styled(
+                format!(
+                    " {:.1}/{:.1}G",
+                    gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                    gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                t.panel,
+            ));
+            hw_lines.push(Line::from(vspans));
+        }
+    }
+    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+    if let Some(bw) = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs) {
+        let mut mem_txt = format!("~{bw:.0} GB/s");
+        if let Some(s) = d.gpu.as_ref().and_then(|g| g.clock_mhz) {
+            mem_txt.push_str(&format!(" · {s}MHz"));
+        }
+        if d.hw.ram_total_gib > 0.0 {
+            mem_txt.push_str(&format!(" · {:.0}G", d.hw.ram_total_gib));
+        }
+        hw_lines.push(Line::from(vec![
+            Span::styled("Mem   ", t.label),
+            Span::styled(mem_txt, t.panel),
+        ]));
+    }
+    if d.ctx_limit > 0 {
+        let cfrac = (d.last_ctx_tokens as f64 / d.ctx_limit as f64).clamp(0.0, 1.0);
+        let mut cspans = vec![Span::styled("CTX   ", t.label)];
+        cspans.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
+        cspans.push(Span::styled(format!(" {:.0}%", cfrac * 100.0), t.panel));
+        hw_lines.push(Line::from(cspans));
+    }
+    if d.last_prompt_tps.is_some() || d.peak_tps.is_some() {
+        let mut extra: Vec<String> = Vec::new();
+        if let Some(ptps) = d.last_prompt_tps {
+            extra.push(format!("pp {ptps:.0} t/s"));
+        }
+        if let Some(pk) = d.peak_tps {
+            extra.push(format!("peak {pk:.0} t/s"));
+        }
+        hw_lines.push(Line::from(vec![
+            Span::styled(
+                if is_unified { "APU   " } else { "Perf  " },
+                t.label,
+            ),
+            Span::styled(extra.join(" · "), t.panel),
+        ]));
+    }
+    f.render_widget(Paragraph::new(hw_lines), hw_area);
+
+    // 2. Top-Right: Live Decode Speed graph.
+    if graph_area.height >= 4 {
+        let [hdr, chart] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(graph_area);
+        f.render_widget(
+            Paragraph::new(Line::styled(sec("Decode Speed (tok/s)"), t.header)),
+            hdr,
+        );
+        if d.tps_history.len() >= 2 {
+            let max_seen = d.tps_history.iter().copied().fold(0.0_f64, f64::max);
+            let max_axis = ((max_seen * 1.15) / 20.0).ceil().max(1.0) * 20.0;
+            fn fmt_tps(v: f64) -> String {
+                format!("{v:.0} t/s")
+            }
+            let graph = crate::provider::Graph {
+                max: max_axis,
+                series: vec![("tok/s".into(), d.tps_history.to_vec())],
+                fmt: fmt_tps,
+                bars: Vec::new(),
+            };
+            draw_graph(f, chart, &graph, t);
+        } else {
+            f.render_widget(
+                Paragraph::new(Line::styled("Press F7 Bench or F6 Board → b (Batch All)", t.dim)),
+                chart,
+            );
+        }
+    }
+
+    // 3. Bottom: Full Leaderboard + Active Model Task Breakdown.
+    let mut bot_lines: Vec<Line<'static>> = vec![Line::styled(
+        sec("Leaderboard (F6 Board: Sort · Batch-All · Export)"),
+        t.header,
+    )];
+    if let Some(step) = &d.bench_status {
+        let bullet = if t.limited_font { ">" } else { "▸" };
+        bot_lines.push(Line::styled(
+            format!("{bullet} running {}… (F8 stops)", sanitize(step)),
+            t.warn,
+        ));
+    }
+    if d.bench_results.is_empty() {
+        bot_lines.push(Line::styled(
+            "No benchmark runs yet. Press F7 Bench (current) or F6 Board → b (Batch All).",
+            t.dim,
+        ));
+    } else {
+        let max_decode = d
+            .bench_results
+            .iter()
+            .filter_map(|r| r.decode_tps)
+            .fold(1.0_f64, f64::max);
+        let max_name = (board_area.width as usize).saturating_sub(50).clamp(12, 26);
+        bot_lines.push(Line::styled(
+            format!(
+                "  {:<w$} {:>6} {:>7} {:>7} {:>6} {:>6}  {}",
+                "Model",
+                "Score",
+                "Decode",
+                "Prefill",
+                "TTFT",
+                "VRAM",
+                "Speed",
+                w = max_name
+            ),
+            t.label,
+        ));
+        let mut ranked: Vec<&crate::llm::BenchResult> = d.bench_results.iter().collect();
+        ranked.sort_by(|a, b| {
+            let a_ok = a.error.is_none();
+            let b_ok = b.error.is_none();
+            b_ok.cmp(&a_ok)
+                .then_with(|| b.quality_pct().total_cmp(&a.quality_pct()))
+                .then_with(|| b.tool_total.cmp(&a.tool_total))
+                .then_with(|| {
+                    b.decode_tps
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                })
+        });
+        let max_rows = (board_area.height as usize).saturating_sub(7).clamp(3, 10);
+        for res in ranked.iter().take(max_rows) {
+            let active = res.model == d.model;
+            let mark = if active { "▸ " } else { "  " };
+            let name_clean = sanitize(&res.model);
+            let name_fit: String = if name_clean.chars().count() > max_name {
+                name_clean
+                    .chars()
+                    .take(max_name.saturating_sub(1))
+                    .chain(['…'])
+                    .collect()
+            } else {
+                name_clean
+            };
+            let score = format!("{}/{}", res.tool_passed, res.tool_total);
+            let dec = res
+                .decode_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            let pre = res
+                .prompt_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            let ttft = res.ttft_ms.map_or_else(
+                || "—".into(),
+                |ms| {
+                    if ms >= 1000 {
+                        format!("{:.1}s", ms as f64 / 1000.0)
+                    } else {
+                        format!("{ms}ms")
+                    }
+                },
+            );
+            let vram = res
+                .vram_used_mib
+                .map_or_else(|| "—".into(), |m| format!("{:.1}G", m as f64 / 1024.0));
+            let frac = res
+                .decode_tps
+                .map_or(0.0, |v| (v / max_decode).clamp(0.0, 1.0));
+            let bar = fmt_meter(frac, 10);
+            let mut spans = vec![
+                Span::styled(mark, if active { t.border_active } else { t.dim }),
+                Span::styled(
+                    format!("{name_fit:<max_name$} "),
+                    if active { t.header } else { t.panel },
+                ),
+                Span::styled(
+                    format!("{score:>6} "),
+                    if res.tool_passed == res.tool_total && res.tool_total > 0 {
+                        t.ok
+                    } else {
+                        t.warn
+                    },
+                ),
+                Span::styled(format!("{dec:>7} "), t.ok),
+                Span::styled(format!("{pre:>7} "), t.panel),
+                Span::styled(format!("{ttft:>6} "), t.panel),
+                Span::styled(format!("{vram:>6}  "), t.dim),
+            ];
+            if t.rich {
+                spans.extend(gauge_line(&bar, t).spans);
+            } else {
+                spans.push(Span::styled(bar, t.ok));
+            }
+            bot_lines.push(Line::from(spans));
+        }
+
+        // Show wrapped task breakdown (4 chips per row) for the active or top-ranked model.
+        if let Some(focus) = ranked
+            .iter()
+            .copied()
+            .find(|r| r.model == d.model)
+            .or_else(|| ranked.first().copied())
+            && !focus.tasks.is_empty()
+        {
+            bot_lines.push(Line::raw(""));
+            bot_lines.push(Line::styled(
+                format!("{} tasks:", sanitize(&focus.model)),
+                t.label,
+            ));
+            let mut row_spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+            for (i, task) in focus.tasks.iter().enumerate() {
+                if i > 0 && i % 4 == 0 {
+                    bot_lines.push(Line::from(row_spans));
+                    row_spans = vec![Span::raw("  ")];
+                }
+                let mark = if task.passed { "✓" } else { "✗" };
+                let st = if task.passed { t.ok } else { t.bad };
+                row_spans.push(Span::styled(
+                    format!("{mark} {:<12}", sanitize(&task.name)),
+                    st,
+                ));
+            }
+            if row_spans.len() > 1 {
+                bot_lines.push(Line::from(row_spans));
+            }
+        }
+    }
+    f.render_widget(Paragraph::new(bot_lines), board_area);
+}
+
 /// F9 Detail cockpit for `Source::Agent`: session telemetry, live GPU/VRAM/context gauges,
 /// a live Braille `tok/s` graph, and the `F7 Bench` model comparison table.
 fn draw_agent_details(
@@ -2054,10 +2475,20 @@ fn draw_agent_details(
     };
     let mut gauge_lines: Vec<Line<'static>> =
         vec![Line::styled(sec("Hardware & Context"), t.header)];
-    let meter_w = 12;
+    let meter_w = 10;
+    let hw_w = inner.width as usize;
+    let right_pad_line = |prefix: Vec<Span<'static>>, val: String, val_style: Style| -> Line<'static> {
+        let used: usize = prefix.iter().map(|s| s.content.chars().count()).sum();
+        let vlen = val.chars().count();
+        let gap = hw_w.saturating_sub(used + vlen + 1).max(1);
+        let mut spans = prefix;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(val, val_style));
+        Line::from(spans)
+    };
     if let Some(gpu) = &d.gpu {
         let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
-        let mut gpu_info = format!(" {:>3.0}%", gpu.util_pct);
+        let mut gpu_info = format!("{:>3.0}%", gpu.util_pct);
         if let Some(c) = gpu.temp_c {
             if t.ascii {
                 gpu_info.push_str(&format!(" . {c}C"));
@@ -2068,14 +2499,13 @@ fn draw_agent_details(
         if let Some(w) = gpu.power_w {
             gpu_info.push_str(&format!(" · {w:.0}W"));
         }
-        let mut spans = vec![Span::styled("GPU  ", t.label)];
+        let mut prefix = vec![Span::styled("GPU  ", t.label)];
         if t.rich {
-            spans.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
+            prefix.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
         } else {
-            spans.push(Span::styled(fmt_meter(ufrac, meter_w), bar_style(ufrac)));
+            prefix.push(Span::styled(fmt_meter(ufrac, meter_w), bar_style(ufrac)));
         }
-        spans.push(Span::styled(gpu_info, t.panel));
-        gauge_lines.push(Line::from(spans));
+        gauge_lines.push(right_pad_line(prefix, gpu_info, t.panel));
         if gpu.vram_total > 0 {
             let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
             let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -2085,17 +2515,14 @@ fn draw_agent_details(
             } else {
                 gpu.mem_label.as_str()
             };
-            let mut vspans = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
+            let mut prefix = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
             if t.rich {
-                vspans.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
+                prefix.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
             } else {
-                vspans.push(Span::styled(fmt_meter(vfrac, meter_w), bar_style(vfrac)));
+                prefix.push(Span::styled(fmt_meter(vfrac, meter_w), bar_style(vfrac)));
             }
-            vspans.push(Span::styled(
-                format!(" {used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0),
-                t.panel,
-            ));
-            gauge_lines.push(Line::from(vspans));
+            let v_info = format!("{used_g:.1}/{tot_g:.1}G ({:.0}%)", vfrac * 100.0);
+            gauge_lines.push(right_pad_line(prefix, v_info, t.panel));
         }
     }
     let cfrac = if d.ctx_limit > 0 {
@@ -2103,22 +2530,50 @@ fn draw_agent_details(
     } else {
         0.0
     };
-    let mut cspans = vec![Span::styled("CTX  ", t.label)];
+    let mut c_prefix = vec![Span::styled("CTX  ", t.label)];
     if t.rich {
-        cspans.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
+        c_prefix.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
     } else {
-        cspans.push(Span::styled(fmt_meter(cfrac, meter_w), bar_style(cfrac)));
+        c_prefix.push(Span::styled(fmt_meter(cfrac, meter_w), bar_style(cfrac)));
     }
-    cspans.push(Span::styled(
-        format!(
-            " {}/{} ({:.0}%)",
-            fmt_k(d.last_ctx_tokens),
-            fmt_k(d.ctx_limit),
-            cfrac * 100.0
-        ),
-        t.panel,
-    ));
-    gauge_lines.push(Line::from(cspans));
+    let c_info = format!(
+        "{}/{} ({:.0}%)",
+        fmt_k(d.last_ctx_tokens),
+        fmt_k(d.ctx_limit),
+        cfrac * 100.0
+    );
+    gauge_lines.push(right_pad_line(c_prefix, c_info, t.panel));
+
+    // Hardware memory bandwidth & clock line right-aligned to match GPU/GTT/CTX.
+    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+    let bw = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs);
+    let mclk = (!is_unified)
+        .then(|| d.gpu.as_ref().and_then(|g| g.mem_clock_mhz))
+        .flatten();
+    let sclk = d.gpu.as_ref().and_then(|g| g.clock_mhz);
+    let mut bw_parts: Vec<String> = Vec::new();
+    if let Some(gb) = bw {
+        bw_parts.push(format!("~{gb:.0} GB/s"));
+    }
+    if let Some(m) = mclk {
+        bw_parts.push(format!("MCLK {m}MHz"));
+    } else if let Some(s) = sclk {
+        bw_parts.push(format!("SCLK {s}MHz"));
+    }
+    if d.hw.ram_total_gib > 0.0 {
+        bw_parts.push(if is_unified {
+            format!("{:.0}G Unified", d.hw.ram_total_gib)
+        } else {
+            format!("{:.0}G RAM", d.hw.ram_total_gib)
+        });
+    }
+    if !bw_parts.is_empty() {
+        gauge_lines.push(right_pad_line(
+            vec![Span::styled("Mem  ", t.label)],
+            bw_parts.join(" · "),
+            t.panel,
+        ));
+    }
 
     // 3. F7 Bench leaderboard lines.
     let mut bench_lines: Vec<Line<'static>> =
@@ -2133,7 +2588,7 @@ fn draw_agent_details(
     if d.bench_results.is_empty() {
         if d.bench_status.is_none() {
             bench_lines.push(Line::styled(
-                "Press F7 Bench for warm tok/s, TTFT, 3 tool/safety + ops reasoning.",
+                "Press F7 Bench for warm tok/s, TTFT, prefill & 8-task suite.",
                 t.dim,
             ));
         }
@@ -2156,7 +2611,8 @@ fn draw_agent_details(
             let a_ok = a.error.is_none();
             let b_ok = b.error.is_none();
             b_ok.cmp(&a_ok)
-                .then_with(|| b.tool_passed.cmp(&a.tool_passed))
+                .then_with(|| b.quality_pct().total_cmp(&a.quality_pct()))
+                .then_with(|| b.tool_total.cmp(&a.tool_total))
                 .then_with(|| {
                     b.decode_tps
                         .unwrap_or(0.0)
@@ -3151,6 +3607,190 @@ fn draw_search_dialog(
 }
 
 /// Returns `(rows_rect, modal_outer_rect)` for mouse hits and drop shadow.
+fn draw_bench_board(
+    f: &mut Frame,
+    app: &App,
+    side: usize,
+    selected: usize,
+    sort: crate::app::BenchSort,
+    status: Option<&(String, bool)>,
+) -> Rect {
+    let t = &app.theme;
+    let rows = app.sorted_bench_results(side, sort);
+    let screen = f.area();
+    let w = screen.width.saturating_sub(4).clamp(48, 96);
+    let inner_w = w.saturating_sub(2) as usize;
+    let max_h = screen.height.saturating_sub(4).clamp(12, 30);
+
+    let max_decode = rows
+        .iter()
+        .filter_map(|r| r.decode_tps)
+        .fold(1.0_f64, f64::max);
+    let max_name = inner_w.saturating_sub(50).clamp(14, 28);
+    let rule_ch = if t.ascii { "-" } else { "─" };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::styled(
+        format!(
+            "   {:<w$} {:>7} {:>7} {:>7} {:>6} {:>6}  {}",
+            "Model",
+            "Score",
+            "Decode",
+            "Prefill",
+            "TTFT",
+            "VRAM",
+            "Speed",
+            w = max_name
+        ),
+        t.popup_label,
+    ));
+
+    if rows.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "   No benchmark runs yet. Press `b` to Batch-Bench all models or `F7` on one.",
+            t.popup_dim,
+        ));
+    } else {
+        let max_list = (max_h as usize).saturating_sub(11).clamp(3, 12);
+        let sel = selected.min(rows.len().saturating_sub(1));
+        let end = (sel + max_list / 2 + 1).max(max_list).min(rows.len());
+        let start = end.saturating_sub(max_list);
+        for (idx, r) in rows[start..end].iter().enumerate() {
+            let abs_idx = start + idx;
+            let is_sel = abs_idx == sel;
+            let marker = if is_sel {
+                if t.ascii { ">" } else { "▸" }
+            } else {
+                " "
+            };
+            let clean = crate::provider::sanitize(&r.model);
+            let name_fit: String = if clean.chars().count() > max_name {
+                clean
+                    .chars()
+                    .take(max_name.saturating_sub(1))
+                    .chain(['…'])
+                    .collect()
+            } else {
+                clean
+            };
+            let score = format!("{}/{}", r.tool_passed, r.tool_total);
+            let dec = r
+                .decode_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            let pre = r
+                .prompt_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0}"));
+            let ttft = r.ttft_ms.map_or_else(
+                || "—".into(),
+                |ms| {
+                    if ms >= 1000 {
+                        format!("{:.1}s", ms as f64 / 1000.0)
+                    } else {
+                        format!("{ms}ms")
+                    }
+                },
+            );
+            let vram = r
+                .vram_used_mib
+                .map_or_else(|| "—".into(), |m| format!("{:.1}G", m as f64 / 1024.0));
+            let frac = r.decode_tps.map_or(0.0, |v| (v / max_decode).clamp(0.0, 1.0));
+            let bar = t.safe_text(&crate::provider::perf::meter(frac, 10));
+            let row_txt = format!(
+                " {marker} {name_fit:<max_name$} {score:>7} {dec:>7} {pre:>7} {ttft:>6} {vram:>6}  "
+            );
+            if is_sel {
+                lines.push(Line::from(vec![
+                    Span::styled(row_txt, t.cursor),
+                    Span::styled(bar, t.cursor),
+                ]));
+            } else {
+                let mut spans = vec![Span::raw(row_txt)];
+                if t.rich {
+                    spans.extend(gauge_line(&bar, t).spans);
+                } else {
+                    spans.push(Span::styled(bar, t.popup_ok));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+
+        if let Some(cur) = rows.get(sel) {
+            let hdr = format!(
+                " {} Task Breakdown · {} ({:.0}%) ",
+                rule_ch.repeat(2),
+                crate::provider::sanitize(&cur.model),
+                cur.quality_pct()
+            );
+            let trail = inner_w.saturating_sub(hdr.chars().count() + 1);
+            lines.push(Line::styled(
+                format!("{hdr}{}", rule_ch.repeat(trail)),
+                t.popup_label,
+            ));
+            if cur.tasks.is_empty() {
+                lines.push(Line::styled(
+                    "   (Legacy 4-task entry — press `r` to run the full 8-task suite)",
+                    t.popup_dim,
+                ));
+            } else {
+                let mut chip_spans: Vec<Span<'static>> = vec![Span::raw("   ")];
+                for (i, task) in cur.tasks.iter().enumerate() {
+                    if i > 0 && i % 4 == 0 {
+                        lines.push(Line::from(chip_spans));
+                        chip_spans = vec![Span::raw("   ")];
+                    }
+                    let mark = if task.passed {
+                        if t.ascii { "+" } else { "✓" }
+                    } else if t.ascii {
+                        "x"
+                    } else {
+                        "✗"
+                    };
+                    let st = if task.passed { t.popup_ok } else { t.popup_bad };
+                    chip_spans.push(Span::styled(
+                        format!("{mark} {:<13} ", crate::provider::sanitize(&task.name)),
+                        st,
+                    ));
+                }
+                if chip_spans.len() > 1 {
+                    lines.push(Line::from(chip_spans));
+                }
+            }
+            if let Some(err) = &cur.error {
+                lines.push(Line::styled(
+                    format!("   Error: {}", crate::provider::sanitize(err)),
+                    t.popup_bad,
+                ));
+            }
+        }
+    }
+
+    lines.push(Line::styled(
+        format!(" {}", rule_ch.repeat(inner_w.saturating_sub(2))),
+        t.popup_dim,
+    ));
+    lines.push(Line::styled(
+        "   ↑↓ select · ←→/s sort · r bench one · b bench all · e export .md/.json · d del · Esc close",
+        t.popup_dim,
+    ));
+    if let Some((msg, err)) = status {
+        lines.push(Line::styled(
+            format!("   {}", crate::provider::sanitize(msg)),
+            if *err { t.popup_bad } else { t.popup_ok },
+        ));
+    }
+
+    let h = (lines.len() as u16 + 2).min(max_h).max(10);
+    let area = centered(screen, w, h);
+    f.render_widget(Clear, area);
+    let title = format!(" LLM Bench Workbench · Sort: {} ", sort.label());
+    let block = bordered(t, true)
+        .title(Line::from(title).centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    area
+}
+
 fn draw_settings(f: &mut Frame, app: &App, st: &SettingsState) -> (Rect, Rect) {
     let t = &app.theme;
     let lw = Setting::ALL
@@ -3328,7 +3968,11 @@ fn draw_popup(
     // Scrollable popups (Help and Approve): (scroll_offset, show_about_footer).
     let mut popup_scroll: Option<(u16, bool)> = None;
     let (title, lines): (String, Vec<Line>) = match popup {
-        Popup::Settings(_) | Popup::Search(_) | Popup::Transfer(_) | Popup::FileView(_) => {
+        Popup::Settings(_)
+        | Popup::Search(_)
+        | Popup::Transfer(_)
+        | Popup::FileView(_)
+        | Popup::Bench { .. } => {
             return (None, None);
         } // drawn by their own functions
         Popup::Approve {

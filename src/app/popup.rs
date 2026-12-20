@@ -299,6 +299,41 @@ impl SearchDialog {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BenchSort {
+    #[default]
+    Score,
+    Decode,
+    Prefill,
+    Ttft,
+    Vram,
+}
+
+impl BenchSort {
+    pub const ALL: [BenchSort; 5] = [
+        BenchSort::Score,
+        BenchSort::Decode,
+        BenchSort::Prefill,
+        BenchSort::Ttft,
+        BenchSort::Vram,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BenchSort::Score => "Score %",
+            BenchSort::Decode => "Decode tok/s",
+            BenchSort::Prefill => "Prefill tok/s",
+            BenchSort::Ttft => "TTFT ms",
+            BenchSort::Vram => "VRAM GiB",
+        }
+    }
+
+    pub fn step(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|x| *x == self).unwrap_or(0) as i32;
+        Self::ALL[(idx + dir).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
 pub enum Popup {
     /// F1. `scroll`: lines scrolled down, on a terminal shorter than the help.
     Help {
@@ -327,6 +362,13 @@ pub enum Popup {
     Models {
         models: Vec<String>,
         selected: usize,
+    },
+    /// F6 inside the Agent panel (when no approval gate is pending): interactive Bench Workbench.
+    Bench {
+        side: usize,
+        selected: usize,
+        sort: BenchSort,
+        status: Option<(String, bool)>,
     },
     /// Ctrl+B: saved folder bookmarks (Enter jumps, a/+ adds active folder, d/Del removes).
     Bookmarks {
@@ -686,6 +728,103 @@ impl App {
                 if let Some(m) = picked {
                     self.set_typed_setting(crate::settings::Setting::LlmModel, m.clone());
                     self.verdict(format!("Model: {m}"), false);
+                }
+            }
+            (
+                Some(Popup::Bench {
+                    side,
+                    selected,
+                    sort,
+                    ..
+                }),
+                _,
+            ) => {
+                let side = *side;
+                let cur_sel = *selected;
+                let cur_sort = *sort;
+                let mut rows = self.sorted_bench_results(side, cur_sort);
+                match key.code {
+                    KeyCode::Esc | KeyCode::F(10) => {
+                        self.popup = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(Popup::Bench { selected, .. }) = &mut self.popup {
+                            *selected = cur_sel.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(Popup::Bench { selected, .. }) = &mut self.popup {
+                            *selected = (cur_sel + 1).min(rows.len().saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('s' | 'S') => {
+                        let next_sort = cur_sort.step(1);
+                        rows = self.sorted_bench_results(side, next_sort);
+                        if let Some(Popup::Bench { sort, selected, .. }) = &mut self.popup {
+                            *sort = next_sort;
+                            *selected = cur_sel.min(rows.len().saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Left => {
+                        let next_sort = cur_sort.step(-1);
+                        rows = self.sorted_bench_results(side, next_sort);
+                        if let Some(Popup::Bench { sort, selected, .. }) = &mut self.popup {
+                            *sort = next_sort;
+                            *selected = cur_sel.min(rows.len().saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Char('b' | 'B') | KeyCode::F(7) => {
+                        self.popup = None;
+                        self.start_batch_bench_all(side);
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
+                            self.set_typed_setting(crate::settings::Setting::LlmModel, picked);
+                            self.popup = None;
+                            self.perform(side, 0, 7, None);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
+                            self.set_typed_setting(
+                                crate::settings::Setting::LlmModel,
+                                picked.clone(),
+                            );
+                            self.popup = None;
+                            self.verdict(format!("Model: {picked}"), false);
+                        } else {
+                            self.popup = None;
+                        }
+                    }
+                    KeyCode::Char('e' | 'E') => {
+                        let res = self.export_bench_report(side, cur_sort);
+                        if let Some(Popup::Bench { status: st, .. }) = &mut self.popup {
+                            *st = Some(match res {
+                                Ok(msg) => (msg, false),
+                                Err(e) => (format!("{e:#}"), true),
+                            });
+                        }
+                    }
+                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                        if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
+                            let removed = self.panels[side]
+                                .provider
+                                .remove_bench_result(&picked);
+                            let remaining = self.sorted_bench_results(side, cur_sort).len();
+                            if let Some(Popup::Bench {
+                                selected,
+                                status: st,
+                                ..
+                            }) = &mut self.popup
+                            {
+                                *selected = cur_sel.min(remaining.saturating_sub(1));
+                                if removed {
+                                    *st = Some((format!("Removed {picked}"), false));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             (Some(Popup::Source { selected }), KeyCode::Up) => {

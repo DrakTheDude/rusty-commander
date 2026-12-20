@@ -436,6 +436,7 @@ enum ContainerView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
+    Header,
     Up,
     Loading,
     Project(String),
@@ -693,6 +694,19 @@ impl ContainersProvider {
                     .collect();
                 projects.sort();
                 projects.dedup();
+                if !projects.is_empty() {
+                    push(
+                        &mut self.rows,
+                        &mut self.items,
+                        Row::Header,
+                        Item {
+                            key: "__hdr_compose__".into(),
+                            name: "░▒▓ Compose ▓▒░".into(),
+                            cols: vec![String::new(); 4],
+                            kind: ItemKind::Header,
+                        },
+                    );
+                }
                 for p in projects {
                     let m = self.members(&p);
                     let up = m.iter().filter(|c| c.running()).count();
@@ -716,16 +730,45 @@ impl ContainersProvider {
                     };
                     push(&mut self.rows, &mut self.items, Row::Project(p), item);
                 }
-                for (i, c) in self.all.iter().enumerate() {
-                    if c.project.is_empty() {
-                        push(
-                            &mut self.rows,
-                            &mut self.items,
-                            Row::Container(i),
-                            container_item(c),
-                        );
-                    }
+                let standalone: Vec<usize> = self
+                    .all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.project.is_empty())
+                    .map(|(i, _)| i)
+                    .collect();
+                if !standalone.is_empty() {
+                    push(
+                        &mut self.rows,
+                        &mut self.items,
+                        Row::Header,
+                        Item {
+                            key: "__hdr_containers__".into(),
+                            name: "░▒▓ Containers ▓▒░".into(),
+                            cols: vec![String::new(); 4],
+                            kind: ItemKind::Header,
+                        },
+                    );
                 }
+                for i in standalone {
+                    push(
+                        &mut self.rows,
+                        &mut self.items,
+                        Row::Container(i),
+                        container_item(&self.all[i]),
+                    );
+                }
+                push(
+                    &mut self.rows,
+                    &mut self.items,
+                    Row::Header,
+                    Item {
+                        key: "__hdr_storage__".into(),
+                        name: "░▒▓ Storage ▓▒░".into(),
+                        cols: vec![String::new(); 4],
+                        kind: ItemKind::Header,
+                    },
+                );
                 push(
                     &mut self.rows,
                     &mut self.items,
@@ -809,7 +852,8 @@ impl ContainersProvider {
                 format!("project {}", sanitize(p)),
                 format!("p:{p}"),
             )),
-            Row::Up
+            Row::Header
+            | Row::Up
             | Row::Loading
             | Row::ImagesFolder
             | Row::VolumesFolder
@@ -967,6 +1011,7 @@ impl Provider for ContainersProvider {
                     sanitize(&v.driver)
                 )
             }
+            Some(Row::Header) => String::new(),
             Some(Row::Up) => "back to Containers".into(),
             None if self.all.is_empty() => "No containers.".into(),
             None => String::new(),
@@ -1004,7 +1049,11 @@ impl Provider for ContainersProvider {
                     .full_screen(),
                 )))
             }
-            Some(Row::Loading) | Some(Row::Image(_)) | Some(Row::Volume(_)) | None => Ok(Nav::Stay),
+            Some(Row::Header)
+            | Some(Row::Loading)
+            | Some(Row::Image(_))
+            | Some(Row::Volume(_))
+            | None => Ok(Nav::Stay),
         }
     }
 
@@ -1381,22 +1430,33 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
     fn projects_are_folders_and_keys_follow_the_row() {
         let mut p = offline(PS);
         let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["stackchan/", "lonely", "images/", "volumes/"]);
-        assert_eq!(p.items[0].cols[0], "1/2 up");
+        assert_eq!(
+            names,
+            [
+                "░▒▓ Compose ▓▒░",
+                "stackchan/",
+                "░▒▓ Containers ▓▒░",
+                "lonely",
+                "░▒▓ Storage ▓▒░",
+                "images/",
+                "volumes/",
+            ]
+        );
+        assert_eq!(p.items[1].cols[0], "1/2 up");
         assert!(
-            p.action(8, 0).unwrap().withheld.is_some(),
+            p.action(8, 1).unwrap().withheld.is_some(),
             "no rm on a project"
         );
         assert!(
-            p.action(8, 1).unwrap().withheld.is_some(),
+            p.action(8, 3).unwrap().withheld.is_some(),
             "no rm while running"
         );
         assert!(
-            p.action(5, 1).unwrap().withheld.is_some(),
+            p.action(5, 3).unwrap().withheld.is_some(),
             "no start when running"
         );
         // Into the project.
-        assert!(matches!(p.activate(0).unwrap(), Nav::Moved(1)));
+        assert!(matches!(p.activate(1).unwrap(), Nav::Moved(1)));
         let names: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["..", "espeak", "whisper"]);
         assert!(
@@ -1409,20 +1469,20 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
         );
         assert_eq!(p.action(4, 2).unwrap().label, "Shell");
         // Back lands on the project row.
-        assert!(matches!(p.back().unwrap(), Nav::Moved(0)));
+        assert!(matches!(p.back().unwrap(), Nav::Moved(1)));
 
         // Enter images/ -> lists images, F7 Prune and F8 Remove are destructive, Back returns.
-        assert!(matches!(p.activate(2).unwrap(), Nav::Moved(1)));
+        assert!(matches!(p.activate(5).unwrap(), Nav::Moved(1)));
         assert_eq!(p.items[1].name, "nginx:latest");
         assert_eq!(p.action(7, 1).unwrap().verb, crate::provider::Verb::Destructive);
         assert_eq!(p.action(8, 1).unwrap().verb, crate::provider::Verb::Destructive);
-        assert!(matches!(p.back().unwrap(), Nav::Moved(2)));
+        assert!(matches!(p.back().unwrap(), Nav::Moved(5)));
 
         // Enter volumes/ -> lists volumes, Back returns.
-        assert!(matches!(p.activate(3).unwrap(), Nav::Moved(1)));
+        assert!(matches!(p.activate(6).unwrap(), Nav::Moved(1)));
         assert_eq!(p.items[1].name, "pgdata");
         assert_eq!(p.action(7, 1).unwrap().verb, crate::provider::Verb::Destructive);
-        assert!(matches!(p.back().unwrap(), Nav::Moved(3)));
+        assert!(matches!(p.back().unwrap(), Nav::Moved(6)));
     }
 
     #[test]

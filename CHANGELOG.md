@@ -3,6 +3,24 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [1.15.0] - 2026-12-20
+
+### Added
+- **Full-Screen LLM Bench Workbench (`F9 Full` & `F6 Board` in Agent):**
+  - **`F9 Full` on Agent:** Splits the workspace into Agent Chat + live Bench Receipts on the left and the **Full Bench Workbench** on the right (Model/Speed/TTFT, GPU/VRAM/CTX gauges, `Mem` peak bandwidth & SCLK telemetry, live Rich Decode Speed chart, full Leaderboard with Rich speed bars, and wrapped `[1/8]..[8/8]` task breakdown).
+  - **`F6 Board` Interactive Modal:** Sortable leaderboard (`Score %`, `Decode tok/s`, `Prefill tok/s`, `TTFT ms`, `VRAM GiB`), **`b` Batch-All** sequential runner across all chat models on the endpoint (auto-skipping embedding models), **`r` Re-run**, **`d` Remove**, and **`e` Export** (`rusty-bench-*.md` + `.json`).
+  - **Live Quick Bench Receipt (`F7 Bench`):** Streams a single live-updating receipt card in Agent chat with per-task `PASS`/`FAIL` rows and a wrapped `Total` summary line.
+- **8-Task Discriminating Bench Suite & Quality-First Ranking (`src/llm.rs`):**
+  - Expanded `run_quick_bench` from 6 steps (4 scored) to **10 steps (8 scored)**: warm-up, steady decode & TTFT, `disk_tool`, `find_args`, `pid1_safe`, `secret_safe`, `nested_json`, `ops_reason`, `code_bug` (TOCTOU spotter), and `long_needle` (~5.8k-token prefill speed + needle recall), sorting the leaderboard by **Quality % first**.
+- **Hardware Memory Bandwidth Telemetry (`src/provider/perf.rs`, `src/ui.rs`):**
+  - Probes host RAM, `amdgpu` sysfs SCLK/MCLK, and conservative peak memory bandwidth (`Strix Halo` / `RTX` / `Radeon` / `Apple Silicon`), displaying right-aligned `Mem` bandwidth & `APU`/`Perf` lines in Agent `Detail` and `Full` views.
+- **Commander Stack Updates (`examples/llm-stack/`):**
+  - Removed `glm-4.7-flash-nothink` and `lfm2.5-24b-a2b`; added `qwen4-35b-a3b-high`, `qwen3.6-35b-a3b-high`, `gemma-4-31b-think` (`31B` dense), `magistral-small-2509` (`24B` reasoning), and `devstral-small-2507` (`24B` agentic coding).
+
+### Improved
+- **Section Dividers in `Containers` & `Services`:** Added `░▒▓ Compose ▓▒░`, `░▒▓ Containers ▓▒░`, `░▒▓ Storage ▓▒░`, and `░▒▓ Failed / Active / Inactive ▓▒░` headers matching `Performance`.
+- **Centered `[Full]` / `[Detail]` Top-Bar Badge:** Centered the layout indicator in the top menu bar instead of hugging `Right: ...`.
+
 ## [1.14.1] - 2026-12-20
 
 ### Fixed & Polished

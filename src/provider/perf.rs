@@ -339,8 +339,100 @@ pub struct GpuReading {
     pub power_w: Option<f64>,
     pub power_limit_w: Option<f64>,
     pub clock_mhz: Option<u32>,
+    /// Active GPU memory clock in MHz (`pp_dpm_mclk` on AMD).
+    pub mem_clock_mhz: Option<u32>,
+    /// Estimated peak memory bandwidth in GB/s for well-known GPUs/APUs.
+    pub mem_bw_gbs: Option<f64>,
     /// Telemetry backend label ("nvidia-smi" or "amdgpu sysfs").
     pub source: String,
+}
+
+/// Static host compute & memory bandwidth profile shown in the Agent Bench cockpit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HardwareSummary {
+    pub cpu_model: String,
+    pub ram_total_gib: f64,
+    pub peak_mem_bw_gbs: Option<f64>,
+}
+
+/// Parse active `*` memory clock in MHz from `/sys/class/drm/card*/device/pp_dpm_mclk`.
+pub fn parse_pp_dpm_mclk(text: &str) -> Option<u32> {
+    text.lines()
+        .find(|l| l.contains('*'))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find_map(|tok| tok.strip_suffix("Mhz").or_else(|| tok.strip_suffix("MHz")))
+                .and_then(|n| n.parse::<u32>().ok())
+        })
+}
+
+/// Conservative theoretical peak memory bandwidth (GB/s) for well-known local LLM hardware.
+pub fn estimate_peak_mem_bw_gbs(gpu_name: &str, cpu_model: &str) -> Option<f64> {
+    let g = gpu_name.to_ascii_lowercase();
+    let c = cpu_model.to_ascii_lowercase();
+    let combined = format!("{g} {c}");
+    if combined.contains("rtx 5090") {
+        Some(1792.0)
+    } else if combined.contains("rtx 5080") {
+        Some(960.0)
+    } else if combined.contains("rtx 4090") {
+        Some(1008.0)
+    } else if combined.contains("rtx 4080") {
+        Some(717.0)
+    } else if combined.contains("rtx 3090") {
+        Some(936.0)
+    } else if combined.contains("rtx 3080") {
+        Some(760.0)
+    } else if combined.contains("7900 xtx") {
+        Some(960.0)
+    } else if combined.contains("7900 xt") {
+        Some(800.0)
+    } else if combined.contains("9070 xt") {
+        Some(640.0)
+    } else if combined.contains("ryzen ai max")
+        || combined.contains("8060s")
+        || combined.contains("8050s")
+    {
+        Some(256.0)
+    } else if combined.contains("apple m4 max") {
+        Some(546.0)
+    } else if combined.contains("apple m4 pro") {
+        Some(273.0)
+    } else if combined.contains("apple m4") {
+        Some(120.0)
+    } else if combined.contains("apple m3 ultra") || combined.contains("apple m2 ultra") {
+        Some(800.0)
+    } else if combined.contains("apple m3 max") || combined.contains("apple m2 max") {
+        Some(400.0)
+    } else if combined.contains("apple m3 pro") {
+        Some(150.0)
+    } else if combined.contains("apple m2 pro") || combined.contains("apple m1 pro") {
+        Some(200.0)
+    } else if combined.contains("apple m1 max") {
+        Some(400.0)
+    } else {
+        None
+    }
+}
+
+/// Probe static CPU + RAM + theoretical peak memory bandwidth once at startup.
+pub fn probe_hardware_summary() -> HardwareSummary {
+    let cpu_model = read_cpu_model_name();
+    let ram_total_gib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+        .map_or(0.0, |kb| (kb as f64) / (1024.0 * 1024.0));
+    let peak_mem_bw_gbs = estimate_peak_mem_bw_gbs("", &cpu_model);
+    HardwareSummary {
+        cpu_model,
+        ram_total_gib,
+        peak_mem_bw_gbs,
+    }
 }
 
 /// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits`.
@@ -365,6 +457,7 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
                 .map(|v| v.round() as u32);
             let power_w = c.get(5).and_then(|s| s.parse::<f64>().ok());
             let power_limit_w = c.get(6).and_then(|s| s.parse::<f64>().ok());
+            let mem_bw_gbs = estimate_peak_mem_bw_gbs(&name, "");
             Some(GpuReading {
                 name,
                 util_pct,
@@ -376,6 +469,8 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
                 power_w,
                 power_limit_w,
                 clock_mhz: None,
+                mem_clock_mhz: None,
+                mem_bw_gbs,
                 source: "nvidia-smi".into(),
             })
         })
@@ -562,6 +657,10 @@ fn sample_amdgpu_device(card: &AmdGpuDevice) -> Option<GpuReading> {
         .and_then(|h| read_u64_sysfs(&h.join("freq1_input")))
         .filter(|&hz| hz > 0)
         .map(|hz| (hz / 1_000_000) as u32);
+    let mem_clock_mhz = fs::read_to_string(dev.join("pp_dpm_mclk"))
+        .ok()
+        .and_then(|s| parse_pp_dpm_mclk(&s));
+    let mem_bw_gbs = estimate_peak_mem_bw_gbs(&card.name, &read_cpu_model_name());
 
     Some(GpuReading {
         name: card.name.clone(),
@@ -574,6 +673,8 @@ fn sample_amdgpu_device(card: &AmdGpuDevice) -> Option<GpuReading> {
         power_w,
         power_limit_w,
         clock_mhz,
+        mem_clock_mhz,
+        mem_bw_gbs,
         source: "amdgpu sysfs".into(),
     })
 }
@@ -2413,5 +2514,22 @@ Pages occupied by compressor:              50000.
         let (st, sf) = parse_macos_swapusage(swap);
         assert_eq!(st, 2048 * 1024 * 1024);
         assert_eq!(sf, 1536 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_mclk_and_estimates_peak_bandwidth() {
+        assert_eq!(
+            parse_pp_dpm_mclk("0: 400Mhz \n1: 800Mhz \n2: 1000Mhz *\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            estimate_peak_mem_bw_gbs("Radeon 8060S", "AMD RYZEN AI MAX+ 395"),
+            Some(256.0)
+        );
+        assert_eq!(
+            estimate_peak_mem_bw_gbs("NVIDIA GeForce RTX 4090", ""),
+            Some(1008.0)
+        );
+        assert_eq!(estimate_peak_mem_bw_gbs("", "Apple M4 Max"), Some(546.0));
     }
 }

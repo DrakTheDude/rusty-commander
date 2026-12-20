@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::audit::{self, AuditLog, Level};
 use crate::config::Config;
 use crate::llm::{self, BenchEvent, BenchResult, ChatMessage, StreamEvent, ToolCall};
-use crate::provider::perf::{GpuReading, GpuSampler};
+use crate::provider::perf::{GpuReading, GpuSampler, HardwareSummary, probe_hardware_summary};
 use crate::provider::{
     ActionCtx, ActionDef, Column, Item, Nav, Outcome, Provider, Source, sanitize,
 };
@@ -45,6 +45,7 @@ pub enum ChatRole {
     ToolOk,
     ToolDenied,
     Error,
+    Bench,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +243,7 @@ pub struct AgentDetailView<'a> {
     pub tool_denied: usize,
     pub tps_history: &'a [f64],
     pub gpu: Option<GpuReading>,
+    pub hw: &'a HardwareSummary,
     pub bench_status: Option<String>,
     pub bench_results: &'a [BenchResult],
     pub last_error: Option<&'a str>,
@@ -272,6 +274,30 @@ struct ActiveBench {
     total: usize,
     step_label: String,
     started: Instant,
+    completed_lines: Vec<String>,
+}
+
+fn bench_receipt_row(label: &str, status: &str) -> String {
+    let clean = sanitize(label);
+    let pad = 24usize.saturating_sub(clean.chars().count()).max(2);
+    let dots = "·".repeat(pad);
+    format!("  {clean} {dots} {status}")
+}
+
+fn format_bench_receipt(
+    completed: &[String],
+    running: Option<&str>,
+    footer: Option<&str>,
+) -> String {
+    let mut lines = completed.to_vec();
+    if let Some(r) = running {
+        lines.push(bench_receipt_row(r, "running…"));
+    }
+    if let Some(f) = footer {
+        lines.push("  ────────────────────────────────────────────".into());
+        lines.push(format!("  {f}"));
+    }
+    lines.join("\n")
 }
 
 struct ActiveStream {
@@ -327,9 +353,13 @@ pub struct AgentProvider {
     tool_denied: usize,
     tps_history: Vec<f64>,
     gpu_sampler: Option<GpuSampler>,
+    hw: HardwareSummary,
     active_bench: Option<ActiveBench>,
     bench_verdict: Option<(String, bool)>,
     bench_results: Vec<BenchResult>,
+    bench_queue: VecDeque<String>,
+    bench_batch_total: usize,
+    bench_batch_done: usize,
     bench_path: Option<PathBuf>,
     session_path: Option<PathBuf>,
     prompt_history: crate::history::History,
@@ -363,6 +393,11 @@ impl AgentProvider {
             AuditLog::open(audit::default_path())
         };
         let gpu_sampler = (!cfg!(test)).then(GpuSampler::start);
+        let hw = if cfg!(test) {
+            HardwareSummary::default()
+        } else {
+            probe_hardware_summary()
+        };
         let bench_results = bench_path
             .as_deref()
             .map(load_bench_from)
@@ -410,9 +445,13 @@ impl AgentProvider {
             tool_denied: saved.tool_denied,
             tps_history: Vec::new(),
             gpu_sampler,
+            hw,
             active_bench: None,
             bench_verdict: None,
             bench_results,
+            bench_queue: VecDeque::new(),
+            bench_batch_total: 0,
+            bench_batch_done: 0,
             bench_path,
             session_path,
             prompt_history,
@@ -629,30 +668,38 @@ impl AgentProvider {
     }
 
     fn start_quick_bench(&mut self) -> Result<()> {
+        let model = self.effective_model();
+        self.bench_queue.clear();
+        self.bench_batch_total = 0;
+        self.bench_batch_done = 0;
+        self.start_bench_for(model, true)
+    }
+
+    fn start_bench_for(&mut self, model: String, clear: bool) -> Result<()> {
         if self.streaming() {
             bail!("Agent is busy (press F8 or Ctrl+C to stop it first)");
         }
         if self.url.trim().is_empty() {
             bail!("No LLM endpoint configured (press Ctrl+S to set it)");
         }
-        // Clear current chat & live telemetry graph for fresh benchmark data (bench.json is kept!).
-        self.clear_chat();
-        self.tps_history.clear();
-        self.last_tps = None;
-        self.tps_sum = 0.0;
-        self.tps_count = 0;
-        self.peak_tps = None;
-        self.last_prompt_tps = None;
-        self.last_ttft_ms = None;
-        self.session_prompt_tokens = 0;
-        self.session_completion_tokens = 0;
-        self.tool_readonly = 0;
-        self.tool_approved = 0;
-        self.tool_denied = 0;
-        self.bench_verdict = None;
+        if clear {
+            self.clear_chat();
+            self.tps_history.clear();
+            self.last_tps = None;
+            self.tps_sum = 0.0;
+            self.tps_count = 0;
+            self.peak_tps = None;
+            self.last_prompt_tps = None;
+            self.last_ttft_ms = None;
+            self.session_prompt_tokens = 0;
+            self.session_completion_tokens = 0;
+            self.tool_readonly = 0;
+            self.tool_approved = 0;
+            self.tool_denied = 0;
+            self.bench_verdict = None;
+        }
 
         let url = self.url.clone();
-        let model = self.effective_model();
         let model_bg = model.clone();
         let tools = tools::tool_schemas();
         let (tx, rx) = mpsc::channel();
@@ -661,15 +708,30 @@ impl AgentProvider {
         std::thread::spawn(move || {
             llm::run_quick_bench(&url, &model_bg, &tools, cancel_bg, tx);
         });
+        let model_name = model.clone();
+        let prefix = if self.bench_batch_total > 1 {
+            format!("[{}/{}] ", self.bench_batch_done + 1, self.bench_batch_total)
+        } else {
+            String::new()
+        };
         self.active_bench = Some(ActiveBench {
             model,
             rx,
             cancel,
             step: 1,
-            total: 6,
-            step_label: "1/6 warm-up".into(),
+            total: 10,
+            step_label: format!("{prefix}1/10 warm-up"),
             started: Instant::now(),
+            completed_lines: Vec::new(),
         });
+        self.push_entry(ChatEntry {
+            role: ChatRole::Bench,
+            model: Some(model_name),
+            content: format_bench_receipt(&[], Some("warm-up"), None),
+            meta: Some("running".into()),
+            preview: None,
+        });
+        self.scroll_from_bottom = 0;
         Ok(())
     }
 
@@ -1065,6 +1127,12 @@ impl AgentProvider {
 
     fn stop_stream(&mut self) -> bool {
         let mut stopped = false;
+        if !self.bench_queue.is_empty() {
+            self.bench_queue.clear();
+            self.bench_batch_total = 0;
+            self.bench_batch_done = 0;
+            stopped = true;
+        }
         if let Some(bench) = self.active_bench.take() {
             bench.cancel.store(true, Ordering::Release);
             stopped = true;
@@ -1199,6 +1267,7 @@ impl Provider for AgentProvider {
             )),
             5 => Some(ActionDef::new("Model")),
             6 if self.pending_approval.is_some() => Some(ActionDef::new("Gate")),
+            6 => Some(ActionDef::new("Board")),
             7 => Some(
                 ActionDef::new("Bench")
                     .destructive()
@@ -1353,11 +1422,50 @@ impl Provider for AgentProvider {
                     total,
                     label,
                 } => {
+                    let prefix = if self.bench_batch_total > 1 {
+                        format!("[{}/{}] ", self.bench_batch_done + 1, self.bench_batch_total)
+                    } else {
+                        String::new()
+                    };
                     if let Some(b) = &mut self.active_bench {
                         b.step = index;
                         b.total = total;
-                        b.step_label = format!("{index}/{total} {label}");
+                        b.step_label = format!("{prefix}{index}/{total} {label}");
+                        let step_disp = if index >= 3 {
+                            format!("[{}/8] {label}", index - 2)
+                        } else {
+                            label.to_string()
+                        };
+                        let content =
+                            format_bench_receipt(&b.completed_lines, Some(&step_disp), None);
+                        if let Some(last) = self.entries.last_mut()
+                            && last.role == ChatRole::Bench
+                        {
+                            last.content = content;
+                        }
                     }
+                    self.scroll_from_bottom = 0;
+                }
+                BenchEvent::TaskDone {
+                    task_index,
+                    task_total,
+                    name,
+                    passed,
+                } => {
+                    let status = if passed { "PASS" } else { "FAIL" };
+                    if let Some(b) = &mut self.active_bench {
+                        b.completed_lines.push(bench_receipt_row(
+                            &format!("[{task_index}/{task_total}] {name}"),
+                            status,
+                        ));
+                        let content = format_bench_receipt(&b.completed_lines, None, None);
+                        if let Some(last) = self.entries.last_mut()
+                            && last.role == ChatRole::Bench
+                        {
+                            last.content = content;
+                        }
+                    }
+                    self.scroll_from_bottom = 0;
                 }
                 BenchEvent::SampleTps(tps) => {
                     self.last_tps = Some(tps);
@@ -1386,10 +1494,19 @@ impl Provider for AgentProvider {
                     }
                     if let Some(err) = &res.error {
                         self.last_error = Some(err.clone());
-                        self.bench_verdict = Some((
-                            format!("Bench {}: {}", sanitize(&res.model), sanitize(err)),
-                            true,
-                        ));
+                        let msg = format!("Bench {}: {}", sanitize(&res.model), sanitize(err));
+                        self.bench_verdict = Some((msg.clone(), true));
+                        if let Some(b) = &self.active_bench
+                            && let Some(last) = self.entries.last_mut()
+                            && last.role == ChatRole::Bench
+                        {
+                            last.meta = Some("error".into());
+                            last.content = format_bench_receipt(
+                                &b.completed_lines,
+                                None,
+                                Some(&format!("Total  ERROR: {}", sanitize(err))),
+                            );
+                        }
                     } else {
                         self.last_error = None;
                         let tps_s = res
@@ -1405,12 +1522,32 @@ impl Provider for AgentProvider {
                                 }
                             },
                         );
+                        let ptps_s = res
+                            .prompt_tps
+                            .map_or_else(String::new, |p| format!(" · prefill {p:.0} t/s"));
                         let vram_s = res
                             .vram_used_mib
                             .map_or_else(String::new, |m| format!(" · {:.1}G", m as f64 / 1024.0));
+                        let total_line = format!(
+                            "Total  {}/{} ({:.0}%) · {tps_s}{ptps_s} · TTFT {ttft_s}{vram_s}",
+                            res.tool_passed,
+                            res.tool_total,
+                            res.quality_pct(),
+                        );
+                        if let Some(b) = &self.active_bench
+                            && let Some(last) = self.entries.last_mut()
+                            && last.role == ChatRole::Bench
+                        {
+                            last.meta = Some(format!("{}/{}", res.tool_passed, res.tool_total));
+                            last.content = format_bench_receipt(
+                                &b.completed_lines,
+                                None,
+                                Some(&total_line),
+                            );
+                        }
                         self.bench_verdict = Some((
                             format!(
-                                "Bench {}: {tps_s} · TTFT {ttft_s} · {}/{} score{vram_s}",
+                                "Bench {}: {tps_s} · TTFT {ttft_s}{ptps_s} · {}/{} score{vram_s}",
                                 sanitize(&res.model),
                                 res.tool_passed,
                                 res.tool_total
@@ -1430,9 +1567,24 @@ impl Provider for AgentProvider {
                     if !cfg!(test) {
                         self.probe_context_limit();
                     }
+                    self.bench_batch_done += 1;
                 }
                 BenchEvent::Cancelled => {
                     bench_done = true;
+                    self.bench_queue.clear();
+                    self.bench_batch_total = 0;
+                    self.bench_batch_done = 0;
+                    if let Some(b) = &self.active_bench
+                        && let Some(last) = self.entries.last_mut()
+                        && last.role == ChatRole::Bench
+                    {
+                        last.meta = Some("cancelled".into());
+                        last.content = format_bench_receipt(
+                            &b.completed_lines,
+                            None,
+                            Some("Total  CANCELLED"),
+                        );
+                    }
                     self.bench_verdict = Some(("Benchmark cancelled".into(), false));
                 }
             }
@@ -1440,9 +1592,28 @@ impl Provider for AgentProvider {
         if bench_done || bench_disconnected {
             if !bench_done && bench_disconnected {
                 self.bench_verdict = Some(("Benchmark ended unexpectedly".into(), true));
+                self.bench_queue.clear();
+                self.bench_batch_total = 0;
+                self.bench_batch_done = 0;
                 changed = true;
             }
             self.active_bench = None;
+            if let Some(next_model) = self.bench_queue.pop_front() {
+                if let Err(e) = self.start_bench_for(next_model, false) {
+                    self.bench_verdict = Some((format!("Batch stopped: {e}"), true));
+                    self.bench_queue.clear();
+                    self.bench_batch_total = 0;
+                    self.bench_batch_done = 0;
+                }
+                changed = true;
+            } else if self.bench_batch_total > 1 {
+                self.bench_verdict = Some((
+                    format!("Batch bench complete ({} models)", self.bench_batch_done),
+                    false,
+                ));
+                self.bench_batch_total = 0;
+                self.bench_batch_done = 0;
+            }
         }
 
         // 1. Drain completed background tool execution if one finished (or clear on disconnect).
@@ -1775,6 +1946,7 @@ impl Provider for AgentProvider {
             tool_denied: self.tool_denied,
             tps_history: &self.tps_history,
             gpu,
+            hw: &self.hw,
             bench_status: self.active_bench.as_ref().map(|b| b.step_label.clone()),
             bench_results: &self.bench_results,
             last_error: self.last_error.as_deref(),
@@ -1857,6 +2029,42 @@ impl Provider for AgentProvider {
             summary: t.summary.clone(),
             started: t.started,
         })
+    }
+
+    fn bench_results(&self) -> Option<&[BenchResult]> {
+        Some(&self.bench_results)
+    }
+
+    fn remove_bench_result(&mut self, model: &str) -> bool {
+        let before = self.bench_results.len();
+        self.bench_results.retain(|r| r.model != model);
+        if self.bench_results.len() != before {
+            self.persist_bench();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_batch_bench(&mut self, models: Vec<String>) -> Result<()> {
+        if self.streaming() {
+            bail!("Agent is busy (press F8 or Ctrl+C to stop it first)");
+        }
+        let filtered: Vec<String> = models
+            .into_iter()
+            .filter(|m| {
+                let lc = m.to_ascii_lowercase();
+                !lc.contains("embed") && !lc.starts_with("bge-") && !lc.starts_with("e5-")
+            })
+            .collect();
+        if filtered.is_empty() {
+            bail!("No chat models available to benchmark");
+        }
+        self.bench_queue = filtered.into_iter().collect();
+        self.bench_batch_total = self.bench_queue.len();
+        self.bench_batch_done = 0;
+        let first = self.bench_queue.pop_front().unwrap();
+        self.start_bench_for(first, true)
     }
 
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
@@ -2264,6 +2472,7 @@ mod tests {
             vram_used_mib: Some(20_480),
             error: None,
             measured_at: "2026-12-05T15:00:00Z".into(),
+            tasks: Vec::new(),
         });
         p1.persist_bench();
 

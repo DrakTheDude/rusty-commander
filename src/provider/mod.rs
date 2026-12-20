@@ -391,6 +391,21 @@ pub trait Provider {
         None
     }
 
+    /// Saved benchmark results (Agent panel only).
+    fn bench_results(&self) -> Option<&[crate::llm::BenchResult]> {
+        None
+    }
+
+    /// Remove one saved benchmark entry by model id (Agent panel only).
+    fn remove_bench_result(&mut self, _model: &str) -> bool {
+        false
+    }
+
+    /// Run the 10-step benchmark sequentially across `models` (Agent panel only).
+    fn start_batch_bench(&mut self, _models: Vec<String>) -> Result<()> {
+        anyhow::bail!("batch benchmark is only available in Agent")
+    }
+
     /// One-shot verdict message `(text, is_error)` emitted when an `F7 Bench` finishes.
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
         None

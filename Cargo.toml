@@ -1,6 +1,6 @@
 [package]
 name = "rusty-commander"
-version = "1.14.1"
+version = "1.15.0"
 edition = "2024"
 authors = ["Petr Draxler <DrakTheDude@users.noreply.github.com>"]
 description = "Two-panel Linux & macOS terminal workspace: files, archives, durable jobs, systemd, Docker, Kubernetes, network, AMD/NVIDIA telemetry, and MCP-enabled LLM agent"

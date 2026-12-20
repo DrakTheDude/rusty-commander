@@ -234,14 +234,14 @@ fn try_quiet(verb: Verb, unit: &str) -> Result<bool> {
 }
 
 struct ServicesSnapshot {
-    units: Vec<Unit>,
+    units: Vec<Option<Unit>>,
     items: Vec<Item>,
     truncated: bool,
     error: Option<String>,
 }
 
 pub struct ServicesProvider {
-    units: Vec<Unit>,
+    units: Vec<Option<Unit>>,
     items: Vec<Item>,
     truncated: bool,
     pending: Option<mpsc::Receiver<ServicesSnapshot>>,
@@ -356,17 +356,35 @@ impl ServicesProvider {
                     units.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.name.cmp(&b.name)));
                     let truncated = units.len() > LISTING_CAP;
                     units.truncate(LISTING_CAP);
-                    let items = units
-                        .iter()
-                        .map(|u| Item {
+                    let mut grouped_units: Vec<Option<Unit>> = Vec::with_capacity(units.len() + 3);
+                    let mut items: Vec<Item> = Vec::with_capacity(units.len() + 3);
+                    let mut last_group: Option<&'static str> = None;
+                    for u in units {
+                        let grp = match u.rank() {
+                            0 => "Failed",
+                            1 => "Active",
+                            _ => "Inactive",
+                        };
+                        if last_group != Some(grp) {
+                            last_group = Some(grp);
+                            grouped_units.push(None);
+                            items.push(Item {
+                                key: format!("__hdr_{grp}__"),
+                                name: format!("░▒▓ {grp} ▓▒░"),
+                                cols: vec![String::new(); 3],
+                                kind: ItemKind::Header,
+                            });
+                        }
+                        items.push(Item {
                             key: u.name.clone(),
                             name: sanitize(u.short()),
                             cols: vec![sanitize(&u.active), sanitize(&u.sub), sanitize(&u.boot)],
                             kind: u.kind(),
-                        })
-                        .collect();
+                        });
+                        grouped_units.push(Some(u));
+                    }
                     ServicesSnapshot {
-                        units,
+                        units: grouped_units,
                         items,
                         truncated,
                         error: None,
@@ -384,7 +402,10 @@ impl ServicesProvider {
     }
 
     fn unit(&self, idx: usize) -> Result<&Unit> {
-        self.units.get(idx).context("nothing selected")
+        self.units
+            .get(idx)
+            .and_then(|u| u.as_ref())
+            .context("nothing selected")
     }
 
     /// A start can take as long as the unit's startup, so it runs as a job. The quiet path
@@ -455,8 +476,18 @@ impl Provider for ServicesProvider {
 
     fn title(&self) -> String {
         // `active` includes oneshots that ran and exited; running means a live process.
-        let running = self.units.iter().filter(|u| u.sub == "running").count();
-        let failed = self.units.iter().filter(|u| u.active == "failed").count();
+        let running = self
+            .units
+            .iter()
+            .flatten()
+            .filter(|u| u.sub == "running")
+            .count();
+        let failed = self
+            .units
+            .iter()
+            .flatten()
+            .filter(|u| u.active == "failed")
+            .count();
         let mut t = format!("Services: {running} running");
         if failed > 0 {
             t.push_str(&format!(", {failed} failed"));
@@ -521,7 +552,7 @@ impl Provider for ServicesProvider {
         if self.units.is_empty() && self.pending.is_some() {
             return "Loading systemd services in background…".into();
         }
-        let mut s = match self.units.get(idx) {
+        let mut s = match self.units.get(idx).and_then(|u| u.as_ref()) {
             Some(u) if !u.description.is_empty() => sanitize(&u.description),
             Some(u) => sanitize(&u.name),
             None => "No services".into(),
@@ -540,7 +571,7 @@ impl Provider for ServicesProvider {
     }
 
     fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
-        let u = self.units.get(idx);
+        let u = self.units.get(idx).and_then(|u| u.as_ref());
         let running = u.is_some_and(Unit::is_running);
         let none = u.is_none();
         let missing = u.is_some_and(|u| u.load == "not-found");
@@ -592,7 +623,7 @@ impl Provider for ServicesProvider {
     }
 
     fn details(&self, idx: usize) -> Vec<(String, String)> {
-        let Some(u) = self.units.get(idx) else {
+        let Some(u) = self.units.get(idx).and_then(|u| u.as_ref()) else {
             return vec![];
         };
         vec![
@@ -608,7 +639,7 @@ impl Provider for ServicesProvider {
     }
 
     fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
-        let Some(u) = self.units.get(idx) else {
+        let Some(u) = self.units.get(idx).and_then(|u| u.as_ref()) else {
             return vec![];
         };
         let mut rows = Vec::new();
@@ -743,15 +774,15 @@ not-a-service.socket                        loaded    active     listening    So
     #[test]
     fn keys_follow_the_selected_units_state() {
         let mut p = ServicesProvider {
-            units: parse_list_units(LIST),
+            units: parse_list_units(LIST).into_iter().map(Some).collect(),
             items: vec![],
             truncated: false,
             pending: None,
             last_error: None,
             editor: "vi".into(),
         };
-        p.units[2].boot = "enabled".into(); // cron, running
-        p.units[0].boot = "static".into(); // apparmor, dead
+        p.units[2].as_mut().unwrap().boot = "enabled".into(); // cron, running
+        p.units[0].as_mut().unwrap().boot = "static".into(); // apparmor, dead
         assert!(
             p.action(5, 2).unwrap().withheld.is_some(),
             "no Start on a running unit"
@@ -766,7 +797,7 @@ not-a-service.socket                        loaded    active     listening    So
             p.action(8, 0).unwrap().withheld.is_some(),
             "static cannot be toggled"
         );
-        p.units[0].load = "not-found".into();
+        p.units[0].as_mut().unwrap().load = "not-found".into();
         assert_eq!(
             p.action(5, 0).unwrap().withheld,
             Some("unit file not found")

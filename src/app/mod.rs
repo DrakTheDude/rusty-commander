@@ -40,7 +40,7 @@ pub use clipboard::{osc52_sequence, write_system_clipboard};
 #[cfg(test)]
 pub use clipboard::encode_base64;
 pub use panel::Panel;
-pub use popup::{Popup, SearchDialog, SearchField};
+pub use popup::{BenchSort, Popup, SearchDialog, SearchField};
 
 
 /// A destructive verb pressed once. Any other key, or a cursor move, disarms it.
@@ -1203,6 +1203,159 @@ impl App {
             }
             Err(e) => self.error(anyhow::anyhow!("Cannot reach LLM endpoint: {e:#}")),
         }
+    }
+
+    pub fn open_bench_board(&mut self, side: usize) {
+        self.popup = Some(Popup::Bench {
+            side,
+            selected: 0,
+            sort: BenchSort::Score,
+            status: None,
+        });
+    }
+
+    pub fn sorted_bench_results(
+        &self,
+        side: usize,
+        sort: BenchSort,
+    ) -> Vec<crate::llm::BenchResult> {
+        let mut rows = self.panels[side]
+            .provider
+            .bench_results()
+            .unwrap_or(&[])
+            .to_vec();
+        rows.sort_by(|a, b| {
+            let a_ok = a.error.is_none();
+            let b_ok = b.error.is_none();
+            let primary = b_ok.cmp(&a_ok);
+            match sort {
+                BenchSort::Score => primary
+                    .then_with(|| b.quality_pct().total_cmp(&a.quality_pct()))
+                    .then_with(|| b.tool_total.cmp(&a.tool_total))
+                    .then_with(|| {
+                        b.decode_tps
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                    }),
+                BenchSort::Decode => primary
+                    .then_with(|| {
+                        b.decode_tps
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                    })
+                    .then_with(|| b.quality_pct().total_cmp(&a.quality_pct())),
+                BenchSort::Prefill => primary
+                    .then_with(|| {
+                        b.prompt_tps
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.prompt_tps.unwrap_or(0.0))
+                    })
+                    .then_with(|| b.quality_pct().total_cmp(&a.quality_pct())),
+                BenchSort::Ttft => primary
+                    .then_with(|| {
+                        a.ttft_ms
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.ttft_ms.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| b.quality_pct().total_cmp(&a.quality_pct())),
+                BenchSort::Vram => primary
+                    .then_with(|| {
+                        a.vram_used_mib
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.vram_used_mib.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| b.quality_pct().total_cmp(&a.quality_pct())),
+            }
+        });
+        rows
+    }
+
+    pub(super) fn start_batch_bench_all(&mut self, side: usize) {
+        let cached = self.probe.llm_models();
+        let res = if !cached.is_empty() {
+            Ok(cached)
+        } else {
+            crate::llm::list_models(&self.config.llm_url, Duration::from_secs(2))
+        };
+        match res {
+            Ok(models) => {
+                if let Err(e) = self.panels[side].provider.start_batch_bench(models) {
+                    self.error(e);
+                }
+            }
+            Err(e) => self.error(anyhow::anyhow!("Cannot reach LLM endpoint: {e:#}")),
+        }
+    }
+
+    pub fn export_bench_report(&self, side: usize, sort: BenchSort) -> Result<String> {
+        let rows = self.sorted_bench_results(side, sort);
+        if rows.is_empty() {
+            anyhow::bail!("No benchmark results to export yet");
+        }
+        let dir = self.panels[1 - side]
+            .provider
+            .current_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.panels[side].last_dir.clone());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let md_path = dir.join(format!("rusty-bench-{stamp}.md"));
+        let json_path = dir.join(format!("rusty-bench-{stamp}.json"));
+
+        let mut md = String::new();
+        md.push_str("# Rusty Commander — Local LLM Benchmark Report\n\n");
+        md.push_str(&format!(
+            "- **Endpoint:** `{}`\n- **Sorted by:** {}\n- **Generated:** {}\n\n",
+            self.config.llm_url,
+            sort.label(),
+            chrono::Utc::now().to_rfc3339()
+        ));
+        md.push_str("| Model | Score | Decode | Prefill | TTFT | VRAM | Status |\n");
+        md.push_str("|---|---:|---:|---:|---:|---:|---|\n");
+        for r in &rows {
+            let score = format!("{}/{} ({:.0}%)", r.tool_passed, r.tool_total, r.quality_pct());
+            let dec = r
+                .decode_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.1} tok/s"));
+            let pre = r
+                .prompt_tps
+                .map_or_else(|| "—".into(), |v| format!("{v:.0} tok/s"));
+            let ttft = r.ttft_ms.map_or_else(|| "—".into(), |m| format!("{m} ms"));
+            let vram = r
+                .vram_used_mib
+                .map_or_else(|| "—".into(), |m| format!("{:.1} GiB", m as f64 / 1024.0));
+            let st = r.error.as_deref().unwrap_or("ok");
+            md.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} |\n",
+                r.model, score, dec, pre, ttft, vram, st
+            ));
+        }
+
+        let write_new = |path: &Path, body: &[u8]| -> Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(path)?;
+            f.write_all(body)?;
+            Ok(())
+        };
+
+        write_new(&md_path, md.as_bytes())?;
+        let json_body = serde_json::to_string_pretty(&rows)?;
+        write_new(&json_path, json_body.as_bytes())?;
+        Ok(format!(
+            "Exported {} & {}",
+            md_path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            json_path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        ))
     }
 
     pub(super) fn workspace_ctx(&self) -> crate::tools::WorkspaceCtx {

@@ -46,6 +46,16 @@ models:
       --spec-type draft-mtp
     ttl: 300
 
+  qwen4-35b-a3b-high:
+    cmd: >
+      ${server} ${common}
+      -m ${models}/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+      -ot per_layer_token_embd=CPU
+      -c 32768
+      --reasoning-effort high
+      --spec-type draft-mtp
+    ttl: 300
+
   # ---- Qwen3.6-35B-A3B (MoE, 3B active, single-file no engram) ------------ #
 
   qwen3.6-35b-a3b-nothink:
@@ -63,6 +73,14 @@ models:
       -m ${models}/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
       -c 65536
       --reasoning on
+    ttl: 300
+
+  qwen3.6-35b-a3b-high:
+    cmd: >
+      ${server} ${common}
+      -m ${models}/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+      -c 65536
+      --reasoning-effort high
     ttl: 300
 
   # ---- Gemma 4 26B-A4B (MoE, 4B active, Q4_K_XL) -------------------------- #
@@ -95,24 +113,35 @@ models:
     ttl: 300
     aliases: [qwen38-dense]
 
-  # ---- Optional extra candidates (pull via fetch-models.sh extra) --------- #
+  # ---- Google Gemma 4 31B Dense (UD-Q4_K_XL) ------------------------------ #
 
-  glm-4.7-flash-nothink:
+  gemma-4-31b-think:
     cmd: >
       ${server} ${common}
-      -m ${models}/GLM-4.7-Flash-UD-Q4_K_XL.gguf
+      -m ${models}/gemma-4-31B-it-UD-Q4_K_XL.gguf
       -c 65536
-      --reasoning off
+      --reasoning on
+      --temp 1.0 --top-p 0.95 --top-k 64
     ttl: 300
-    aliases: [glm47]
+    aliases: [gemma4-31b]
 
-  lfm2.5-24b-a2b:
+  # ---- Mistral Small Reasoning & Agentic Coding (24B, UD-Q4_K_XL) --------- #
+
+  magistral-small-2509:
     cmd: >
       ${server} ${common}
-      -m ${models}/LFM2.5-24B-A2B-UD-Q4_K_XL.gguf
+      -m ${models}/Magistral-Small-2509-UD-Q4_K_XL.gguf
       -c 65536
     ttl: 300
-    aliases: [lfm25]
+    aliases: [magistral]
+
+  devstral-small-2507:
+    cmd: >
+      ${server} ${common}
+      -m ${models}/Devstral-Small-2507-UD-Q4_K_XL.gguf
+      -c 65536
+    ttl: 300
+    aliases: [devstral]
 
 groups:
   bench:
@@ -122,10 +151,13 @@ groups:
     members:
       - qwen4-35b-a3b-nothink
       - qwen4-35b-a3b-low
+      - qwen4-35b-a3b-high
       - qwen3.6-35b-a3b-nothink
       - qwen3.6-35b-a3b-think
+      - qwen3.6-35b-a3b-high
       - gemma-4-26b-a4b-nothink
       - gemma-4-26b-a4b-think
+      - gemma-4-31b-think
       - qwen3.8-27b-nothink
-      - glm-4.7-flash-nothink
-      - lfm2.5-24b-a2b
+      - magistral-small-2509
+      - devstral-small-2507

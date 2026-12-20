@@ -29,7 +29,7 @@ Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar
 
 | Panel | What it shows | Key actions |
 |---|---|---|
-| **Agent** | Local/HTTPS LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & benchmark cockpit | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
+| **Agent** | Local/HTTPS LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & Full Bench Workbench | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Board / Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
 | **Applications** | Installed `.desktop` launchers (Linux) or `.app` bundles (macOS) | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
 | **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |
 | **Files** | Dual-pane file manager with read-only archive browsing (`.tar*`/`.zip`/`.deb`), configurable sort (`Alt+S`), bookmarks (`Ctrl+B`), `chmod` (`Alt+P`), optional XDG Trash & Vim mode, and built-in **`F3 View`** (syntax/Markdown/image/hex + `/` search) | `Enter` open/browse archive, `F3` View, `F4` Edit, `F5` Copy/Extract, `F6` Move, `F7` Mkdir, `F8` Delete/Trash, `Alt+S` Sort, `Alt+P` chmod, `Ctrl+B` Bookmarks, `Ctrl+F` Search, `Insert`/`+`/`-`/`*` Mark |

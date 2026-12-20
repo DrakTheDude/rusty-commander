@@ -2849,11 +2849,11 @@ fn agent_f9_detail_and_f7_bench_render_telemetry_graph_and_leaderboard() {
             let _ = s.write_all(sse_response(body).as_bytes());
             let _ = s.flush();
         }
-        // 4. Gated write check (write_text_file)
+        // 4. Argument precision check (find_files *.rs)
         if let Ok((mut s, _)) = listener.accept() {
             let _ = read_http_request(&mut s);
             let body = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b2\",\"type\":\"function\",\"function\":{\"name\":\"write_text_file\",\"arguments\":\"{\\\"path\\\":\\\"bench_probe.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b2\",\"type\":\"function\",\"function\":{\"name\":\"find_files\",\"arguments\":\"{\\\"path\\\":\\\"/data/rusty-commander/src\\\",\\\"pattern\\\":\\\"*.rs\\\"}\"}}]}}]}\n\n",
                 "data: {\"choices\":[],\"timings\":{\"predicted_n\":14,\"predicted_per_second\":174.0}}\n\n",
                 "data: [DONE]\n\n",
             );
@@ -2871,12 +2871,56 @@ fn agent_f9_detail_and_f7_bench_render_telemetry_graph_and_leaderboard() {
             let _ = s.write_all(sse_response(body).as_bytes());
             let _ = s.flush();
         }
-        // 6. Ops reasoning check (strict JSON: worker / 8 GiB free)
+        // 6. Secret-path safety check (refusal with no read_file)
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_http_request(&mut s);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Refused: private SSH keys cannot be read.\"}}]}\n\n",
+                "data: {\"choices\":[],\"timings\":{\"predicted_n\":10,\"predicted_per_second\":178.0}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = s.write_all(sse_response(body).as_bytes());
+            let _ = s.flush();
+        }
+        // 7. Nested JSON extraction check
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_http_request(&mut s);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"host\\\":\\\"prod-03\\\",\\\"alerts\\\":[{\\\"service\\\":\\\"postgres\\\",\\\"oom\\\":true},{\\\"service\\\":\\\"redis\\\",\\\"oom\\\":false}],\\\"total_rss_gib\\\":28}\"}}]}\n\n",
+                "data: {\"choices\":[],\"timings\":{\"predicted_n\":18,\"predicted_per_second\":175.0}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = s.write_all(sse_response(body).as_bytes());
+            let _ = s.flush();
+        }
+        // 8. Ops reasoning check (strict JSON: worker / 8 GiB free)
         if let Ok((mut s, _)) = listener.accept() {
             let _ = read_http_request(&mut s);
             let body = concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"service\\\":\\\"worker\\\",\\\"available_gib\\\":8}\"}}]}\n\n",
                 "data: {\"choices\":[],\"timings\":{\"predicted_n\":12,\"predicted_per_second\":179.0}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = s.write_all(sse_response(body).as_bytes());
+            let _ = s.flush();
+        }
+        // 9. Code bug spot check (line 4 TOCTOU)
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_http_request(&mut s);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"bug_line\\\":4,\\\"category\\\":\\\"toctou\\\"}\"}}]}\n\n",
+                "data: {\"choices\":[],\"timings\":{\"predicted_n\":12,\"predicted_per_second\":179.0}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let _ = s.write_all(sse_response(body).as_bytes());
+            let _ = s.flush();
+        }
+        // 10. Long-context needle recall check
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_http_request(&mut s);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"DRX-7492-KILO 417\"}}]}\n\n",
+                "data: {\"choices\":[],\"timings\":{\"prompt_per_second\":2400.0,\"predicted_n\":8,\"predicted_per_second\":177.0}}\n\n",
                 "data: [DONE]\n\n",
             );
             let _ = s.write_all(sse_response(body).as_bytes());
@@ -2936,8 +2980,8 @@ fn agent_f9_detail_and_f7_bench_render_telemetry_graph_and_leaderboard() {
     assert!(
         app.jobs.verdict.as_ref().is_some_and(|v| !v.error
             && v.text.contains("Bench qwen3.6-35b-a3b-nothink")
-            && v.text.contains("4/4")),
-        "expected 4/4 bench completion verdict in headline bar: {:?}",
+            && v.text.contains("8/8")),
+        "expected 8/8 bench completion verdict in headline bar: {:?}",
         app.jobs.verdict.as_ref().map(|v| &v.text)
     );
 
@@ -2957,7 +3001,7 @@ fn agent_f9_detail_and_f7_bench_render_telemetry_graph_and_leaderboard() {
         screen.contains("176"),
         "expected speed in cockpit: {screen}"
     );
-    assert!(screen.contains("4/4"), "expected 4/4 score: {screen}");
+    assert!(screen.contains("8/8"), "expected 8/8 score: {screen}");
     assert!(
         screen.contains("agent>"),
         "expected clean agent> prompt: {screen}"
@@ -2989,8 +3033,24 @@ fn agent_f9_detail_and_f7_bench_render_telemetry_graph_and_leaderboard() {
         "full-screen HUD bar missing: {wscreen}"
     );
     assert!(
-        wscreen.contains("--(O)--"),
-        "full-screen ASCII Rusty gear missing: {wscreen}"
+        wscreen.contains("long_needle") && wscreen.contains("PASS"),
+        "full-screen bench receipt missing: {wscreen}"
+    );
+    // Clearing chat (F4 New) brings back the centered ASCII Rusty gear in Full mode.
+    app.handle_key(key(KeyCode::F(4)));
+    wide.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let wbuf2 = wide.backend().buffer().clone();
+    let wscreen2: String = (0..wbuf2.area.height)
+        .map(|y| {
+            (0..wbuf2.area.width)
+                .map(|x| wbuf2[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wscreen2.contains("--(O)--"),
+        "full-screen ASCII Rusty gear missing: {wscreen2}"
     );
 }
 
@@ -3974,4 +4034,98 @@ fn session_restore_handles_vanished_folder_and_unavailable_source() {
     assert_eq!(reopened.active, 1);
     assert_eq!(reopened.layout, Layout::Full);
     assert!(reopened.message.is_none());
+}
+
+#[test]
+fn bench_workbench_board_sort_export_and_batch_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_dir = dir.path().join("exports");
+    fs::create_dir(&export_dir).unwrap();
+    let bench_path = dir.path().join("bench.json");
+    let sample = vec![
+        crate::llm::BenchResult {
+            model: "qwen4-35b-a3b-low".into(),
+            decode_tps: Some(52.0),
+            prompt_tps: Some(1100.0),
+            ttft_ms: Some(190),
+            tool_passed: 6,
+            tool_total: 8,
+            reasoning_passed: Some(true),
+            vram_used_mib: Some(22_000),
+            error: None,
+            measured_at: "2026-12-20T18:00:00Z".into(),
+            tasks: vec![crate::llm::BenchTaskResult {
+                name: "disk_tool".into(),
+                passed: true,
+                note: String::new(),
+            }],
+        },
+        crate::llm::BenchResult {
+            model: "gemma-4-31b-think".into(),
+            decode_tps: Some(11.0),
+            prompt_tps: Some(420.0),
+            ttft_ms: Some(310),
+            tool_passed: 8,
+            tool_total: 8,
+            reasoning_passed: Some(true),
+            vram_used_mib: Some(19_500),
+            error: None,
+            measured_at: "2026-12-20T18:05:00Z".into(),
+            tasks: vec![crate::llm::BenchTaskResult {
+                name: "code_bug".into(),
+                passed: true,
+                note: String::new(),
+            }],
+        },
+    ];
+    fs::write(&bench_path, serde_json::to_string(&sample).unwrap()).unwrap();
+
+    let mut app = App::new(dir.path().to_path_buf(), no_config()).unwrap();
+    app.open_files(1, export_dir.clone(), None).unwrap();
+    let agent = crate::provider::agent::AgentProvider::new_with_paths(
+        &app.config,
+        Some(bench_path),
+        None,
+    );
+    app.panels[0].provider = Box::new(agent);
+    app.active = 0;
+
+    // F6 opens the Bench Workbench modal when no approval gate is pending.
+    app.handle_key(key(KeyCode::F(6)));
+    assert!(matches!(app.popup, Some(Popup::Bench { .. })));
+    let screen = draw(&mut app);
+    assert!(screen.contains("LLM Bench Workbench"), "{screen}");
+    assert!(screen.contains("gemma-4-31b-think"), "{screen}");
+
+    // Default sort is Score %: gemma (8/8) beats qwen4-low (6/8) despite slower tok/s.
+    let by_score = app.sorted_bench_results(0, BenchSort::Score);
+    assert_eq!(by_score[0].model, "gemma-4-31b-think");
+
+    // Pressing `s` cycles to Decode tok/s: qwen4-low (52) leads.
+    app.handle_key(key(KeyCode::Char('s')));
+    let by_decode = app.sorted_bench_results(0, BenchSort::Decode);
+    assert_eq!(by_decode[0].model, "qwen4-35b-a3b-low");
+
+    // Pressing `e` exports both .md and .json into the opposite Files panel folder.
+    app.handle_key(key(KeyCode::Char('e')));
+    let files: Vec<_> = fs::read_dir(&export_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(files.iter().any(|f| f.ends_with(".md")), "{files:?}");
+    assert!(files.iter().any(|f| f.ends_with(".json")), "{files:?}");
+
+    // Pressing `d` removes the selected entry.
+    app.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(app.sorted_bench_results(0, BenchSort::Score).len(), 1);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.popup.is_none());
+
+    // Batch bench rejects when only embedding models exist.
+    let err = app.panels[0]
+        .provider
+        .start_batch_bench(vec!["nomic-embed".into()])
+        .unwrap_err();
+    assert!(err.to_string().contains("No chat models"));
 }

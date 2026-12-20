@@ -9,9 +9,10 @@
 #   bash stack/fetch-models.sh qwen4      # Qwen4-35B-A3B UD-IQ4_XS (20.5 + 11.5 GB)
 #   bash stack/fetch-models.sh qwen36     # Qwen3.6-35B-A3B UD-IQ4_XS (17.7 GB)
 #   bash stack/fetch-models.sh gemma4     # Gemma-4-26B-A4B-it UD-Q4_K_XL (17.0 GB)
+#   bash stack/fetch-models.sh gemma31    # Gemma-4-31B-it dense UD-Q4_K_XL
 #   bash stack/fetch-models.sh qwen38     # Qwen3.8-27B UD-Q4_K_M dense (16.6 GB)
-#   bash stack/fetch-models.sh glm47      # GLM-4.7-Flash UD-Q4_K_XL (17.5 GB)
-#   bash stack/fetch-models.sh lfm25      # LFM2.5-24B-A2B UD-Q4_K_XL (14.9 GB)
+#   bash stack/fetch-models.sh magistral  # Mistral Magistral-Small-2509 UD-Q4_K_XL
+#   bash stack/fetch-models.sh devstral   # Mistral Devstral-Small-2507 UD-Q4_K_XL
 #   bash stack/fetch-models.sh core       # qwen4 + qwen36 + gemma4 + qwen38
 #   bash stack/fetch-models.sh all        # everything above
 # =============================================================================
@@ -32,14 +33,17 @@ QWEN36=(
 GEMMA4=(
   "unsloth/gemma-4-26B-A4B-it-GGUF::gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"
 )
+GEMMA31=(
+  "unsloth/gemma-4-31B-it-GGUF::gemma-4-31B-it-UD-Q4_K_XL.gguf"
+)
 QWEN38=(
   "unsloth/Qwen3.8-27B-GGUF::Qwen3.8-27B-UD-Q4_K_M.gguf"
 )
-GLM47=(
-  "unsloth/GLM-4.7-Flash-GGUF::GLM-4.7-Flash-UD-Q4_K_XL.gguf"
+MAGISTRAL=(
+  "unsloth/Magistral-Small-2509-GGUF::Magistral-Small-2509-UD-Q4_K_XL.gguf"
 )
-LFM25=(
-  "unsloth/LFM2.5-24B-A2B-GGUF::LFM2.5-24B-A2B-UD-Q4_K_XL.gguf"
+DEVSTRAL=(
+  "unsloth/Devstral-Small-2507-GGUF::Devstral-Small-2507-UD-Q4_K_XL.gguf"
 )
 
 TARGETS=()
@@ -49,17 +53,18 @@ fi
 
 for arg in "$@"; do
   case "$arg" in
-    qwen4)  TARGETS+=("${QWEN4[@]}") ;;
-    qwen36) TARGETS+=("${QWEN36[@]}") ;;
-    gemma4) TARGETS+=("${GEMMA4[@]}") ;;
-    qwen38) TARGETS+=("${QWEN38[@]}") ;;
-    glm47)  TARGETS+=("${GLM47[@]}") ;;
-    lfm25)  TARGETS+=("${LFM25[@]}") ;;
-    core)   TARGETS+=("${QWEN4[@]}" "${QWEN36[@]}" "${GEMMA4[@]}" "${QWEN38[@]}") ;;
-    all)    TARGETS+=("${QWEN4[@]}" "${QWEN36[@]}" "${GEMMA4[@]}" "${QWEN38[@]}" "${GLM47[@]}" "${LFM25[@]}") ;;
+    qwen4)     TARGETS+=("${QWEN4[@]}") ;;
+    qwen36)    TARGETS+=("${QWEN36[@]}") ;;
+    gemma4)    TARGETS+=("${GEMMA4[@]}") ;;
+    gemma31)   TARGETS+=("${GEMMA31[@]}") ;;
+    qwen38)    TARGETS+=("${QWEN38[@]}") ;;
+    magistral) TARGETS+=("${MAGISTRAL[@]}") ;;
+    devstral)  TARGETS+=("${DEVSTRAL[@]}") ;;
+    core)      TARGETS+=("${QWEN4[@]}" "${QWEN36[@]}" "${GEMMA4[@]}" "${QWEN38[@]}") ;;
+    all)       TARGETS+=("${QWEN4[@]}" "${QWEN36[@]}" "${GEMMA4[@]}" "${GEMMA31[@]}" "${QWEN38[@]}" "${MAGISTRAL[@]}" "${DEVSTRAL[@]}") ;;
     *)
       echo "Unknown target: $arg" >&2
-      echo "Usage: $0 [qwen4|qwen36|gemma4|qwen38|glm47|lfm25|core|all]..." >&2
+      echo "Usage: $0 [qwen4|qwen36|gemma4|gemma31|qwen38|magistral|devstral|core|all]..." >&2
       exit 1
       ;;
   esac
