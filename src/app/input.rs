@@ -9,7 +9,7 @@ use crate::durable_jobs::DurableSpec;
 use crate::provider::{Source, TerminalRun};
 
 use super::{
-    App, BACKSPACE_HOLD, CHMOD_PROMPT, FIND_PROMPT, MARK_PROMPT, PendingPrompt, Popup,
+    App, BACKSPACE_HOLD, CHMOD_PROMPT, FIND_PROMPT, Layout, MARK_PROMPT, PendingPrompt, Popup,
     UNMARK_PROMPT, home,
 };
 
@@ -21,6 +21,21 @@ impl App {
             return;
         }
         let idx = self.panels[self.active].cursor;
+        if let Some(cards) = self.panels[self.active].provider.dashboard_cards() {
+            if let Some(card) = cards.get(idx) {
+                let target = card.target;
+                let why = card.unavailable_reason.clone();
+                let avail = card.available;
+                match target {
+                    Some(src) if avail => self.open_from_dashboard(src),
+                    Some(_) => {
+                        self.message_error(why.unwrap_or_else(|| "Panel unavailable".into()));
+                    }
+                    None => self.show_system(),
+                }
+            }
+            return;
+        }
         let r = self.panels[self.active].provider.activate(idx);
         self.apply_nav(r);
     }
@@ -232,7 +247,18 @@ impl App {
             KeyCode::Char('f') if ctrl => self.ask_find(),
             KeyCode::Tab => {
                 self.cancel_prompt();
-                self.active = self.other();
+                if self.layout == Layout::Full
+                    && self.panels[self.active].provider.source() == Source::Dashboard
+                {
+                    let p = &mut self.panels[self.active];
+                    let shown = p.visible();
+                    if !shown.is_empty() {
+                        let pos = shown.iter().position(|&i| i == p.cursor).unwrap_or(0);
+                        p.cursor = shown[(pos + 1) % shown.len()];
+                    }
+                } else {
+                    self.active = self.other();
+                }
             }
             // Marking, NC style: Insert marks and moves on; Shift+arrows mark as they go.
             KeyCode::Insert => {
@@ -284,13 +310,37 @@ impl App {
                     && self.prompt.is_none() =>
             {
                 match c {
-                    'j' => self.move_cursor(1),
-                    'k' => self.move_cursor(-1),
-                    'h' => {
-                        let r = self.panels[self.active].provider.back();
-                        self.apply_nav(r);
+                    'j' => {
+                        let step = if self.panels[self.active].provider.source() == Source::Dashboard {
+                            self.hit.dash_cols.max(1) as isize
+                        } else {
+                            1
+                        };
+                        self.move_cursor(step);
                     }
-                    'l' => self.activate_cursor(),
+                    'k' => {
+                        let step = if self.panels[self.active].provider.source() == Source::Dashboard {
+                            self.hit.dash_cols.max(1) as isize
+                        } else {
+                            1
+                        };
+                        self.move_cursor(-step);
+                    }
+                    'h' => {
+                        if self.panels[self.active].provider.source() == Source::Dashboard {
+                            self.move_cursor(-1);
+                        } else {
+                            let r = self.panels[self.active].provider.back();
+                            self.apply_nav(r);
+                        }
+                    }
+                    'l' => {
+                        if self.panels[self.active].provider.source() == Source::Dashboard {
+                            self.move_cursor(1);
+                        } else {
+                            self.activate_cursor();
+                        }
+                    }
                     'g' => {
                         let p = &mut self.panels[self.active];
                         if let Some(&first) = p.selectable().first() {
@@ -311,14 +361,46 @@ impl App {
                     _ => {}
                 }
             }
-            KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Down => self.move_cursor(1),
+            KeyCode::Up => {
+                let step = if self.panels[self.active].provider.source() == Source::Dashboard {
+                    self.hit.dash_cols.max(1) as isize
+                } else {
+                    1
+                };
+                self.move_cursor(-step);
+            }
+            KeyCode::Down => {
+                let step = if self.panels[self.active].provider.source() == Source::Dashboard {
+                    self.hit.dash_cols.max(1) as isize
+                } else {
+                    1
+                };
+                self.move_cursor(step);
+            }
             KeyCode::PageUp => self.move_cursor(-20),
             KeyCode::PageDown => self.move_cursor(20),
             KeyCode::Left if ctrl => self.cmdline_move_word_left(),
             KeyCode::Right if ctrl => self.cmdline_move_word_right(),
-            KeyCode::Left => self.cmdline_move_left(),
-            KeyCode::Right => self.cmdline_move_right(),
+            KeyCode::Left => {
+                if self.panels[self.active].provider.source() == Source::Dashboard
+                    && self.cmdline.is_empty()
+                    && self.prompt.is_none()
+                {
+                    self.move_cursor(-1);
+                } else {
+                    self.cmdline_move_left();
+                }
+            }
+            KeyCode::Right => {
+                if self.panels[self.active].provider.source() == Source::Dashboard
+                    && self.cmdline.is_empty()
+                    && self.prompt.is_none()
+                {
+                    self.move_cursor(1);
+                } else {
+                    self.cmdline_move_right();
+                }
+            }
             KeyCode::Delete => self.cmdline_delete(),
             KeyCode::Home => {
                 if !self.cmdline.is_empty() || self.prompt.is_some() {
@@ -351,6 +433,11 @@ impl App {
                 {
                     p.provider.resolve_approval(false, false);
                     self.verdict(format!("Denied: {summary}"), false);
+                } else if idle
+                    && p.provider.source() == Source::Dashboard
+                    && self.dash_return.is_some()
+                {
+                    self.toggle_dashboard();
                 } else {
                     self.cancel_prompt();
                 }

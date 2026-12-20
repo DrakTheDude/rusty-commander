@@ -4129,3 +4129,83 @@ fn bench_workbench_board_sort_export_and_batch_filter() {
         .unwrap_err();
     assert!(err.to_string().contains("No chat models"));
 }
+
+#[test]
+fn dashboard_grid_renders_navigates_and_opens_target_panels() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf(), no_config()).unwrap();
+
+    let click = |column, row| ratatui::crossterm::event::MouseEvent {
+        kind: ratatui::crossterm::event::MouseEventKind::Down(
+            ratatui::crossterm::event::MouseButton::Left,
+        ),
+        column,
+        row,
+        modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+    };
+
+    // Render once so top-bar [Dash] hitbox is populated, then click [Dash].
+    let _ = draw(&mut app);
+    let dash_btn = app.hit.dash_button;
+    assert!(dash_btn.width > 0);
+    app.handle_mouse(click(dash_btn.x, dash_btn.y));
+    assert_eq!(app.panels[0].provider.source(), Source::Dashboard);
+    assert_eq!(app.layout, Layout::Full);
+
+    // Grid renders all 12 cards in 3 columns on the test screen.
+    let screen = draw(&mut app);
+    assert!(screen.contains("Performance"), "{screen}");
+    assert!(screen.contains("Processes"), "{screen}");
+    assert!(screen.contains("System Status"), "{screen}");
+    assert_eq!(app.hit.dash_cols, 3);
+    assert_eq!(app.hit.dash_cards.len(), 12);
+
+    // Right moves across columns, Down moves by dash_cols (row 0 -> row 1).
+    assert_eq!(app.panels[0].cursor, 0);
+    app.handle_key(key(KeyCode::Right));
+    assert_eq!(app.panels[0].cursor, 1);
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.panels[0].cursor, 4); // Kubernetes (row 1, col 1)
+
+    // Clicking card 1 (Processes) once selects it; clicking again opens Processes & restores Split.
+    let proc_card = app.hit.dash_cards[1];
+    app.handle_mouse(click(proc_card.x + 1, proc_card.y + 1));
+    assert_eq!(app.panels[0].cursor, 1);
+    assert_eq!(app.panels[0].provider.source(), Source::Dashboard);
+    app.handle_mouse(click(proc_card.x + 1, proc_card.y + 1));
+    assert_eq!(app.panels[0].provider.source(), Source::Processes);
+    assert_eq!(app.layout, Layout::Split);
+
+    // Esc from Dashboard returns to the previous panel and layout.
+    app.toggle_dashboard();
+    assert_eq!(app.panels[0].provider.source(), Source::Dashboard);
+    assert_eq!(app.layout, Layout::Full);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.panels[0].provider.source(), Source::Processes);
+    assert_eq!(app.layout, Layout::Split);
+}
+
+#[test]
+fn settings_cycles_startup_view_between_dashboard_and_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf(), no_config()).unwrap();
+    assert_eq!(app.config.startup_view, crate::config::StartupView::Dashboard);
+    app.change_setting(crate::settings::Setting::StartupView, 1);
+    assert_eq!(app.config.startup_view, crate::config::StartupView::Files);
+    app.change_setting(crate::settings::Setting::StartupView, 1);
+    assert_eq!(app.config.startup_view, crate::config::StartupView::Dashboard);
+}
+
+#[test]
+fn dashboard_ascii_mode_emits_pure_ascii() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf(), no_config()).unwrap();
+    app.set_display_override(crate::config::DisplayMode::Ascii);
+    app.toggle_dashboard();
+    let screen = draw(&mut app);
+    assert!(screen.contains("Performance"), "{screen}");
+    assert!(
+        screen.chars().all(|c| c == '\n' || c.is_ascii()),
+        "non-ASCII character leaked into ASCII Dashboard render: {screen}"
+    );
+}

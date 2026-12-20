@@ -62,6 +62,25 @@ pub enum Headline {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum StartupView {
+    #[default]
+    Dashboard,
+    Files,
+}
+
+impl StartupView {
+    pub const ALL: [StartupView; 2] = [StartupView::Dashboard, StartupView::Files];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StartupView::Dashboard => "dashboard (2.0 grid)",
+            StartupView::Files => "files (dual panel)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LayoutPref {
     #[default]
     Split,
@@ -237,6 +256,9 @@ pub struct Config {
     /// Optional Vim navigation keys (`j/k/h/l/g/G/`) when the command line is empty.
     pub vim_keys: bool,
     pub layout: LayoutPref,
+    /// Starting workspace when Restore session is off (or on first launch).
+    #[serde(default)]
+    pub startup_view: StartupView,
     /// Reopen last panels, folders, active side, and layout on startup.
     #[serde(default = "default_true")]
     pub restore_session: bool,
@@ -276,6 +298,7 @@ impl Default for Config {
             file_sort: FileSort::Name,
             vim_keys: false,
             layout: LayoutPref::Split,
+            startup_view: StartupView::Dashboard,
             restore_session: true,
             refresh: Refresh::Normal,
             show_hidden: true,

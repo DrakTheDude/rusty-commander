@@ -81,6 +81,12 @@ impl App {
         let top_bar_safe = self.popup.is_none()
             || matches!(self.popup, Some(Popup::Settings(_)))
             || is_status_popup;
+        if self.hit.dash_button.contains(at) && top_bar_safe {
+            self.armed = None;
+            self.popup = None;
+            self.toggle_dashboard();
+            return;
+        }
         if self.hit.settings_button.contains(at) && top_bar_safe {
             self.armed = None;
             if matches!(self.popup, Some(Popup::Settings(_))) {
@@ -192,6 +198,25 @@ impl App {
             }
             if self.panels[side].provider.source() == Source::Agent {
                 self.last_click = None;
+                return;
+            }
+            if self.panels[side].provider.source() == Source::Dashboard {
+                let clicked = self.hit.dash_cards.iter().position(|r| r.contains(at));
+                if let Some(idx) = clicked {
+                    let already = self.panels[side].cursor == idx;
+                    self.panels[side].cursor = idx;
+                    let double = self.last_click.is_some_and(|(t, s, i)| {
+                        s == side && i == idx && t.elapsed() < DOUBLE_CLICK
+                    });
+                    if already || double {
+                        self.last_click = None;
+                        self.activate_cursor();
+                    } else {
+                        self.last_click = Some((Instant::now(), side, idx));
+                    }
+                } else {
+                    self.last_click = None;
+                }
                 return;
             }
             // Row 0 of the table area is the header.

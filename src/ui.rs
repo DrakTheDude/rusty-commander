@@ -44,12 +44,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(f.area());
 
-    (app.hit.settings_button, app.hit.badges, app.hit.close) = draw_menu(f, menu, app);
+    (
+        app.hit.settings_button,
+        app.hit.badges,
+        app.hit.close,
+        app.hit.dash_button,
+    ) = draw_menu(f, menu, app);
     if theme.rich {
         apply_menu_gradient(f.buffer_mut(), menu, &theme);
     }
     app.hit.lists = [None, None];
     app.hit.chat_max_scroll = 0;
+    app.hit.dash_cards.clear();
+    app.hit.dash_cols = 1;
 
     let active = app.active;
     let llm_offline: Option<String> = match app.probe.get().llm {
@@ -79,6 +86,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             for (side, area) in [(0, l), (1, r)] {
                 let is_active = side == active;
                 let mut chat_max = 0usize;
+                let mut dash_hit = None;
                 app.hit.lists[side] = Some(draw_panel(
                     f,
                     area,
@@ -89,9 +97,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     take_marks(side),
                     &theme,
                     &mut chat_max,
+                    if is_active { Some(&mut dash_hit) } else { None },
                 ));
                 if is_active {
                     app.hit.chat_max_scroll = chat_max;
+                    if let Some((cards, cols)) = dash_hit {
+                        app.hit.dash_cards = cards;
+                        app.hit.dash_cols = cols;
+                    }
                 }
             }
         }
@@ -106,6 +119,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             .areas(body);
             let (panel_area, detail_area) = if active == 0 { (a, b) } else { (b, a) };
             let mut chat_max = 0usize;
+            let mut dash_hit = None;
             app.hit.lists[active] = Some(draw_panel(
                 f,
                 panel_area,
@@ -116,8 +130,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 take_marks(active),
                 &theme,
                 &mut chat_max,
+                Some(&mut dash_hit),
             ));
             app.hit.chat_max_scroll = chat_max;
+            if let Some((cards, cols)) = dash_hit {
+                app.hit.dash_cards = cards;
+                app.hit.dash_cols = cols;
+            }
             draw_details(f, detail_area, &app.panels[active], &theme);
         }
         Mode::Full => {
@@ -136,6 +155,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     take_marks(active),
                     &theme,
                     &mut chat_max,
+                    None,
                 ));
                 app.hit.chat_max_scroll = chat_max;
                 if let Some(d) = app.panels[active].provider.agent_detail() {
@@ -143,6 +163,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 }
             } else {
                 let mut chat_max = 0usize;
+                let mut dash_hit = None;
                 app.hit.lists[active] = Some(draw_panel(
                     f,
                     body,
@@ -153,8 +174,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     take_marks(active),
                     &theme,
                     &mut chat_max,
+                    Some(&mut dash_hit),
                 ));
                 app.hit.chat_max_scroll = chat_max;
+                if let Some((cards, cols)) = dash_hit {
+                    app.hit.dash_cards = cards;
+                    app.hit.dash_cols = cols;
+                }
             }
         }
     }
@@ -558,8 +584,8 @@ fn sanitize_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
-/// Returns where the Settings button, the Status button, and × landed, for mouse hits.
-fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
+/// Returns where the Settings button, the Status button, ×, and `[Dash]` landed, for mouse hits.
+fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect, Rect) {
     let t = &app.theme;
     let side = |i: usize| app.panels[i].provider.source().label();
     let ptr = if t.ascii { ">" } else { "▸" };
@@ -577,7 +603,11 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
         Mode::Split => String::new(),
         m => format!("[{}]", m.label()),
     };
-    let left = format!("  {l_lbl}   {r_lbl}");
+    let left = if app.layout == Mode::Full && app.panels[app.active].provider.source() == Source::Dashboard {
+        format!("  {ptr} Dashboard")
+    } else {
+        format!("  {l_lbl}   {r_lbl}")
+    };
     // Compact Status button right beside ≡ Settings: shows aggregate subsystem health on the
     // same cohesive chip style in both Rusty and Classic, and opens the full System Status popup.
     let caps = app.probe.get();
@@ -633,14 +663,20 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
         Span::styled(status_tail, status_base),
     ];
     let status_w: usize = status_spans.iter().map(|s| s.content.chars().count()).sum();
-    // ≡, not ⚙: ⚙ is missing from common terminal fonts (Cascadia shows a faint dot).
+    let dash_active = app.panels[app.active].provider.source() == Source::Dashboard;
+    let dash_btn = if t.ascii || t.limited_font {
+        " Dash "
+    } else {
+        " ⊞ Dash "
+    };
+    let dw = dash_btn.chars().count();
     let button = if t.ascii { " = Settings " } else { " ≡ Settings " };
     let clock = chrono::Local::now().format(" %H:%M ").to_string();
     let bw = button.chars().count();
     // × closes the app (as Ctrl+Q). `×` is Latin-1: every terminal font has it.
     let close = if t.ascii { " x " } else { " × " };
     let cw = close.chars().count();
-    let right = status_w + 1 + bw + clock.len() + cw;
+    let right = status_w + 1 + dw + 1 + bw + clock.len() + cw;
     let avail_left = (area.width as usize).saturating_sub(right);
     let left = if left.chars().count() > avail_left {
         if avail_left <= 1 {
@@ -681,6 +717,15 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     spans.extend(status_spans);
     spans.push(Span::styled(" ", t.menu_bar));
     spans.push(Span::styled(
+        dash_btn,
+        if dash_active {
+            t.title_active
+        } else {
+            t.key_label
+        },
+    ));
+    spans.push(Span::styled(" ", t.menu_bar));
+    spans.push(Span::styled(
         button,
         if open { t.title_active } else { t.key_label },
     ));
@@ -693,10 +738,12 @@ fn draw_menu(f: &mut Frame, area: Rect, app: &App) -> (Rect, Rect, Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)).style(t.menu_bar), area);
     let x = area.x + total_w.saturating_sub(right) as u16;
     let status_at = Rect::new(x, area.y, status_w as u16, 1).intersection(area);
-    let button_at = Rect::new(x + (status_w + 1) as u16, area.y, bw as u16, 1).intersection(area);
-    let close_x = x + (status_w + 1 + bw + clock.len()) as u16;
+    let dash_x = x + (status_w + 1) as u16;
+    let dash_at = Rect::new(dash_x, area.y, dw as u16, 1).intersection(area);
+    let button_at = Rect::new(dash_x + (dw + 1) as u16, area.y, bw as u16, 1).intersection(area);
+    let close_x = dash_x + (dw + 1 + bw + clock.len()) as u16;
     let close_at = Rect::new(close_x, area.y, cw as u16, 1).intersection(area);
-    (button_at, status_at, close_at)
+    (button_at, status_at, close_at, dash_at)
 }
 
 fn item_style(kind: ItemKind, t: &Theme) -> Style {
@@ -749,6 +796,284 @@ fn bordered<'a>(t: &Theme, active: bool) -> Block<'a> {
     }
 }
 
+fn dash_tone_style(tone: crate::provider::dashboard::DashTone, t: &Theme) -> Style {
+    use crate::provider::dashboard::DashTone;
+    match tone {
+        DashTone::Normal => t.panel,
+        DashTone::Ok => t.ok,
+        DashTone::Warn => t.warn,
+        DashTone::Bad => t.bad,
+        DashTone::Dim => t.dim,
+        DashTone::Accent => t.header.add_modifier(Modifier::BOLD),
+    }
+}
+
+/// Render the 2.0 Dashboard card grid inside `area`. Returns `(card_hitboxes, cols)`.
+fn draw_dashboard_grid(
+    f: &mut Frame,
+    area: Rect,
+    cards: &[crate::provider::dashboard::DashCard],
+    shown: &[usize],
+    cursor: usize,
+    panel_active: bool,
+    t: &Theme,
+) -> (Vec<Rect>, usize) {
+    let mut hit = vec![Rect::ZERO; cards.len()];
+    let cols = if area.width >= 104 {
+        4
+    } else if area.width >= 66 {
+        3
+    } else if area.width >= 38 {
+        2
+    } else {
+        1
+    };
+    if shown.is_empty() || area.width < 12 || area.height < 4 {
+        if shown.is_empty() {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "No cards match the filter (Esc clears)",
+                    t.dim,
+                ))
+                .centered(),
+                area,
+            );
+        }
+        return (hit, cols);
+    }
+
+    let cols = cols.min(shown.len()).max(1);
+    let total_rows = shown.len().div_ceil(cols);
+    let card_h = (area.height / total_rows as u16).clamp(4, 10);
+    let vis_rows = (area.height / card_h).max(1) as usize;
+    let cursor_pos = shown.iter().position(|&i| i == cursor).unwrap_or(0);
+    let cursor_row = cursor_pos / cols;
+    let start_row = if cursor_row >= vis_rows {
+        (cursor_row + 1 - vis_rows).min(total_rows.saturating_sub(vis_rows))
+    } else {
+        0
+    };
+    let end_row = (start_row + vis_rows).min(total_rows);
+
+    let col_constraints = vec![Constraint::Ratio(1, cols as u32); cols];
+    for (vis_r, r) in (start_row..end_row).enumerate() {
+        let y = area.y + (vis_r as u16) * card_h;
+        let h = card_h.min(area.bottom().saturating_sub(y));
+        if h < 3 {
+            break;
+        }
+        let row_rect = Rect::new(area.x, y, area.width, h);
+        let col_rects = Layout::horizontal(col_constraints.clone()).split(row_rect);
+        for c in 0..cols {
+            let pos = r * cols + c;
+            let Some(&card_idx) = shown.get(pos) else {
+                continue;
+            };
+            let card = &cards[card_idx];
+            let cell = col_rects[c];
+            hit[card_idx] = cell;
+
+            let selected = panel_active && card_idx == cursor;
+            let title_str = if t.ascii || t.limited_font {
+                t.safe_text(card.title)
+            } else {
+                card.title.to_string()
+            };
+            let title_style = if selected {
+                t.title_active.add_modifier(Modifier::BOLD)
+            } else if !card.available {
+                t.dim
+            } else {
+                t.header.add_modifier(Modifier::BOLD)
+            };
+            let block = bordered(t, selected)
+                .title(Line::from(format!(" {title_str} ")).centered().style(title_style))
+                .style(if selected { t.cursor } else { t.panel })
+                .border_style(if selected {
+                    t.border_active
+                } else if !card.available {
+                    t.dim
+                } else {
+                    t.border
+                });
+            let raw_inner = block.inner(cell);
+            f.render_widget(block, cell);
+            if raw_inner.width < 4 || raw_inner.height == 0 {
+                continue;
+            }
+            let inner = if raw_inner.width >= 8 {
+                Rect::new(
+                    raw_inner.x + 1,
+                    raw_inner.y,
+                    raw_inner.width - 2,
+                    raw_inner.height,
+                )
+            } else {
+                raw_inner
+            };
+
+            let badge_str = if t.ascii || t.limited_font {
+                t.safe_text(&card.badge)
+            } else {
+                card.badge.clone()
+            };
+            let badge_style = if selected {
+                t.title_active.add_modifier(Modifier::BOLD)
+            } else {
+                dash_tone_style(card.badge_tone, t).add_modifier(Modifier::BOLD)
+            };
+            let page_dots = match card.page {
+                Some((idx, total)) if total > 1 => {
+                    let (on, off) = if t.ascii || t.limited_font {
+                        ('*', '.')
+                    } else {
+                        ('●', '○')
+                    };
+                    let dots: String = (0..total)
+                        .map(|i| if i == idx { on } else { off })
+                        .collect();
+                    Some(dots)
+                }
+                _ => None,
+            };
+
+            let h = inner.height as usize;
+            let w = inner.width as usize;
+            let hair_ch = if t.ascii { "-" } else { "─" };
+            let hairline = Line::styled(
+                hair_ch.repeat(w),
+                if selected { t.border_active } else { t.border },
+            );
+            let clip = |text: &str| -> String {
+                let s = if t.ascii || t.limited_font {
+                    t.safe_text(text)
+                } else {
+                    text.to_string()
+                };
+                if s.chars().count() > w && w > 1 {
+                    s.chars().take(w - 1).chain(['…']).collect()
+                } else {
+                    s.chars().take(w).collect()
+                }
+            };
+            let make_meter = |frac: f64| -> Line<'static> {
+                let pct_lbl = format!(" {:>3.0}%", frac * 100.0);
+                let bar_w = w.saturating_sub(pct_lbl.len()).min(18);
+                let fill = ((frac.clamp(0.0, 1.0) * bar_w as f64).round() as usize).min(bar_w);
+                let empty = bar_w.saturating_sub(fill);
+                let (fc, ec) = if t.ascii { ("#", ".") } else { ("█", "░") };
+                let bar_style = if selected {
+                    t.title_active
+                } else if frac >= 0.90 {
+                    t.bad
+                } else if frac >= 0.70 {
+                    t.warn
+                } else {
+                    t.ok
+                };
+                Line::from(vec![
+                    Span::styled(fc.repeat(fill), bar_style),
+                    Span::styled(ec.repeat(empty), if selected { t.cursor } else { t.dim }),
+                    Span::styled(pct_lbl, if selected { t.cursor } else { t.dim }),
+                ])
+                .centered()
+            };
+            let footer_line = {
+                let mut fspans = vec![Span::styled(badge_str, badge_style)];
+                if let Some(dots) = page_dots {
+                    fspans.push(Span::styled(" · ", if selected { t.cursor } else { t.dim }));
+                    fspans.push(Span::styled(
+                        dots,
+                        if selected { t.title_active } else { t.dim },
+                    ));
+                }
+                Line::from(fspans).centered()
+            };
+
+            let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+            if h >= 6 {
+                // Header metric -> hairline -> body (+ optional meter) -> hairline -> centered footer.
+                if let Some((text, tone)) = card.lines.first() {
+                    lines.push(
+                        Line::styled(
+                            clip(text),
+                            if selected {
+                                t.cursor.add_modifier(Modifier::BOLD)
+                            } else {
+                                dash_tone_style(*tone, t)
+                            },
+                        )
+                        .centered(),
+                    );
+                }
+                lines.push(hairline.clone());
+                let mid_slots = h.saturating_sub(4);
+                let text_slots = if card.meter.is_some() && mid_slots >= 2 {
+                    mid_slots - 1
+                } else {
+                    mid_slots
+                };
+                for (text, tone) in card.lines.iter().skip(1).take(text_slots) {
+                    lines.push(
+                        Line::styled(
+                            clip(text),
+                            if selected {
+                                t.cursor
+                            } else {
+                                dash_tone_style(*tone, t)
+                            },
+                        )
+                        .centered(),
+                    );
+                }
+                if let Some(frac) = card.meter
+                    && mid_slots >= 1
+                    && w >= 10
+                {
+                    lines.push(make_meter(frac));
+                }
+                while lines.len() < h.saturating_sub(2) {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(hairline);
+                lines.push(footer_line);
+            } else {
+                let body_slots = h.saturating_sub(1);
+                let text_slots = if card.meter.is_some() && body_slots >= 2 {
+                    body_slots - 1
+                } else {
+                    body_slots
+                };
+                for (text, tone) in card.lines.iter().take(text_slots) {
+                    lines.push(
+                        Line::styled(
+                            clip(text),
+                            if selected {
+                                t.cursor
+                            } else {
+                                dash_tone_style(*tone, t)
+                            },
+                        )
+                        .centered(),
+                    );
+                }
+                if let Some(frac) = card.meter
+                    && body_slots >= 2
+                    && w >= 10
+                {
+                    lines.push(make_meter(frac));
+                }
+                while lines.len() < h.saturating_sub(1) {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(footer_line);
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+    }
+    (hit, cols)
+}
+
 fn frame(t: &Theme, title: String, active: bool) -> Block<'static> {
     let shown = if t.ascii || t.limited_font {
         t.safe_text(&title)
@@ -787,6 +1112,7 @@ fn draw_panel(
     marks: RowMarks,
     t: &Theme,
     chat_max_scroll: &mut usize,
+    dash_out: Option<&mut Option<(Vec<Rect>, usize)>>,
 ) -> Rect {
     let armed = marks.armed;
     let p = &panel.provider;
@@ -811,6 +1137,27 @@ fn draw_panel(
         Constraint::Length(1),
     ])
     .areas(inner);
+
+    if let Some(cards) = p.dashboard_cards() {
+        let hit = draw_dashboard_grid(f, list, cards, &shown, panel.cursor, active, t);
+        if let Some(out) = dash_out {
+            *out = Some(hit);
+        }
+        let rule_ch = if t.ascii { "-" } else { "─" };
+        f.render_widget(
+            Paragraph::new(rule_ch.repeat(rule.width as usize)).style(if active {
+                t.border_active
+            } else {
+                t.border
+            }),
+            rule,
+        );
+        f.render_widget(
+            Paragraph::new(Line::raw(p.status(panel.cursor)).centered()).style(t.panel),
+            status,
+        );
+        return list;
+    }
 
     if let Some(chat) = p.chat_view() {
         let detail = if full_screen { p.agent_detail() } else { None };

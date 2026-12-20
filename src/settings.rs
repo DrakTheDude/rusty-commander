@@ -4,7 +4,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{App, Layout, Popup};
-use crate::config::{DisplayMode, FileSort, Headline, LayoutPref, Refresh, UiStyle};
+use crate::config::{DisplayMode, FileSort, Headline, LayoutPref, Refresh, StartupView, UiStyle};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub enum Setting {
     UiStyle,
     FileSort,
     VimKeys,
+    StartupView,
     Layout,
     RestoreSession,
     Refresh,
@@ -29,13 +30,14 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 17] = [
+    pub const ALL: [Setting; 18] = [
         Setting::Editor,
         Setting::Skin,
         Setting::Display,
         Setting::UiStyle,
         Setting::FileSort,
         Setting::VimKeys,
+        Setting::StartupView,
         Setting::Layout,
         Setting::RestoreSession,
         Setting::Refresh,
@@ -64,6 +66,7 @@ impl Setting {
             Setting::UiStyle => "UI style",
             Setting::FileSort => "File sort",
             Setting::VimKeys => "Vim navigation",
+            Setting::StartupView => "Startup view",
             Setting::Layout => "Layout at start",
             Setting::RestoreSession => "Restore session",
             Setting::Refresh => "Auto-refresh",
@@ -92,6 +95,9 @@ impl Setting {
             }
             Setting::FileSort => "Files panel order: name, size, modified, or extension (also Alt+S)",
             Setting::VimKeys => "on: j/k/h/l/g/G and / navigate panels when command line is empty",
+            Setting::StartupView => {
+                "first launch / when Restore session is off: 2.0 Dashboard grid or dual Files"
+            }
             Setting::Layout => "starting layout when Restore session is off (F9 changes live)",
             Setting::RestoreSession => {
                 "on: reopen last panels, folders, active side & layout on start"
@@ -180,6 +186,7 @@ impl App {
             }
             Setting::FileSort => c.file_sort.label().to_string(),
             Setting::VimKeys => on_off(c.vim_keys),
+            Setting::StartupView => c.startup_view.label().to_string(),
             Setting::Layout => layout_from(c.layout).label().to_string(),
             Setting::RestoreSession => on_off(c.restore_session),
             Setting::Refresh => c.refresh.label().to_string(),
@@ -260,6 +267,9 @@ impl App {
             Setting::UiStyle => c.ui_style = cycle(&UiStyle::ALL, c.ui_style, dir),
             Setting::FileSort => c.file_sort = cycle(&FileSort::ALL, c.file_sort, dir),
             Setting::VimKeys => c.vim_keys = !c.vim_keys,
+            Setting::StartupView => {
+                c.startup_view = cycle(&StartupView::ALL, c.startup_view, dir);
+            }
             Setting::Layout => {
                 use LayoutPref::*;
                 c.layout = cycle(&[Split, Detail, Full], c.layout, dir);

@@ -23,12 +23,13 @@ Manage **files & archives, durable background jobs, systemd services, Docker con
 
 ---
 
-## The 11 Panels (`F2 Source`)
+## The 12 Panels (`F2 Source` & `⊞ Dash`)
 
-Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar adapts per panel and per selected item:
+Start on the **2.0 Dashboard** (`Startup view: dashboard`) or toggle it anytime via the top-bar **`⊞ Dash`** button / `F2 → Dashboard`. Each panel hosts any provider (listed alphabetically in `F2`), and the F-key bar adapts per panel and per selected item:
 
 | Panel | What it shows | Key actions |
 |---|---|---|
+| **Dashboard** | Responsive 12-card live overview of all 11 panels + System Status, with rotating CPU/GPU/RAM/LLM/Network metrics, mini meters, and alert badges | `Arrows`/`Tab`/click select, `Enter`/click open panel, `F5` Refresh, `Esc`/`⊞ Dash` return |
 | **Agent** | Local/HTTPS LLM chat (`Rusty`), rendered Markdown tables & syntax diffs, `F9` telemetry & Full Bench Workbench | `Enter` send / open gate, `F4` New, `F5` Model, `F6` Board / Gate, `F7` Bench, `F8`/`Ctrl+C` Stop, `Ctrl+K` Compact, `Ctrl+Y` Copy |
 | **Applications** | Installed `.desktop` launchers (Linux) or `.app` bundles (macOS) | `Enter`/`F5` Run, `F4` Edit user copy, `F8` Uninstall |
 | **Containers** | Docker containers grouped by Compose project plus `images/` & `volumes/` folders with live `docker stats` | `Enter` open project/folder/logs, `F4` Shell or Compose edit, `F5` Start, `F6` Restart, `F7` Stop / Prune, `F8` Remove |

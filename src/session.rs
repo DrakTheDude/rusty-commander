@@ -44,6 +44,7 @@ pub fn default_path() -> PathBuf {
 
 pub fn source_to_key(src: Source) -> &'static str {
     match src {
+        Source::Dashboard => "dashboard",
         Source::Files => "files",
         Source::Jobs => "jobs",
         Source::Network => "network",
@@ -60,6 +61,7 @@ pub fn source_to_key(src: Source) -> &'static str {
 
 pub fn source_from_key(raw: &str) -> Option<Source> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "dashboard" | "dash" => Some(Source::Dashboard),
         "files" => Some(Source::Files),
         "jobs" => Some(Source::Jobs),
         "network" => Some(Source::Network),

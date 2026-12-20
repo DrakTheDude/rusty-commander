@@ -3,6 +3,15 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.0] - 2026-12-20
+
+### Added
+- **2.0 Mission Control Dashboard (`Source::Dashboard` & Top-Bar `⊞ Dash`):**
+  - **Responsive 12-Card Grid:** Displays all 11 operational panels (`Performance`, `Processes`, `Services`, `Containers`, `Kubernetes`, `Network`, `Files`, `Jobs`, `Agent & Bench`, `Search`, `Applications`) plus `System Status` in a 4×3 (collapsing to 3/2/1-column) layout with centered headers, hairline dividers, and centered status/page footers.
+  - **Async Non-Blocking Snapshot Collector:** Dedicated background thread polls fast `/proc`/GPU/disk/network metrics (~1.5s) and capability-gated `systemctl`/`docker`/`kubectl`/`.desktop` probes (~6s, or immediate on `F5`) without ever stalling the UI.
+  - **Rotating Live Metrics & Mini Meters:** Cards cycle automatically every ~3s (`Performance` rotates `CPU` → `GPU` → `RAM`, `Agent & Bench` rotates model → top bench score, `Network` rotates throughput → ports, `Files` rotates disk free → bookmarks) with `●○○` page dots, threshold-colored utilization bars, and alert badges (`1!`, `2 up`, `1 RUN`, `ONLINE`).
+  - **Direct Navigation & Settings:** Navigate cards with arrows/`Tab`/Vim `hjkl` or mouse click; `Enter` or clicking an active card jumps directly into that panel (`Esc` or `⊞ Dash` returns). Added `Startup view` (`dashboard` / `files`) in Settings (`Ctrl+S`).
+
 ## [1.15.0] - 2026-12-20
 
 ### Added

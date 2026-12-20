@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod apps;
 pub mod containers;
+pub mod dashboard;
 pub mod files;
 pub mod find;
 pub mod jobs_panel;
@@ -28,6 +29,7 @@ pub const LISTING_CAP: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    Dashboard,
     Files,
     Jobs,
     Network,
@@ -43,10 +45,11 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 11] = [
+    pub const ALL: [Source; 12] = [
         Source::Agent,
         Source::Apps,
         Source::Containers,
+        Source::Dashboard,
         Source::Files,
         Source::Jobs,
         Source::Kubernetes,
@@ -69,6 +72,7 @@ impl Source {
 
     pub fn label(self) -> &'static str {
         match self {
+            Source::Dashboard => "Dashboard",
             Source::Files => "Files",
             Source::Jobs => "Jobs",
             Source::Network => "Network",
@@ -343,6 +347,20 @@ pub trait Provider {
     /// Chat surface view for `Source::Agent` panels.
     fn chat_view(&self) -> Option<crate::provider::agent::ChatView<'_>> {
         None
+    }
+
+    /// Dashboard summary cards for `Source::Dashboard` panels.
+    fn dashboard_cards(&self) -> Option<&[dashboard::DashCard]> {
+        None
+    }
+
+    /// Sync live app/session state into a `Source::Dashboard` provider.
+    fn sync_dashboard(
+        &mut self,
+        _caps: &crate::caps::Caps,
+        _config: &crate::config::Config,
+        _live: &dashboard::DashLiveState,
+    ) {
     }
 
     /// Rich telemetry, GPU/context gauges, live speed graph, and `F7 Bench` results for `F9` Detail.

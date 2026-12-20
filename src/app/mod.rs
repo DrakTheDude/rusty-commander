@@ -24,6 +24,7 @@ use crate::jobs::{Jobs, Landed};
 use crate::provider::agent::AgentProvider;
 use crate::provider::apps::AppsProvider;
 use crate::provider::containers::ContainersProvider;
+use crate::provider::dashboard::DashboardProvider;
 use crate::provider::files::FilesProvider;
 use crate::provider::find::FindProvider;
 use crate::provider::jobs_panel::JobsProvider;
@@ -88,6 +89,8 @@ pub struct PendingPrompt {
 #[derive(Default)]
 pub struct Hit {
     pub settings_button: Rect,
+    /// `[Dash]` button in the top bar; a click toggles the 2.0 Dashboard grid.
+    pub dash_button: Rect,
     /// sudo / systemd / docker badges; a click explains them.
     pub badges: Rect,
     /// The setting rows of the open Settings popup, one per line.
@@ -104,6 +107,10 @@ pub struct Hit {
     pub chat_max_scroll: usize,
     /// The table area of each panel (header row included), when on screen.
     pub lists: [Option<Rect>; 2],
+    /// Card hitboxes when the active panel is `Source::Dashboard`.
+    pub dash_cards: Vec<Rect>,
+    /// Number of columns in the rendered Dashboard grid (for ↑/↓ navigation).
+    pub dash_cols: usize,
     pub keybar: Rect,
     pub key_cell: u16,
 }
@@ -195,6 +202,8 @@ pub struct App {
     pub host: String,
     /// Stashed Agent provider so switching a panel away via F2 and back preserves the chat.
     saved_agent: Option<Box<dyn Provider>>,
+    /// Previous (source, layout) before opening Dashboard via `[Dash]` / `F2`, for `Esc` return.
+    dash_return: Option<(Source, Layout)>,
     /// Last Search specification used in this session (reused to preserve mode/flags on Ctrl+F).
     last_search: Option<crate::provider::find::SearchSpec>,
     /// Micro-transition clocks (zero idle CPU: only active for ~130 ms on focus/modal changes).
@@ -267,6 +276,7 @@ impl App {
             quit_armed: false,
             host: crate::ticker::hostname(),
             saved_agent: None,
+            dash_return: None,
             last_search: None,
             focus_anim: None,
             popup_anim: None,
@@ -274,8 +284,17 @@ impl App {
             last_popup_seen: false,
         };
         app.apply_config();
-        if let Some(sf) = app.session_file.clone() {
-            app.restore_session_from(&sf);
+        let restored = if let Some(sf) = app.session_file.clone() {
+            app.restore_session_from(&sf)
+        } else {
+            false
+        };
+        if !cfg!(test)
+            && !restored
+            && app.config.startup_view == crate::config::StartupView::Dashboard
+            && app.switch_source(app.active, Source::Dashboard).is_ok()
+        {
+            app.layout = Layout::Full;
         }
         if let Some(why) = broken {
             app.message_error(format!("Settings: {why}. Using defaults; not saving."));
@@ -1548,9 +1567,15 @@ impl App {
                     .interval(p.provider.refresh_every())
                     .is_some_and(|every| p.last_refresh.elapsed() >= every);
             if visible && due {
+                if self.panels[side].provider.source() == Source::Dashboard {
+                    let last_dir = self.panels[side].last_dir.clone();
+                    let live = self.dash_live_state_for_dir(&last_dir);
+                    let caps = self.probe.get();
+                    self.panels[side].provider.sync_dashboard(&caps, &self.config, &live);
+                }
                 // A background refresh that fails stays quiet: the next one may work, and an
                 // error popping up while you type is worse than a stale row for two seconds.
-                let _ = p.refresh();
+                let _ = self.panels[side].refresh();
             }
         }
         if let Some(saved) = &mut self.saved_agent {
@@ -1659,7 +1684,14 @@ impl App {
         if let Some(d) = panel.provider.current_dir() {
             panel.last_dir = d.to_path_buf();
         }
+        let last_dir = panel.last_dir.clone();
         let provider: Box<dyn Provider> = match src {
+            Source::Dashboard => {
+                let mut d = DashboardProvider::new(&self.host);
+                let live = self.dash_live_state_for_dir(&last_dir);
+                d.sync_dashboard(&self.probe.get(), &self.config, &live);
+                Box::new(d)
+            }
             Source::Files => Box::new(FilesProvider::new(panel.last_dir.clone())?),
             Source::Jobs => Box::new(JobsProvider::with_dir(self.durable.dir().to_path_buf())?),
             Source::Network => Box::new(NetworkProvider::new(self.shares_file.clone())?),
@@ -1675,6 +1707,7 @@ impl App {
                 .unwrap_or_else(|| Box::new(AgentProvider::new(&self.config))),
             Source::Find => Box::new(FindProvider::empty(panel.last_dir.clone())),
         };
+        let panel = &mut self.panels[side];
         let mut provider = provider;
         if provider.configure(&self.config) {
             provider.refresh()?;
@@ -1688,6 +1721,48 @@ impl App {
         panel.state = TableState::default();
         panel.new_listing();
         Ok(())
+    }
+
+    fn dash_live_state_for_dir(&self, cwd: &Path) -> crate::provider::dashboard::DashLiveState {
+        let jobs = crate::durable_jobs::list_jobs(self.durable.dir());
+        let jobs_active = jobs.iter().filter(|j| j.status.is_active()).count();
+        let jobs_done = jobs.len().saturating_sub(jobs_active);
+        let jobs_running_label = jobs
+            .iter()
+            .find(|j| j.status.is_active())
+            .map(|j| format!("{} ({})", j.label, j.progress_summary()));
+        let llm_models_count = self.probe.llm_models().len();
+        let llm_top_bench = if !cfg!(test) {
+            let bench_path = crate::history::default_path().with_file_name("bench.json");
+            let mut results = crate::provider::agent::load_bench_from(&bench_path);
+            results.sort_by(|a, b| {
+                b.quality_pct()
+                    .total_cmp(&a.quality_pct())
+                    .then_with(|| {
+                        b.decode_tps
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.decode_tps.unwrap_or(0.0))
+                    })
+            });
+            results.into_iter().next().map(|r| {
+                (r.model, r.tool_passed, r.tool_total, r.decode_tps)
+            })
+        } else {
+            None
+        };
+        let last_search = self
+            .last_search
+            .as_ref()
+            .map(|s| (s.query.clone(), 0usize));
+        crate::provider::dashboard::DashLiveState {
+            cwd: cwd.to_path_buf(),
+            llm_models_count,
+            llm_top_bench,
+            jobs_active,
+            jobs_done,
+            jobs_running_label,
+            last_search,
+        }
     }
 
     /// Capture the current workspace (panels, folders, active side, layout) for session restore.
@@ -1726,12 +1801,13 @@ impl App {
 
     /// Restore panels, folders, active side, and layout from `path` when `restore_session` is on.
     /// Any vanished folder or unavailable provider falls back silently to `Files`.
-    pub fn restore_session_from(&mut self, path: &Path) {
+    /// Returns `true` if a saved session was loaded.
+    pub fn restore_session_from(&mut self, path: &Path) -> bool {
         if !self.config.restore_session {
-            return;
+            return false;
         }
         let Some(session) = crate::session::load(path) else {
-            return;
+            return false;
         };
         for (side, snap) in [(0usize, &session.left), (1usize, &session.right)] {
             let dir_ok = std::fs::metadata(&snap.last_dir).is_ok_and(|m| m.is_dir());
@@ -1762,6 +1838,50 @@ impl App {
         self.active = session.active.min(1);
         self.last_active_seen = self.active;
         self.layout = layout_from(session.layout);
+        true
+    }
+
+    /// Toggle the 2.0 Dashboard grid on the active panel (or return to the previous view).
+    pub fn toggle_dashboard(&mut self) {
+        if self.panels[self.active].provider.source() == Source::Dashboard {
+            let (prev_src, prev_layout) = self
+                .dash_return
+                .take()
+                .unwrap_or((Source::Files, layout_from(self.config.layout)));
+            let target = if prev_src == Source::Dashboard {
+                Source::Files
+            } else {
+                prev_src
+            };
+            let _ = self.switch_source(self.active, target);
+            self.layout = prev_layout;
+        } else {
+            let prev_src = self.panels[self.active].provider.source();
+            let prev_layout = self.layout;
+            if self.switch_source(self.active, Source::Dashboard).is_ok() {
+                self.dash_return = Some((prev_src, prev_layout));
+                self.layout = Layout::Full;
+            }
+        }
+    }
+
+    /// Open a panel selected from a Dashboard card; restores Split/configured layout when leaving Full.
+    pub fn open_from_dashboard(&mut self, target: Source) {
+        let was_full = self.layout == Layout::Full;
+        match self.switch_source(self.active, target) {
+            Ok(()) => {
+                self.dash_return = None;
+                if was_full {
+                    let next = layout_from(self.config.layout);
+                    self.layout = if next == Layout::Full && target != Source::Agent {
+                        Layout::Split
+                    } else {
+                        next
+                    };
+                }
+            }
+            Err(e) => self.error(e),
+        }
     }
 
     pub fn refresh_all(&mut self) {

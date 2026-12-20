@@ -52,6 +52,10 @@ fn seg(text: impl Into<String>, kind: Kind) -> Seg {
 /// Hints for the panel in front of you. Keys the F-key bar already labels are not repeated.
 pub fn hints(src: Source) -> &'static [&'static str] {
     match src {
+        Source::Dashboard => &[
+            "Arrows or Tab select a card · Enter or click opens that panel",
+            "F5 refreshes · F2 switches panel · Esc returns to previous view",
+        ],
         Source::Files => &[
             "Ctrl+F finds files below this folder",
             "Insert marks files; + marks by pattern; F5 F6 F8 take them all",
