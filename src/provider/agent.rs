@@ -2588,8 +2588,37 @@ mod tests {
         std::thread::spawn(move || {
             for attempt in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 32768];
-                    let _ = s.read(&mut buf);
+                    // Drain headers + Content-Length body so the client never sees ECONNRESET on macOS loopback.
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut req = Vec::with_capacity(65536);
+                    let mut chunk = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    while let Ok(n) = s.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none()
+                            && let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let hdrs = String::from_utf8_lossy(&req[..hdr_end]);
+                            let cl = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + cl);
+                        }
+                        if let Some(total) = expected_total
+                            && req.len() >= total
+                        {
+                            break;
+                        }
+                    }
                     let resp = if attempt == 0 {
                         let err = r#"{"error":{"message":"request (38120 tokens) exceeds the available context size (16384 tokens)"}}"#;
                         format!(
@@ -2646,13 +2675,18 @@ mod tests {
         };
         p.chat_submit("latest prompt", ctx).unwrap();
 
-        for _ in 0..100 {
+        for _ in 0..500 {
             p.poll();
             if !p.streaming() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
+        assert!(
+            !p.streaming(),
+            "timed out waiting for stream to finish: {:?}",
+            p.entries
+        );
 
         assert_eq!(p.ctx_limit, 16_384, "should adopt server's reported n_ctx");
         assert!(
