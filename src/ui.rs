@@ -227,6 +227,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 selected,
                 sort,
                 status,
+                batch_pick,
             }) => {
                 modal_area = Some(draw_bench_board(
                     f,
@@ -235,7 +236,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     *selected,
                     *sort,
                     status.as_ref(),
+                    *batch_pick,
                 ));
+            }
+            Some(Popup::Input {
+                title,
+                label,
+                hint,
+                value,
+                cursor,
+                ..
+            }) => {
+                modal_area = Some(draw_input_modal(f, title, label, hint, value, *cursor, &theme));
             }
             Some(Popup::FileView(_)) => {}
             Some(p) => {
@@ -1665,7 +1677,7 @@ fn draw_agent_body(
                 let model = entry.model.as_deref().unwrap_or("model");
                 let mut head = vec![
                     Span::styled(" ▸ ", t.border_active),
-                    Span::styled(format!("Quick Bench · {}", sanitize(model)), t.header),
+                    Span::styled(format!("Bench · {}", sanitize(model)), t.header),
                 ];
                 if let Some(meta) = &entry.meta {
                     head.push(Span::styled(format!("  [{}]", sanitize(meta)), t.dim));
@@ -1673,7 +1685,11 @@ fn draw_agent_body(
                 lines.push(Line::from(head));
                 for raw_line in entry.content.lines() {
                     let clean = crate::markdown::sanitize_multiline(raw_line);
-                    if let Some(prefix) = clean.strip_suffix(" PASS") {
+                    if clean.trim().is_empty() {
+                        lines.push(Line::raw(""));
+                    } else if clean.contains("░▒▓") && clean.contains("▓▒░") {
+                        lines.push(Line::styled(t.safe_text(&clean), t.header));
+                    } else if let Some(prefix) = clean.strip_suffix(" PASS") {
                         lines.push(Line::from(vec![
                             Span::styled(prefix.to_string(), t.panel),
                             Span::styled(" PASS", t.ok),
@@ -1688,14 +1704,46 @@ fn draw_agent_body(
                             Span::styled(prefix.to_string(), t.panel),
                             Span::styled(" running…", t.warn),
                         ]));
-                    } else if clean.trim_start().starts_with("Total") {
-                        let style = if clean.contains("ERROR") || clean.contains("CANCELLED") {
+                    } else if let Some((lbl, val)) = [
+                        "  Model  ",
+                        "  GPU    ",
+                        "  Mem    ",
+                        "  Host   ",
+                        "  Score  ",
+                        "  Speed  ",
+                        "  Clocks ",
+                        "  Time   ",
+                        "  Status ",
+                    ]
+                    .iter()
+                    .find_map(|p| clean.strip_prefix(p).map(|v| (*p, v)))
+                    {
+                        let vstyle = if lbl == "  Status "
+                            && (val.contains("ERROR") || val.contains("CANCELLED"))
+                        {
                             t.bad
+                        } else if lbl == "  Score  " {
+                            if val.contains("(100%)") {
+                                t.ok
+                            } else {
+                                t.warn
+                            }
                         } else {
-                            t.header
+                            t.panel
                         };
-                        for wl in wrap_text(&clean, width.max(12)) {
-                            lines.push(Line::styled(wl, style));
+                        let rest_w = width.saturating_sub(lbl.chars().count()).max(12);
+                        for (i, wl) in wrap_text(val, rest_w).into_iter().enumerate() {
+                            if i == 0 {
+                                lines.push(Line::from(vec![
+                                    Span::styled(lbl.to_string(), t.label),
+                                    Span::styled(wl, vstyle),
+                                ]));
+                            } else {
+                                lines.push(Line::from(vec![
+                                    Span::raw(" ".repeat(lbl.chars().count())),
+                                    Span::styled(wl, vstyle),
+                                ]));
+                            }
                         }
                     } else {
                         lines.push(Line::styled(clean, t.dim));
@@ -4238,6 +4286,68 @@ fn draw_search_dialog(
     (rows, area)
 }
 
+fn draw_input_modal(
+    f: &mut Frame,
+    title: &str,
+    label: &str,
+    hint: &str,
+    value: &str,
+    cursor: usize,
+    t: &Theme,
+) -> Rect {
+    let screen = f.area();
+    let w = screen.width.saturating_sub(4).clamp(38, 68);
+    let h = 8u16.min(screen.height.saturating_sub(2)).max(6);
+    let area = centered(screen, w, h);
+    f.render_widget(Clear, area);
+
+    let block = bordered(t, true)
+        .title(Line::from(format!(" {} ", crate::provider::sanitize(title))).centered())
+        .style(t.popup)
+        .border_style(t.popup_border);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let max_text = (inner.width as usize).saturating_sub(4).max(8);
+    let clean_label = crate::provider::sanitize(label);
+    let label_fit = fit_modal_text(&clean_label, max_text);
+    let field_w = (inner.width as usize).saturating_sub(4).max(8);
+    let chars: Vec<char> = value.chars().collect();
+    let cur = cursor.min(chars.len());
+    let scroll = cur.saturating_sub(field_w.saturating_sub(2));
+    let shown: String = chars.iter().skip(scroll).take(field_w).collect();
+    let shown_pad = format!(" {shown:<w$} ", w = field_w);
+
+    let lines = vec![
+        Line::raw(""),
+        Line::styled(format!("  {label_fit}"), t.popup_label),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(shown_pad, t.cursor),
+        ]),
+        Line::styled(
+            format!(
+                "  {}",
+                crate::provider::sanitize(hint)
+                    .chars()
+                    .take(max_text)
+                    .collect::<String>()
+            ),
+            t.popup_dim,
+        ),
+        Line::styled("  Enter confirm · Ctrl+U clear · Ctrl+V paste · Esc cancel", t.popup_dim),
+    ];
+    f.render_widget(Paragraph::new(lines).style(t.popup), inner);
+    if inner.height >= 3 {
+        let cx = inner.x + 3 + (cur.saturating_sub(scroll)) as u16;
+        let cy = inner.y + 2;
+        if cx < inner.x + inner.width && cy < inner.y + inner.height {
+            f.set_cursor_position((cx, cy));
+        }
+    }
+    area
+}
+
 /// Returns `(rows_rect, modal_outer_rect)` for mouse hits and drop shadow.
 fn draw_bench_board(
     f: &mut Frame,
@@ -4246,6 +4356,7 @@ fn draw_bench_board(
     selected: usize,
     sort: crate::app::BenchSort,
     status: Option<&(String, bool)>,
+    batch_pick: bool,
 ) -> Rect {
     let t = &app.theme;
     let rows = app.sorted_bench_results(side, sort);
@@ -4424,10 +4535,17 @@ fn draw_bench_board(
         format!(" {}", rule_ch.repeat(inner_w.saturating_sub(2))),
         t.popup_dim,
     ));
-    lines.push(Line::styled(
-        "   ↑↓ · ←→/s sort · r quick · f full 3× · b all · e export · d del · Esc",
-        t.popup_dim,
-    ));
+    if batch_pick {
+        lines.push(Line::styled(
+            "   Bench ALL models: [1/q] Quick (1×) · [3/f] Full (3× avg) · [Esc] cancel",
+            t.popup_label,
+        ));
+    } else {
+        lines.push(Line::styled(
+            "   ↑↓ · ←→/s sort · r quick · f full 3× · b all · e export · d del · Esc",
+            t.popup_dim,
+        ));
+    }
     if let Some((msg, err)) = status {
         lines.push(Line::styled(
             format!("   {}", crate::provider::sanitize(msg)),
@@ -4671,7 +4789,8 @@ fn draw_popup(
         | Popup::Search(_)
         | Popup::Transfer(_)
         | Popup::FileView(_)
-        | Popup::Bench { .. } => {
+        | Popup::Bench { .. }
+        | Popup::Input { .. } => {
             return (None, None);
         } // drawn by their own functions
         Popup::Approve {

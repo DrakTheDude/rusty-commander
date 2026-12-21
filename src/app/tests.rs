@@ -1082,8 +1082,8 @@ fn plus_marks_by_pattern_and_f8_deletes_them_after_arming() {
     let (dir, mut app) = many();
     type_str(&mut app, "+");
     assert!(
-        app.prompt.is_some(),
-        "+ on an empty line asks for a pattern"
+        matches!(app.popup, Some(Popup::Input { .. })),
+        "+ on an empty line opens the Mark by Pattern modal"
     );
     type_str(&mut app, "*.log");
     app.handle_key(key(KeyCode::Enter));
@@ -1187,7 +1187,9 @@ fn marks_do_not_follow_you_into_another_folder() {
 fn mkdir_asks_for_a_name_in_the_command_line() {
     let (dir, mut app) = setup();
     app.handle_key(key(KeyCode::F(7)));
-    assert!(app.prompt.is_some());
+    assert!(matches!(app.popup, Some(Popup::Input { .. })));
+    let modal_screen = draw(&mut app);
+    assert!(modal_screen.contains("New Folder"), "{modal_screen}");
     type_str(&mut app, "new");
     app.handle_key(key(KeyCode::Enter));
     assert!(dir.path().join("new").is_dir());
@@ -3104,11 +3106,11 @@ fn network_panel_lists_sections_toggles_f4_prompts_f5_and_renders_f9_detail() {
     assert_ne!(before_title, after_title);
     assert!(after_title.contains("[all]"));
 
-    // F5 opens the Mount share prompt on the command line.
+    // F5 opens the Mount Network Share modal.
     app.handle_key(key(KeyCode::F(5)));
-    assert!(app.prompt.is_some());
+    assert!(matches!(app.popup, Some(Popup::Input { .. })));
     app.handle_key(key(KeyCode::Esc));
-    assert!(app.prompt.is_none());
+    assert!(app.popup.is_none());
 
     // F9 Detail renders interface/port details beside the Network panel.
     app.handle_key(key(KeyCode::F(9)));
@@ -4127,7 +4129,7 @@ fn bench_workbench_board_sort_export_and_batch_filter() {
     // Batch bench rejects when only embedding models exist.
     let err = app.panels[0]
         .provider
-        .start_batch_bench(vec!["nomic-embed".into()])
+        .start_batch_bench(vec!["nomic-embed".into()], 1)
         .unwrap_err();
     assert!(err.to_string().contains("No chat models"));
 }

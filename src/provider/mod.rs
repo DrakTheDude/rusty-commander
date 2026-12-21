@@ -424,8 +424,8 @@ pub trait Provider {
         false
     }
 
-    /// Run the 10-step benchmark sequentially across `models` (Agent panel only).
-    fn start_batch_bench(&mut self, _models: Vec<String>) -> Result<()> {
+    /// Run the 10-step benchmark sequentially across `models` (`runs_per_model` = 1 or 3).
+    fn start_batch_bench(&mut self, _models: Vec<String>, _runs_per_model: usize) -> Result<()> {
         anyhow::bail!("batch benchmark is only available in Agent")
     }
 

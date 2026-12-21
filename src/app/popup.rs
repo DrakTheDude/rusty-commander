@@ -334,6 +334,17 @@ impl BenchSort {
     }
 }
 
+/// What a `Popup::Input` modal runs when the user presses `Enter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputAction {
+    /// Submit a provider F-key action (e.g. Files `F7 Mkdir`, Network `F5 Mount`, K8s `Scale`).
+    Provider { item: Option<String>, key: u8 },
+    /// Apply permissions via `apply_chmod_prompt`.
+    Chmod,
+    /// Mark (`add = true`) or unmark (`add = false`) items matching a glob pattern (`+` / `-`).
+    Mark { add: bool },
+}
+
 pub enum Popup {
     /// F1. `scroll`: lines scrolled down, on a terminal shorter than the help.
     Help {
@@ -369,6 +380,7 @@ pub enum Popup {
         selected: usize,
         sort: BenchSort,
         status: Option<(String, bool)>,
+        batch_pick: bool,
     },
     /// Ctrl+B: saved folder bookmarks (Enter jumps, a/+ adds active folder, d/Del removes).
     Bookmarks {
@@ -382,6 +394,16 @@ pub enum Popup {
         side: usize,
         approval: Box<crate::tools::PendingApproval>,
         scroll: u16,
+    },
+    /// Focused single-line input modal (Mkdir, chmod, Mark/Unmark pattern, Mount, K8s Scale).
+    Input {
+        side: usize,
+        title: String,
+        label: String,
+        hint: String,
+        value: String,
+        cursor: usize,
+        action: InputAction,
     },
 }
 
@@ -735,6 +757,7 @@ impl App {
                     side,
                     selected,
                     sort,
+                    batch_pick,
                     ..
                 }),
                 _,
@@ -742,6 +765,25 @@ impl App {
                 let side = *side;
                 let cur_sel = *selected;
                 let cur_sort = *sort;
+                if *batch_pick {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('b' | 'B') => {
+                            if let Some(Popup::Bench { batch_pick, .. }) = &mut self.popup {
+                                *batch_pick = false;
+                            }
+                        }
+                        KeyCode::Char('1' | 'q' | 'Q') => {
+                            self.popup = None;
+                            self.start_batch_bench_all(side, 1);
+                        }
+                        KeyCode::Char('3' | 'f' | 'F') => {
+                            self.popup = None;
+                            self.start_batch_bench_all(side, 3);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let mut rows = self.sorted_bench_results(side, cur_sort);
                 match key.code {
                     KeyCode::Esc | KeyCode::F(10) => {
@@ -774,8 +816,9 @@ impl App {
                         }
                     }
                     KeyCode::Char('b' | 'B') | KeyCode::F(7) => {
-                        self.popup = None;
-                        self.start_batch_bench_all(side);
+                        if let Some(Popup::Bench { batch_pick, .. }) = &mut self.popup {
+                            *batch_pick = true;
+                        }
                     }
                     KeyCode::Char('f' | 'F') => {
                         if let Some(picked) = rows.get(cur_sel).map(|r| r.model.clone()) {
@@ -838,6 +881,94 @@ impl App {
                                 }
                             }
                         }
+                    }
+                    _ => {}
+                }
+            }
+            (
+                Some(Popup::Input {
+                    side,
+                    value,
+                    cursor,
+                    action,
+                    ..
+                }),
+                _,
+            ) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Esc | KeyCode::F(10) => self.popup = None,
+                    KeyCode::Enter => {
+                        let side = *side;
+                        let input = value.clone();
+                        let action = action.clone();
+                        self.popup = None;
+                        match action {
+                            InputAction::Provider { item, key } => {
+                                let panel = &self.panels[side];
+                                let idx = item
+                                    .and_then(|k| panel.index_of(&k))
+                                    .unwrap_or(panel.cursor);
+                                self.perform(side, idx, key, Some(&input));
+                            }
+                            InputAction::Chmod => {
+                                self.apply_chmod_prompt(side, &input);
+                            }
+                            InputAction::Mark { add } => {
+                                let n = self.panels[side].mark_matching(input.trim(), add);
+                                let total = self.panels[side].marks.len();
+                                self.info(format!(
+                                    "{} {n}; {total} marked",
+                                    if add { "Marked" } else { "Unmarked" }
+                                ));
+                            }
+                        }
+                    }
+                    KeyCode::Left => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Right => {
+                        let len = value.chars().count();
+                        *cursor = (*cursor + 1).min(len);
+                    }
+                    KeyCode::Home => *cursor = 0,
+                    KeyCode::End => *cursor = value.chars().count(),
+                    KeyCode::Char('u') if ctrl => {
+                        value.clear();
+                        *cursor = 0;
+                    }
+                    KeyCode::Char('v') if ctrl => {
+                        if let Some(text) = super::clipboard::read_system_clipboard() {
+                            let clean: String = text
+                                .chars()
+                                .filter(|c| *c != '\n' && *c != '\r' && !c.is_control())
+                                .collect();
+                            let byte = value
+                                .char_indices()
+                                .nth(*cursor)
+                                .map_or(value.len(), |(i, _)| i);
+                            value.insert_str(byte, &clean);
+                            *cursor += clean.chars().count();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if *cursor > 0 {
+                            *cursor -= 1;
+                            if let Some((i, _)) = value.char_indices().nth(*cursor) {
+                                value.remove(i);
+                            }
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if let Some((i, _)) = value.char_indices().nth(*cursor) {
+                            value.remove(i);
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                        let byte = value
+                            .char_indices()
+                            .nth(*cursor)
+                            .map_or(value.len(), |(i, _)| i);
+                        value.insert(byte, c);
+                        *cursor += 1;
                     }
                     _ => {}
                 }

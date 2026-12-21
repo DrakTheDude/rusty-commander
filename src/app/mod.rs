@@ -41,7 +41,7 @@ pub use clipboard::{osc52_sequence, write_system_clipboard};
 #[cfg(test)]
 pub use clipboard::encode_base64;
 pub use panel::Panel;
-pub use popup::{BenchSort, Popup, SearchDialog, SearchField};
+pub use popup::{BenchSort, InputAction, Popup, SearchDialog, SearchField};
 
 
 /// A destructive verb pressed once. Any other key, or a cursor move, disarms it.
@@ -806,13 +806,20 @@ impl App {
         } else {
             String::new()
         };
-        let key = p.key_at(p.cursor);
-        self.set_cmdline(current_octal);
-        self.prompt = Some(PendingPrompt {
+        let target_label = if p.marked().is_empty() {
+            format!("chmod {}", crate::provider::sanitize(&item.name))
+        } else {
+            format!("chmod {} marked item(s)", p.marked().len())
+        };
+        let cursor = current_octal.chars().count();
+        self.popup = Some(Popup::Input {
             side: self.active,
-            item: key,
-            key: CHMOD_PROMPT,
-            label: "chmod (octal e.g. 0755, or +x/-x/go-rwx): ",
+            title: "Permissions (chmod)".into(),
+            label: target_label,
+            hint: "Octal (e.g. 0755, 0644) or symbolic (+x, -x, go-rwx)".into(),
+            value: current_octal,
+            cursor,
+            action: InputAction::Chmod,
         });
     }
 
@@ -1199,13 +1206,55 @@ impl App {
             self.armed = Some(this);
             return;
         }
-        if let Some(label) = def.prompt {
+        if let Some(prompt_label) = def.prompt {
             self.clear_cmdline();
-            self.prompt = Some(PendingPrompt {
+            let src = self.panels[side].provider.source();
+            let (title, label, hint) = match (src, key) {
+                (Source::Files, 7) => {
+                    let dir = self.panels[side]
+                        .provider
+                        .current_dir()
+                        .map(|p| crate::provider::sanitize(&p.display().to_string()))
+                        .unwrap_or_default();
+                    (
+                        "New Folder".to_string(),
+                        format!("Create inside {dir}"),
+                        "Enter folder name (nested paths like a/b/c allowed)".to_string(),
+                    )
+                }
+                (Source::Network, 5) => (
+                    "Mount Network Share".to_string(),
+                    "Share path or URL".to_string(),
+                    r"WSL: \\server\share · Linux: smb://server/share or nfs://host/export"
+                        .to_string(),
+                ),
+                (Source::Kubernetes, _) if def.label == "Scale" => {
+                    let target = self.panels[side]
+                        .provider
+                        .items()
+                        .get(idx)
+                        .map(|i| crate::provider::sanitize(&i.name))
+                        .unwrap_or_else(|| "workload".into());
+                    (
+                        "Scale Workload".to_string(),
+                        format!("Replicas for {target}"),
+                        "Enter replica count (0..100)".to_string(),
+                    )
+                }
+                _ => (
+                    def.label.to_string(),
+                    prompt_label.trim_end_matches([' ', ':']).to_string(),
+                    "Enter value · Enter confirm · Esc cancel".to_string(),
+                ),
+            };
+            self.popup = Some(Popup::Input {
                 side,
-                item,
-                key,
+                title,
                 label,
+                hint,
+                value: String::new(),
+                cursor: 0,
+                action: InputAction::Provider { item, key },
             });
             return;
         }
@@ -1296,6 +1345,7 @@ impl App {
             selected: 0,
             sort: BenchSort::Score,
             status: None,
+            batch_pick: false,
         });
     }
 
@@ -1379,7 +1429,7 @@ impl App {
         self.armed = Some(this);
     }
 
-    pub(super) fn start_batch_bench_all(&mut self, side: usize) {
+    pub(super) fn start_batch_bench_all(&mut self, side: usize, runs_per_model: usize) {
         let cached = self.probe.llm_models();
         let res = if !cached.is_empty() {
             Ok(cached)
@@ -1388,7 +1438,10 @@ impl App {
         };
         match res {
             Ok(models) => {
-                if let Err(e) = self.panels[side].provider.start_batch_bench(models) {
+                if let Err(e) = self.panels[side]
+                    .provider
+                    .start_batch_bench(models, runs_per_model)
+                {
                     self.error(e);
                 }
             }
@@ -1410,14 +1463,63 @@ impl App {
         let md_path = dir.join(format!("rusty-bench-{stamp}.md"));
         let json_path = dir.join(format!("rusty-bench-{stamp}.json"));
 
+        let detail = self.panels[side].provider.agent_detail();
+        let mut hw_json = serde_json::Map::new();
         let mut md = String::new();
         md.push_str("# Rusty Commander — Local LLM Benchmark Report\n\n");
         md.push_str(&format!(
-            "- **Endpoint:** `{}`\n- **Sorted by:** {}\n- **Generated:** {}\n\n",
+            "- **Endpoint:** `{}`\n- **Sorted by:** {}\n- **Generated:** {}\n",
             self.config.llm_url,
             sort.label(),
             chrono::Utc::now().to_rfc3339()
         ));
+        if let Some(d) = &detail {
+            let bw_gbs = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs);
+            let mclk = d.gpu.as_ref().and_then(|g| g.mem_clock_mhz);
+            let sclk = d.gpu.as_ref().and_then(|g| g.clock_mhz);
+            let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+            if let Some(g) = &d.gpu {
+                md.push_str(&format!(
+                    "- **GPU:** {} ({:.1}/{:.1} GiB {})\n",
+                    g.name,
+                    g.vram_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                    g.vram_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                    g.mem_label
+                ));
+                hw_json.insert("gpu".into(), serde_json::json!(g.name));
+                hw_json.insert("mem_pool".into(), serde_json::json!(g.mem_label));
+            }
+            let mut mem_parts = Vec::new();
+            if let Some(bw) = bw_gbs {
+                mem_parts.push(format!("~{bw:.0} GB/s"));
+                hw_json.insert("peak_mem_bw_gbs".into(), serde_json::json!(bw));
+            }
+            if let Some(m) = mclk {
+                mem_parts.push(format!("MCLK {m} MHz"));
+                hw_json.insert("mem_clock_mhz".into(), serde_json::json!(m));
+            }
+            if let Some(s) = sclk {
+                mem_parts.push(format!("SCLK {s} MHz"));
+                hw_json.insert("gpu_clock_mhz".into(), serde_json::json!(s));
+            }
+            if !mem_parts.is_empty() {
+                md.push_str(&format!("- **Memory BW / Speed:** {}\n", mem_parts.join(" · ")));
+            }
+            if !d.hw.cpu_model.is_empty() || d.hw.ram_total_gib > 0.0 {
+                let ram_lbl = if is_unified { "Unified" } else { "RAM" };
+                md.push_str(&format!(
+                    "- **Host:** {} · {:.0} GiB {}\n",
+                    d.hw.cpu_model, d.hw.ram_total_gib, ram_lbl
+                ));
+                if !d.hw.cpu_model.is_empty() {
+                    hw_json.insert("cpu".into(), serde_json::json!(d.hw.cpu_model));
+                }
+                if d.hw.ram_total_gib > 0.0 {
+                    hw_json.insert("ram_total_gib".into(), serde_json::json!(d.hw.ram_total_gib));
+                }
+            }
+        }
+        md.push('\n');
         md.push_str("| Model | Score | Decode | Prefill | TTFT | VRAM | Runs | Status |\n");
         md.push_str("|---|---:|---:|---:|---:|---:|---:|---|\n");
         for r in &rows {
@@ -1455,7 +1557,14 @@ impl App {
         };
 
         write_new(&md_path, md.as_bytes())?;
-        let json_body = serde_json::to_string_pretty(&rows)?;
+        let json_payload = serde_json::json!({
+            "endpoint": self.config.llm_url,
+            "sorted_by": sort.label(),
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "hardware": hw_json,
+            "results": rows,
+        });
+        let json_body = serde_json::to_string_pretty(&json_payload)?;
         write_new(&json_path, json_body.as_bytes())?;
         Ok(format!(
             "Exported {} & {}",

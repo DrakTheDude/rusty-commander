@@ -3,6 +3,14 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.6] - 2026-12-21
+
+### Improved
+- **Focused Input Modals (`src/app/popup.rs`, `src/app/mod.rs`, `src/app/input.rs`, `src/ui.rs`):** Added a reusable `Popup::Input` modal matching Rusty's popup border, drop shadow, Rich theme, and `--ascii` mode (with `Enter`, `Esc`/`F10`, `←`/`→`, `Home`/`End`, `Backspace`/`Delete`, `Ctrl+U`, and `Ctrl+V` paste) for **`Files` → `F7 Mkdir`**, **`Files` → `chmod`**, **`Files` → `+`/`-` Mark/Unmark pattern**, **`Network` → `F5 Mount`**, and **`Kubernetes` → `Scale`**.
+- **Polished Bench Receipts (`src/provider/agent.rs`, `src/ui.rs`):** Upgraded in-chat benchmark receipts with uniform-width `░▒▓ … ▓▒░` dividers matching Performance/Services/Network (`Full Bench (3× avg) [1/3]`, `Start`, `End`), paragraph spacing, aligned key-value hardware/summary blocks, run duration, and live peak-vs-start GPU clock deltas (`MCLK`/`SCLK`) to clearly distinguish idle startup clocks from boosted run clocks.
+- **Quick vs Full Batch-All Choice (`src/app/popup.rs`, `src/provider/agent.rs`, `src/ui.rs`):** Pressing `b` in `F6 Board` now prompts **`[1/q] Quick (1×)`** vs **`[3/f] Full (3× avg)`**, unified onto `start_batch_bench(models, runs_per_model)` so multi-run batches aggregate cleanly into each model's `Full` or `Quick` slot.
+- **Hardware Bandwidth & Memory Speed in Bench Exports (`src/app/mod.rs`):** Exported `rusty-bench-*.md` reports now include `GPU`, `Memory BW / Speed` (`~GB/s`, `MCLK`/`SCLK`), and `Host` (`CPU` + `RAM`/`Unified`), and `rusty-bench-*.json` wraps `{ endpoint, sorted_by, generated_at, hardware, results }` so cross-machine comparisons keep hardware context attached.
+
 ## [2.0.5] - 2026-12-20
 
 ### Improved

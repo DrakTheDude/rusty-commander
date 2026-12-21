@@ -9,7 +9,7 @@ use crate::durable_jobs::DurableSpec;
 use crate::provider::{Source, TerminalRun};
 
 use super::{
-    App, BACKSPACE_HOLD, CHMOD_PROMPT, FIND_PROMPT, Layout, MARK_PROMPT, PendingPrompt, Popup,
+    App, BACKSPACE_HOLD, CHMOD_PROMPT, FIND_PROMPT, Layout, MARK_PROMPT, Popup,
     UNMARK_PROMPT, home,
 };
 
@@ -290,15 +290,19 @@ impl App {
                     && self.cmdline.is_empty()
                     && self.prompt.is_none() =>
             {
-                self.prompt = Some(PendingPrompt {
+                let add = c == '+';
+                self.popup = Some(Popup::Input {
                     side: self.active,
-                    item: None,
-                    key: if c == '+' { MARK_PROMPT } else { UNMARK_PROMPT },
-                    label: if c == '+' {
-                        "Mark (*.txt, or part of a name): "
+                    title: if add {
+                        "Mark by Pattern".into()
                     } else {
-                        "Unmark (*.txt, or part of a name): "
+                        "Unmark by Pattern".into()
                     },
+                    label: "Filename pattern".into(),
+                    hint: "e.g. *.* (all), *.txt, *.log, or part of a name".into(),
+                    value: String::new(),
+                    cursor: 0,
+                    action: crate::app::InputAction::Mark { add },
                 });
             }
             KeyCode::Char('*')

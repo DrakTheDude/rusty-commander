@@ -274,30 +274,69 @@ struct ActiveBench {
     total: usize,
     step_label: String,
     started: Instant,
+    header_lines: Vec<String>,
     completed_lines: Vec<String>,
+    /// Starting and peak observed GPU memory clock (MHz) during this run.
+    start_mclk_mhz: Option<u32>,
+    peak_mclk_mhz: Option<u32>,
+    /// Starting and peak observed GPU core clock (MHz) during this run.
+    start_sclk_mhz: Option<u32>,
+    peak_sclk_mhz: Option<u32>,
+}
+
+const BENCH_DIVIDER_INNER_W: usize = 32;
+
+/// Centered `░▒▓   Title   ▓▒░` divider matching Performance/Services/Network headers,
+/// padded to a uniform inner width so every section header in a receipt lines up.
+fn bench_section(title: &str) -> String {
+    let clean = sanitize(title);
+    let tlen = clean.chars().count();
+    let pad = BENCH_DIVIDER_INNER_W.saturating_sub(tlen);
+    let left = pad / 2;
+    let right = pad - left;
+    format!(
+        "  ░▒▓ {}{clean}{} ▓▒░",
+        " ".repeat(left),
+        " ".repeat(right)
+    )
 }
 
 fn bench_receipt_row(label: &str, status: &str) -> String {
     let clean = sanitize(label);
-    let pad = 24usize.saturating_sub(clean.chars().count()).max(2);
+    let pad = 28usize.saturating_sub(clean.chars().count()).max(2);
     let dots = "·".repeat(pad);
     format!("  {clean} {dots} {status}")
 }
 
+fn bench_kv(label: &str, value: &str) -> String {
+    format!("  {label:<6} {value}")
+}
+
 fn format_bench_receipt(
+    header: &[String],
     completed: &[String],
     running: Option<&str>,
-    footer: Option<&str>,
+    footer_lines: &[String],
 ) -> String {
-    let mut lines = completed.to_vec();
+    let mut lines = header.to_vec();
+    lines.extend_from_slice(completed);
     if let Some(r) = running {
         lines.push(bench_receipt_row(r, "running…"));
     }
-    if let Some(f) = footer {
-        lines.push("  ────────────────────────────────────────────".into());
-        lines.push(format!("  {f}"));
+    if !footer_lines.is_empty() {
+        lines.push(String::new());
+        lines.push(bench_section("End"));
+        lines.extend_from_slice(footer_lines);
     }
     lines.join("\n")
+}
+
+fn format_clock_delta(label: &str, start: Option<u32>, peak: Option<u32>) -> Option<String> {
+    let active = peak.or(start)?;
+    match start {
+        Some(st) if st != active => Some(format!("{label} {active} MHz (start {st} MHz)")),
+        _ => Some(format!("{label} {active} MHz")),
+    }
 }
 
 struct ActiveStream {
@@ -705,6 +744,71 @@ impl AgentProvider {
         } else {
             String::new()
         };
+        let mode_title = if self.bench_accum.is_some() {
+            "Full Bench (3× avg)"
+        } else {
+            "Quick Bench (1×)"
+        };
+        let section_title = if prefix.is_empty() {
+            mode_title.to_string()
+        } else {
+            format!("{mode_title} {}", prefix.trim_end())
+        };
+        let mut header_lines = vec![
+            bench_section(&section_title),
+            bench_kv("Model", &sanitize(&model_name)),
+        ];
+        let gpu = self
+            .gpu_sampler
+            .as_ref()
+            .and_then(|s| s.get().into_iter().next());
+        let is_unified = gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+        let start_mclk_mhz = (!is_unified)
+            .then(|| gpu.as_ref().and_then(|g| g.mem_clock_mhz))
+            .flatten();
+        let start_sclk_mhz = gpu.as_ref().and_then(|g| g.clock_mhz);
+        if let Some(g) = &gpu {
+            header_lines.push(bench_kv(
+                "GPU",
+                &format!(
+                    "{} ({:.1}/{:.1} GiB {})",
+                    sanitize(&g.name),
+                    g.vram_used as f64 / (1024.0 * 1024.0 * 1024.0),
+                    g.vram_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                    g.mem_label
+                ),
+            ));
+        }
+        let bw = gpu
+            .as_ref()
+            .and_then(|g| g.mem_bw_gbs)
+            .or(self.hw.peak_mem_bw_gbs);
+        let mut mem_parts = Vec::new();
+        if let Some(gb) = bw {
+            mem_parts.push(format!("~{gb:.0} GB/s"));
+        }
+        if let Some(m) = start_mclk_mhz {
+            mem_parts.push(format!("MCLK {m} MHz"));
+        } else if let Some(s) = start_sclk_mhz {
+            mem_parts.push(format!("SCLK {s} MHz"));
+        }
+        if !mem_parts.is_empty() {
+            header_lines.push(bench_kv("Mem", &mem_parts.join(" · ")));
+        }
+        if !self.hw.cpu_model.is_empty() || self.hw.ram_total_gib > 0.0 {
+            let ram_lbl = if is_unified { "Unified" } else { "RAM" };
+            header_lines.push(bench_kv(
+                "Host",
+                &format!(
+                    "{} · {:.0} GiB {ram_lbl}",
+                    sanitize(&self.hw.cpu_model),
+                    self.hw.ram_total_gib
+                ),
+            ));
+        }
+        header_lines.push(String::new());
+        header_lines.push(bench_section("Start"));
+        let initial_content = format_bench_receipt(&header_lines, &[], Some("warm-up"), &[]);
         self.active_bench = Some(ActiveBench {
             model,
             rx,
@@ -713,12 +817,17 @@ impl AgentProvider {
             total: 10,
             step_label: format!("{prefix}1/10 warm-up"),
             started: Instant::now(),
+            header_lines,
             completed_lines: Vec::new(),
+            start_mclk_mhz,
+            peak_mclk_mhz: start_mclk_mhz,
+            start_sclk_mhz,
+            peak_sclk_mhz: start_sclk_mhz,
         });
         self.push_entry(ChatEntry {
             role: ChatRole::Bench,
             model: Some(model_name),
-            content: format_bench_receipt(&[], Some("warm-up"), None),
+            content: initial_content,
             meta: Some("running".into()),
             preview: None,
         });
@@ -1436,7 +1545,24 @@ impl Provider for AgentProvider {
                     } else {
                         String::new()
                     };
+                    let live_gpu = self
+                        .gpu_sampler
+                        .as_ref()
+                        .and_then(|s| s.get().into_iter().next());
                     if let Some(b) = &mut self.active_bench {
+                        if let Some(g) = &live_gpu {
+                            let is_unified = g.mem_label == "GTT";
+                            if !is_unified
+                                && let Some(m) = g.mem_clock_mhz
+                            {
+                                b.peak_mclk_mhz =
+                                    Some(b.peak_mclk_mhz.map_or(m, |p| p.max(m)));
+                            }
+                            if let Some(s) = g.clock_mhz {
+                                b.peak_sclk_mhz =
+                                    Some(b.peak_sclk_mhz.map_or(s, |p| p.max(s)));
+                            }
+                        }
                         b.step = index;
                         b.total = total;
                         b.step_label = format!("{prefix}{index}/{total} {label}");
@@ -1445,8 +1571,12 @@ impl Provider for AgentProvider {
                         } else {
                             label.to_string()
                         };
-                        let content =
-                            format_bench_receipt(&b.completed_lines, Some(&step_disp), None);
+                        let content = format_bench_receipt(
+                            &b.header_lines,
+                            &b.completed_lines,
+                            Some(&step_disp),
+                            &[],
+                        );
                         if let Some(last) = self.entries.last_mut()
                             && last.role == ChatRole::Bench
                         {
@@ -1462,12 +1592,30 @@ impl Provider for AgentProvider {
                     passed,
                 } => {
                     let status = if passed { "PASS" } else { "FAIL" };
+                    let live_gpu = self
+                        .gpu_sampler
+                        .as_ref()
+                        .and_then(|s| s.get().into_iter().next());
                     if let Some(b) = &mut self.active_bench {
+                        if let Some(g) = &live_gpu {
+                            let is_unified = g.mem_label == "GTT";
+                            if !is_unified
+                                && let Some(m) = g.mem_clock_mhz
+                            {
+                                b.peak_mclk_mhz =
+                                    Some(b.peak_mclk_mhz.map_or(m, |p| p.max(m)));
+                            }
+                            if let Some(s) = g.clock_mhz {
+                                b.peak_sclk_mhz =
+                                    Some(b.peak_sclk_mhz.map_or(s, |p| p.max(s)));
+                            }
+                        }
                         b.completed_lines.push(bench_receipt_row(
                             &format!("[{task_index}/{task_total}] {name}"),
                             status,
                         ));
-                        let content = format_bench_receipt(&b.completed_lines, None, None);
+                        let content =
+                            format_bench_receipt(&b.header_lines, &b.completed_lines, None, &[]);
                         if let Some(last) = self.entries.last_mut()
                             && last.role == ChatRole::Bench
                         {
@@ -1482,12 +1630,25 @@ impl Provider for AgentProvider {
                 }
                 BenchEvent::Finished(mut res) => {
                     bench_done = true;
-                    if let Some(gpu) = self
+                    let final_gpu = self
                         .gpu_sampler
                         .as_ref()
-                        .and_then(|s| s.get().into_iter().next())
-                    {
+                        .and_then(|s| s.get().into_iter().next());
+                    if let Some(gpu) = &final_gpu {
                         res.vram_used_mib = Some(gpu.vram_used / (1024 * 1024));
+                        if let Some(b) = &mut self.active_bench {
+                            let is_unified = gpu.mem_label == "GTT";
+                            if !is_unified
+                                && let Some(m) = gpu.mem_clock_mhz
+                            {
+                                b.peak_mclk_mhz =
+                                    Some(b.peak_mclk_mhz.map_or(m, |p| p.max(m)));
+                            }
+                            if let Some(s) = gpu.clock_mhz {
+                                b.peak_sclk_mhz =
+                                    Some(b.peak_sclk_mhz.map_or(s, |p| p.max(s)));
+                            }
+                        }
                     }
                     if let Some(tps) = res.decode_tps {
                         self.last_tps = Some(tps);
@@ -1509,11 +1670,16 @@ impl Provider for AgentProvider {
                             && let Some(last) = self.entries.last_mut()
                             && last.role == ChatRole::Bench
                         {
+                            let footer = vec![
+                                bench_kv("Status", &format!("ERROR: {}", sanitize(err))),
+                                bench_kv("Time", &format!("{:.1}s", b.started.elapsed().as_secs_f64())),
+                            ];
                             last.meta = Some("error".into());
                             last.content = format_bench_receipt(
+                                &b.header_lines,
                                 &b.completed_lines,
                                 None,
-                                Some(&format!("Total  ERROR: {}", sanitize(err))),
+                                &footer,
                             );
                         }
                     } else {
@@ -1537,21 +1703,54 @@ impl Provider for AgentProvider {
                         let vram_s = res
                             .vram_used_mib
                             .map_or_else(String::new, |m| format!(" · {:.1}G", m as f64 / 1024.0));
-                        let total_line = format!(
-                            "Total  {}/{} ({:.0}%) · {tps_s}{ptps_s} · TTFT {ttft_s}{vram_s}",
-                            res.tool_passed,
-                            res.tool_total,
-                            res.quality_pct(),
-                        );
                         if let Some(b) = &self.active_bench
                             && let Some(last) = self.entries.last_mut()
                             && last.role == ChatRole::Bench
                         {
+                            let mut footer = vec![
+                                bench_kv(
+                                    "Score",
+                                    &format!(
+                                        "{}/{} ({:.0}%)",
+                                        res.tool_passed,
+                                        res.tool_total,
+                                        res.quality_pct()
+                                    ),
+                                ),
+                                bench_kv(
+                                    "Speed",
+                                    &format!("{tps_s}{ptps_s} · TTFT {ttft_s}"),
+                                ),
+                            ];
+                            let mut clock_parts = Vec::new();
+                            if let Some(mc) =
+                                format_clock_delta("MCLK", b.start_mclk_mhz, b.peak_mclk_mhz)
+                            {
+                                clock_parts.push(mc);
+                            } else if let Some(sc) =
+                                format_clock_delta("SCLK", b.start_sclk_mhz, b.peak_sclk_mhz)
+                            {
+                                clock_parts.push(sc);
+                            }
+                            if let Some(m) = res.vram_used_mib {
+                                let pool = final_gpu
+                                    .as_ref()
+                                    .map_or("VRAM", |g| g.mem_label.as_str());
+                                clock_parts.push(format!("{:.1}G {pool}", m as f64 / 1024.0));
+                            }
+                            if !clock_parts.is_empty() {
+                                footer.push(bench_kv("Clocks", &clock_parts.join(" · ")));
+                            }
+                            footer.push(bench_kv(
+                                "Time",
+                                &format!("{:.1}s", b.started.elapsed().as_secs_f64()),
+                            ));
                             last.meta = Some(format!("{}/{}", res.tool_passed, res.tool_total));
                             last.content = format_bench_receipt(
+                                &b.header_lines,
                                 &b.completed_lines,
                                 None,
-                                Some(&total_line),
+                                &footer,
                             );
                         }
                         self.bench_verdict = Some((
@@ -1568,10 +1767,16 @@ impl Provider for AgentProvider {
                         && acc_model == &res.model
                     {
                         samples.push(res);
-                        if self.bench_queue.is_empty() {
-                            Some(llm::aggregate_bench_runs(samples))
-                        } else {
+                        let next_same = self
+                            .bench_queue
+                            .front()
+                            .is_some_and(|next| next == acc_model);
+                        if next_same {
                             None
+                        } else {
+                            let agg = llm::aggregate_bench_runs(samples);
+                            samples.clear();
+                            Some(agg)
                         }
                     } else {
                         Some(res)
@@ -1606,11 +1811,16 @@ impl Provider for AgentProvider {
                         && let Some(last) = self.entries.last_mut()
                         && last.role == ChatRole::Bench
                     {
+                        let footer = vec![
+                            bench_kv("Status", "CANCELLED"),
+                            bench_kv("Time", &format!("{:.1}s", b.started.elapsed().as_secs_f64())),
+                        ];
                         last.meta = Some("cancelled".into());
                         last.content = format_bench_receipt(
+                            &b.header_lines,
                             &b.completed_lines,
                             None,
-                            Some("Total  CANCELLED"),
+                            &footer,
                         );
                     }
                     self.bench_verdict = Some(("Benchmark cancelled".into(), false));
@@ -1628,6 +1838,13 @@ impl Provider for AgentProvider {
             }
             self.active_bench = None;
             if let Some(next_model) = self.bench_queue.pop_front() {
+                // In multi-run batch mode, start a fresh accumulator when advancing to a new model.
+                if let Some((acc_model, samples)) = &mut self.bench_accum
+                    && acc_model != &next_model
+                {
+                    *acc_model = next_model.clone();
+                    samples.clear();
+                }
                 if let Err(e) = self.start_bench_for(next_model, false) {
                     self.bench_verdict = Some((format!("Batch stopped: {e}"), true));
                     self.bench_queue.clear();
@@ -1650,6 +1867,11 @@ impl Provider for AgentProvider {
                             agg.tool_passed,
                             agg.tool_total
                         ),
+                        false,
+                    ));
+                } else if self.bench_batch_total > 1 {
+                    self.bench_verdict = Some((
+                        format!("Batch bench complete ({} runs)", self.bench_batch_done),
                         false,
                     ));
                 }
@@ -2096,7 +2318,8 @@ impl Provider for AgentProvider {
         }
     }
 
-    fn start_batch_bench(&mut self, models: Vec<String>) -> Result<()> {
+    fn start_batch_bench(&mut self, models: Vec<String>, runs_per_model: usize) -> Result<()> {
+        let runs_per_model = runs_per_model.max(1);
         if self.streaming() {
             bail!("Agent is busy (press F8 or Ctrl+C to stop it first)");
         }
@@ -2114,29 +2337,27 @@ impl Provider for AgentProvider {
             bail!("No LLM endpoint configured (press Ctrl+S to set it)");
         }
         self.reset_for_bench();
-        self.bench_accum = None;
-        self.bench_queue = filtered.into_iter().collect();
+        let mut queue = VecDeque::with_capacity(filtered.len() * runs_per_model);
+        for m in &filtered {
+            for _ in 0..runs_per_model {
+                queue.push_back(m.clone());
+            }
+        }
+        self.bench_queue = queue;
         self.bench_batch_total = self.bench_queue.len();
         self.bench_batch_done = 0;
         let first = self.bench_queue.pop_front().unwrap();
+        self.bench_accum = if runs_per_model > 1 {
+            Some((first.clone(), Vec::with_capacity(runs_per_model)))
+        } else {
+            None
+        };
         self.start_bench_for(first, false)
     }
 
     fn start_full_bench(&mut self) -> Result<()> {
-        const FULL_BENCH_RUNS: usize = 3;
-        if self.streaming() {
-            bail!("Agent is busy (press F8 or Ctrl+C to stop it first)");
-        }
-        if self.url.trim().is_empty() {
-            bail!("No LLM endpoint configured (press Ctrl+S to set it)");
-        }
         let model = self.effective_model();
-        self.reset_for_bench();
-        self.bench_queue = std::iter::repeat_n(model.clone(), FULL_BENCH_RUNS - 1).collect();
-        self.bench_batch_total = FULL_BENCH_RUNS;
-        self.bench_batch_done = 0;
-        self.bench_accum = Some((model.clone(), Vec::with_capacity(FULL_BENCH_RUNS)));
-        self.start_bench_for(model, false)
+        self.start_batch_bench(vec![model], 3)
     }
 
     fn take_bench_verdict(&mut self) -> Option<(String, bool)> {
@@ -2802,11 +3023,14 @@ mod tests {
         };
         let mut p = AgentProvider::new_with_paths(&cfg, None, None);
 
-        p.start_batch_bench(vec![
-            "model-a".into(),
-            "nomic-embed-text".into(),
-            "model-b".into(),
-        ])
+        p.start_batch_bench(
+            vec![
+                "model-a".into(),
+                "nomic-embed-text".into(),
+                "model-b".into(),
+            ],
+            1,
+        )
         .unwrap();
 
         assert_eq!(p.bench_batch_total, 2, "embed model filtered, 2 remain");
@@ -2848,5 +3072,23 @@ mod tests {
         );
         assert!(p.stop_stream());
         assert!(p.bench_accum.is_none());
+    }
+
+    #[test]
+    fn bench_receipt_dividers_match_width_and_show_clock_delta() {
+        let a = bench_section("Full Bench (3× avg) [1/3]");
+        let b = bench_section("Start");
+        let c = bench_section("End");
+        assert_eq!(a.chars().count(), b.chars().count());
+        assert_eq!(b.chars().count(), c.chars().count());
+        assert!(b.contains("░▒▓") && b.contains("▓▒░"));
+        assert_eq!(
+            format_clock_delta("SCLK", Some(600), Some(2800)).as_deref(),
+            Some("SCLK 2800 MHz (start 600 MHz)")
+        );
+        assert_eq!(
+            format_clock_delta("MCLK", Some(10501), Some(10501)).as_deref(),
+            Some("MCLK 10501 MHz")
+        );
     }
 }
