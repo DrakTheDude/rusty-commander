@@ -282,6 +282,8 @@ pub fn protected(p: &Proc, ancestors: &[u32]) -> Option<&'static str> {
 pub struct ProcessesProvider {
     procs: Vec<Proc>,
     items: Vec<Item>,
+    /// Maps display row index in `items` to `procs` index (`None` for section headers).
+    row_map: Vec<Option<usize>>,
     /// Previous CPU ticks per process key, and when they were read.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     last: HashMap<String, u64>,
@@ -304,6 +306,7 @@ impl ProcessesProvider {
         let mut p = Self {
             procs: Vec::new(),
             items: Vec::new(),
+            row_map: Vec::new(),
             last: HashMap::new(),
             last_at: None,
             users: users(),
@@ -321,11 +324,13 @@ impl ProcessesProvider {
         Ok(p)
     }
 
+    fn proc_opt(&self, idx: usize) -> Option<&Proc> {
+        let pi = (*self.row_map.get(idx)?)?;
+        self.procs.get(pi)
+    }
+
     fn proc_at(&self, idx: usize) -> Result<&Proc> {
-        match self.procs.get(idx) {
-            Some(p) => Ok(p),
-            None => bail!("nothing selected"),
-        }
+        self.proc_opt(idx).ok_or_else(|| anyhow::anyhow!("nothing selected"))
     }
 
     fn sort_and_build(&mut self) {
@@ -340,10 +345,52 @@ impl ProcessesProvider {
             Sort::Pid => self.procs.sort_by_key(|p| p.stat.pid),
             Sort::Name => self.procs.sort_by_key(|p| p.stat.comm.to_lowercase()),
         }
-        self.items = self
-            .procs
-            .iter()
-            .map(|p| {
+        let mut attention: Vec<usize> = Vec::new();
+        let mut active: Vec<usize> = Vec::new();
+        let mut mine: Vec<usize> = Vec::new();
+        let mut system: Vec<usize> = Vec::new();
+        for (i, p) in self.procs.iter().enumerate() {
+            if matches!(p.stat.state, 'Z' | 'D') {
+                attention.push(i);
+            } else if p.cpu.is_some_and(|c| c >= 1.0) {
+                active.push(i);
+            } else if p.uid == self.me {
+                mine.push(i);
+            } else {
+                system.push(i);
+            }
+        }
+        let groups = [
+            ("Attention", attention),
+            ("Active", active),
+            ("Your Processes", mine),
+            ("System & Services", system),
+        ];
+        self.items.clear();
+        self.row_map.clear();
+        for (label, indices) in groups {
+            if indices.is_empty() {
+                continue;
+            }
+            let total_mem: u64 = indices.iter().map(|&i| self.procs[i].mem).sum();
+            let header = if total_mem > 0 {
+                format!(
+                    "░▒▓ {label} ({} · {}) ▓▒░",
+                    indices.len(),
+                    crate::provider::perf::bytes(total_mem as f64)
+                )
+            } else {
+                format!("░▒▓ {label} ({}) ▓▒░", indices.len())
+            };
+            self.items.push(Item {
+                key: format!("h:proc:{label}"),
+                name: header,
+                cols: vec![String::new(); 4],
+                kind: ItemKind::Header,
+            });
+            self.row_map.push(None);
+            for i in indices {
+                let p = &self.procs[i];
                 let user_clean = sanitize(&p.user);
                 let user_fit = if user_clean.chars().count() > 9 {
                     let keep: String = user_clean.chars().take(8).collect();
@@ -351,7 +398,7 @@ impl ProcessesProvider {
                 } else {
                     user_clean
                 };
-                Item {
+                self.items.push(Item {
                     key: p.key(),
                     name: compact_proc_cmd(&p.cmd),
                     cols: vec![
@@ -366,9 +413,10 @@ impl ProcessesProvider {
                         _ if p.uid == self.me => ItemKind::File,
                         _ => ItemKind::Dim,
                     },
-                }
-            })
-            .collect();
+                });
+                self.row_map.push(Some(i));
+            }
+        }
     }
 
     /// End a process: our own with a signal on a worker; someone else's through sudo in the
@@ -644,7 +692,7 @@ impl Provider for ProcessesProvider {
     }
 
     fn status(&self, idx: usize) -> String {
-        match self.procs.get(idx) {
+        match self.proc_opt(idx) {
             Some(p) => match protected(p, &self.ancestors) {
                 Some(why) => format!("{} {}: {why}", p.stat.pid, sanitize(&p.stat.comm)),
                 None => format!(
@@ -670,7 +718,7 @@ impl Provider for ProcessesProvider {
     }
 
     fn action(&self, key: u8, idx: usize) -> Option<ActionDef> {
-        let p = self.procs.get(idx);
+        let p = self.proc_opt(idx);
         let guard = p.and_then(|p| protected(p, &self.ancestors));
         let zombie = p.is_some_and(|p| p.stat.state == 'Z');
         const NOTHING: &str = "nothing selected";
@@ -715,7 +763,7 @@ impl Provider for ProcessesProvider {
     }
 
     fn details(&self, idx: usize) -> Vec<(String, String)> {
-        let Some(p) = self.procs.get(idx) else {
+        let Some(p) = self.proc_opt(idx) else {
             return vec![];
         };
         let s = &p.stat;
@@ -768,7 +816,7 @@ impl Provider for ProcessesProvider {
     /// Links that need permission to read: other users' processes say so instead.
     #[cfg(not(target_os = "macos"))]
     fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
-        let Some(p) = self.procs.get(idx) else {
+        let Some(p) = self.proc_opt(idx) else {
             return vec![];
         };
         let link = |what: &str| {
@@ -788,7 +836,7 @@ impl Provider for ProcessesProvider {
 
     #[cfg(target_os = "macos")]
     fn extra_details(&self, idx: usize) -> Vec<(String, String)> {
-        let Some(p) = self.procs.get(idx) else {
+        let Some(p) = self.proc_opt(idx) else {
             return vec![];
         };
         let cwd = crate::caps::output_within(
@@ -907,5 +955,17 @@ mod tests {
         let mine = p.procs.iter().find(|q| q.stat.pid == me).expect("own pid");
         assert!(protected(mine, &p.ancestors).is_some());
         assert!(!p.ancestors.is_empty(), "the test runner is our parent");
+        assert!(
+            p.items.iter().any(|i| i.kind == ItemKind::Header && i.name.contains("░▒▓")),
+            "expected grouped section headers in Processes"
+        );
+        // Every non-header row must map cleanly to a Proc via proc_at().
+        for (idx, it) in p.items.iter().enumerate() {
+            if it.kind == ItemKind::Header {
+                assert!(p.proc_at(idx).is_err());
+            } else {
+                assert!(p.proc_at(idx).is_ok());
+            }
+        }
     }
 }

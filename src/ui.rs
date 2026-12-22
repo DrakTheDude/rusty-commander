@@ -1370,10 +1370,17 @@ fn draw_panel(
         rule,
     );
     let line = if !panel.marks.is_empty() {
-        let raw = format!(
-            "{} marked · Insert toggles · + − by pattern · * inverts · Esc clears",
-            panel.marks.len()
-        );
+        let raw = if let Some(extra) = panel.provider.marked_summary(&panel.marks) {
+            format!(
+                "{} marked ({extra}) · Insert toggles · + − by pattern · * inverts · Esc clears",
+                panel.marks.len()
+            )
+        } else {
+            format!(
+                "{} marked · Insert toggles · + − by pattern · * inverts · Esc clears",
+                panel.marks.len()
+            )
+        };
         Line::styled(clip_chars(&t.safe_text(&raw), status.width as usize), t.marked)
     } else if panel.has_selection() {
         Line::raw(clip_chars(

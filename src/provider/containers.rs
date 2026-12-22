@@ -631,27 +631,87 @@ impl ContainersProvider {
                         kind: ItemKind::Up,
                     },
                 );
+                let mut local: Vec<usize> = Vec::new();
+                let mut registry: Vec<usize> = Vec::new();
+                let mut dangling: Vec<usize> = Vec::new();
                 for (i, img) in self.images.iter().enumerate() {
-                    push(
-                        &mut self.rows,
-                        &mut self.items,
-                        Row::Image(i),
-                        Item {
-                            key: format!("img:{}:{}", img.id, img.repo_tag),
-                            name: sanitize(&img.repo_tag),
-                            cols: vec![
-                                sanitize(&img.id.chars().take(12).collect::<String>()),
-                                String::new(),
-                                sanitize(&img.size),
-                                sanitize(&img.created),
-                            ],
-                            kind: if img.repo_tag.contains("<none>") {
-                                ItemKind::Dim
-                            } else {
-                                ItemKind::File
+                    if img.repo_tag.is_empty() || img.repo_tag.starts_with("<none>") {
+                        dangling.push(i);
+                    } else if img.repo_tag.contains('/')
+                        && img
+                            .repo_tag
+                            .split('/')
+                            .next()
+                            .is_some_and(|first| first.contains('.') || first.contains(':'))
+                    {
+                        registry.push(i);
+                    } else {
+                        local.push(i);
+                    }
+                }
+                let groups = [
+                    ("Local & Hub", local),
+                    ("Registry", registry),
+                    ("Dangling", dangling),
+                ];
+                let show_headers = groups.iter().filter(|(_, v)| !v.is_empty()).count() > 1
+                    || groups
+                        .iter()
+                        .any(|(name, v)| *name == "Dangling" && !v.is_empty());
+                for (label, mut indices) in groups {
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    indices.sort_by(|&a, &b| self.images[a].repo_tag.cmp(&self.images[b].repo_tag));
+                    if show_headers {
+                        let bytes: u64 = indices
+                            .iter()
+                            .filter_map(|&i| parse_docker_size_bytes(&self.images[i].size))
+                            .sum();
+                        let title = if bytes > 0 {
+                            format!(
+                                "░▒▓ {label} ({} · {}) ▓▒░",
+                                indices.len(),
+                                crate::jobs::human_bytes(bytes)
+                            )
+                        } else {
+                            format!("░▒▓ {label} ({}) ▓▒░", indices.len())
+                        };
+                        push(
+                            &mut self.rows,
+                            &mut self.items,
+                            Row::Header,
+                            Item {
+                                key: format!("h:img:{label}"),
+                                name: title,
+                                cols: vec![String::new(); 4],
+                                kind: ItemKind::Header,
                             },
-                        },
-                    );
+                        );
+                    }
+                    for i in indices {
+                        let img = &self.images[i];
+                        push(
+                            &mut self.rows,
+                            &mut self.items,
+                            Row::Image(i),
+                            Item {
+                                key: format!("img:{}:{}", img.id, img.repo_tag),
+                                name: sanitize(&img.repo_tag),
+                                cols: vec![
+                                    sanitize(&img.id.chars().take(12).collect::<String>()),
+                                    String::new(),
+                                    sanitize(&img.size),
+                                    sanitize(&img.created),
+                                ],
+                                kind: if img.repo_tag.contains("<none>") {
+                                    ItemKind::Dim
+                                } else {
+                                    ItemKind::File
+                                },
+                            },
+                        );
+                    }
                 }
             }
             ContainerView::Volumes => {
@@ -870,6 +930,44 @@ fn capitalised(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Parse Docker CLI size strings (`"1.23GB"`, `"456MB"`, `"78.9kB"`, `"2.1GiB"`, `"512B"`).
+fn parse_docker_size_bytes(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let num: f64 = trimmed[..split].trim().parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let unit = trimmed[split..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "kb" => 1_000.0,
+        "mb" => 1_000_000.0,
+        "gb" => 1_000_000_000.0,
+        "tb" => 1_000_000_000_000.0,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).round() as u64)
+}
+
+impl ContainersProvider {
+    fn images_total_bytes(&self) -> u64 {
+        self.images
+            .iter()
+            .filter_map(|img| parse_docker_size_bytes(&img.size))
+            .sum()
+    }
+}
+
 impl Provider for ContainersProvider {
     fn source(&self) -> Source {
         Source::Containers
@@ -989,7 +1087,16 @@ impl Provider for ContainersProvider {
                 sanitize(self.members(p).first().map_or("", |c| c.workdir.as_str()))
             ),
             Some(Row::ImagesFolder) => {
-                format!("{} local Docker images · Enter opens", self.images.len())
+                let total = self.images_total_bytes();
+                if total > 0 {
+                    format!(
+                        "{} local Docker images ({}) · Enter opens",
+                        self.images.len(),
+                        crate::jobs::human_bytes(total)
+                    )
+                } else {
+                    format!("{} local Docker images · Enter opens", self.images.len())
+                }
             }
             Some(Row::VolumesFolder) => {
                 format!("{} local Docker volumes · Enter opens", self.volumes.len())
@@ -1294,6 +1401,57 @@ impl Provider for ContainersProvider {
                 }
                 d
             }
+            Some(Row::ImagesFolder) => {
+                let total = self.images_total_bytes();
+                let dangling = self
+                    .images
+                    .iter()
+                    .filter(|img| img.repo_tag.starts_with("<none>") || img.repo_tag.is_empty())
+                    .count();
+                let mut d = vec![
+                    ("Section".into(), "Docker Images".into()),
+                    ("Images".into(), self.images.len().to_string()),
+                    ("Dangling".into(), dangling.to_string()),
+                    ("Total size".into(), crate::jobs::human_bytes(total)),
+                ];
+                if let Some((img, sz)) = self
+                    .images
+                    .iter()
+                    .filter_map(|img| parse_docker_size_bytes(&img.size).map(|sz| (img, sz)))
+                    .max_by_key(|(_, sz)| *sz)
+                {
+                    d.push((
+                        "Largest".into(),
+                        format!(
+                            "{} ({})",
+                            sanitize(&img.repo_tag),
+                            crate::jobs::human_bytes(sz)
+                        ),
+                    ));
+                }
+                d
+            }
+            Some(Row::VolumesFolder) => {
+                let mut by_driver: std::collections::BTreeMap<&str, usize> =
+                    std::collections::BTreeMap::new();
+                for v in &self.volumes {
+                    *by_driver.entry(v.driver.as_str()).or_default() += 1;
+                }
+                let drivers = if by_driver.is_empty() {
+                    "—".into()
+                } else {
+                    by_driver
+                        .into_iter()
+                        .map(|(drv, n)| format!("{} ({n})", sanitize(drv)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                vec![
+                    ("Section".into(), "Docker Volumes".into()),
+                    ("Volumes".into(), self.volumes.len().to_string()),
+                    ("Drivers".into(), drivers),
+                ]
+            }
             Some(Row::Image(i)) => {
                 let img = &self.images[*i];
                 vec![
@@ -1330,6 +1488,21 @@ impl Provider for ContainersProvider {
             .filter_map(|l| l.split_once('\t'))
             .map(|(k, v)| (k.to_string(), sanitize(v)))
             .collect()
+    }
+
+    fn marked_summary(&self, keys: &std::collections::HashSet<String>) -> Option<String> {
+        let mut total_bytes = 0u64;
+        let mut img_count = 0usize;
+        for img in &self.images {
+            let k = format!("img:{}:{}", img.id, img.repo_tag);
+            if keys.contains(&k) {
+                img_count += 1;
+                if let Some(b) = parse_docker_size_bytes(&img.size) {
+                    total_bytes += b;
+                }
+            }
+        }
+        (img_count > 0 && total_bytes > 0).then(|| crate::jobs::human_bytes(total_bytes))
     }
 
     fn configure(&mut self, config: &crate::config::Config) -> bool {
@@ -1508,5 +1681,76 @@ ccc333\tlonely\tnginx\trunning\tUp 3 hours\t0.0.0.0:80->80/tcp, [::]:80->80/tcp,
         let parsed = parse_ps(&row.to_string());
         assert_eq!(parsed.len(), 1, "embedded newline/tab must not forge a 2nd row");
         assert_eq!(parsed[0].compose_file(), Some(good_yml.to_str().unwrap()));
+    }
+
+    #[test]
+    fn parses_docker_sizes_and_summarizes_image_folders_and_marks() {
+        assert_eq!(parse_docker_size_bytes("512B"), Some(512));
+        assert_eq!(parse_docker_size_bytes("1.5GB"), Some(1_500_000_000));
+        assert_eq!(parse_docker_size_bytes("2GiB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_docker_size_bytes("nope"), None);
+
+        let mut p = ContainersProvider::new().unwrap();
+        p.images = vec![
+            DockerImage {
+                repo_tag: "nginx:latest".into(),
+                id: "111".into(),
+                size: "1GB".into(),
+                created: "2d ago".into(),
+            },
+            DockerImage {
+                repo_tag: "<none>:<none>".into(),
+                id: "222".into(),
+                size: "500MB".into(),
+                created: "5d ago".into(),
+            },
+        ];
+        p.volumes = vec![DockerVolume {
+            name: "pgdata".into(),
+            driver: "local".into(),
+            mountpoint: "/var/lib/docker/volumes/pgdata/_data".into(),
+        }];
+        p.rows = vec![Row::ImagesFolder, Row::VolumesFolder];
+
+        let img_details = p.details(0);
+        assert!(img_details.iter().any(|(k, v)| k == "Images" && v == "2"));
+        assert!(img_details.iter().any(|(k, v)| k == "Dangling" && v == "1"));
+        assert!(
+            img_details
+                .iter()
+                .any(|(k, v)| k == "Total size" && v == &crate::jobs::human_bytes(1_500_000_000))
+        );
+
+        let vol_details = p.details(1);
+        assert!(vol_details.iter().any(|(k, v)| k == "Volumes" && v == "1"));
+        assert!(vol_details.iter().any(|(k, v)| k == "Drivers" && v == "local (1)"));
+
+        let mut keys = std::collections::HashSet::new();
+        keys.insert("img:111:nginx:latest".to_string());
+        keys.insert("img:222:<none>:<none>".to_string());
+        assert_eq!(
+            p.marked_summary(&keys),
+            Some(crate::jobs::human_bytes(1_500_000_000))
+        );
+
+        // Verify Images view groups into Local & Hub, Registry, and Dangling headers.
+        p.images.push(DockerImage {
+            repo_tag: "ghcr.io/org/app:v1".into(),
+            id: "333".into(),
+            size: "250MB".into(),
+            created: "1d ago".into(),
+        });
+        p.view = ContainerView::Images;
+        p.build();
+        let headers: Vec<&str> = p
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Header)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(headers.len(), 3, "{headers:?}");
+        assert!(headers[0].contains("Local & Hub"), "{headers:?}");
+        assert!(headers[1].contains("Registry"), "{headers:?}");
+        assert!(headers[2].contains("Dangling"), "{headers:?}");
     }
 }

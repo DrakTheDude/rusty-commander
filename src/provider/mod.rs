@@ -344,6 +344,11 @@ pub trait Provider {
         None
     }
 
+    /// Optional summary (e.g. total size `"12.4G"`) shown in the panel footer when rows are marked.
+    fn marked_summary(&self, _keys: &std::collections::HashSet<String>) -> Option<String> {
+        None
+    }
+
     /// Chat surface view for `Source::Agent` panels.
     fn chat_view(&self) -> Option<crate::provider::agent::ChatView<'_>> {
         None

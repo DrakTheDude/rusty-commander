@@ -299,7 +299,7 @@ impl App {
                         "Unmark by Pattern".into()
                     },
                     label: "Filename pattern".into(),
-                    hint: "e.g. *.* (all), *.txt, *.log, or part of a name".into(),
+                    hint: "e.g. * (all), *.txt, *.log, or part of a name".into(),
                     value: String::new(),
                     cursor: 0,
                     action: crate::app::InputAction::Mark { add },

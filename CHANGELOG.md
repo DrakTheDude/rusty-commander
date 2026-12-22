@@ -3,6 +3,13 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.7] - 2026-12-22
+
+### Improved
+- **Grouped `Processes` with `░▒▓ … ▓▒░` Dividers (`src/provider/processes.rs`):** Grouped processes into **`Attention`** (zombie/uninterruptible), **`Active`** (`≥ 1.0%` CPU), **`Your Processes`**, and **`System & Services`** with count and total memory right in each divider while preserving the active sort order (`CPU`, `Mem`, `PID`, `Name`).
+- **Grouped Docker `Images` & Accurate `*` Pattern Hint (`src/provider/containers.rs`, `src/app/input.rs`):** Grouped Docker images into **`Local & Hub`**, **`Registry`**, and **`Dangling`** with `░▒▓ … ▓▒░` dividers (showing count + total size per group), and updated the Mark/Unmark modal hint from `*.*` to **`* (all)`**.
+- **Containers `F3 Info` & Marked-Items Size Sum (`src/provider/containers.rs`, `src/provider/mod.rs`, `src/ui.rs`):** Pressing `F3 Info` on the `Images` or `Volumes` folder rows now displays counts, dangling count, total/largest image size, and volume driver breakdowns instead of an empty window. Marking images now shows their combined total size in the panel footer via `Provider::marked_summary`.
+
 ## [2.0.6] - 2026-12-21
 
 ### Improved
