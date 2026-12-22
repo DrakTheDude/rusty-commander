@@ -1,6 +1,6 @@
 # Maintainer: Petr Draxler <DrakTheDude@users.noreply.github.com>
 pkgname=rusty-commander-bin
-pkgver=2.0.5
+pkgver=2.0.7
 pkgrel=1
 pkgdesc="Two-panel Linux terminal workspace: files, archives, durable jobs, systemd, Docker, Kubernetes, network, AMD/NVIDIA telemetry, and MCP-enabled LLM agent"
 arch=('x86_64' 'aarch64')
@@ -17,9 +17,9 @@ optdepends=(
 )
 source_x86_64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-x86_64-linux-musl.tar.gz")
 source_aarch64=("${url}/releases/download/v${pkgver}/rusty-commander-${pkgver}-aarch64-linux-musl.tar.gz")
-# Stamped from verified v2.0.5 GitHub Release SHA256SUMS (update via packaging/aur/update-pkgbuild.sh).
-sha256sums_x86_64=('5119037750a73296d2b0f22885d616375c392eb717d50c0c5fe22e755d7814ae')
-sha256sums_aarch64=('ba859bc71f017640b31d60373825ff3f6ad6badf3d9da3d1043a3cb24cecebae')
+# Stamped from verified v2.0.7 GitHub Release SHA256SUMS (update via packaging/aur/update-pkgbuild.sh).
+sha256sums_x86_64=('7346df56dff8dd0d10cb9247b5e5e3ec2da9a924d624d47d4a216dbf890ba679')
+sha256sums_aarch64=('976b4e790d1455ed92c42d7ad8743a7a54f9ca523f40d26908f23d8ee1c72718')
 
 package() {
   local _arch="${CARCH}"
