@@ -1308,42 +1308,105 @@ pub fn execute_approved(
                     postconditions: vec![],
                 };
             }
-            let res = output_within(
-                Command::new("systemctl").args(["restart", unit]),
-                Duration::from_secs(15),
-            );
-            let err_msg = match &res {
-                Ok(o) if o.status.success() => None,
-                Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                Err(e) => Some(e.to_string()),
-            };
-            // Postcondition verification: query live active state rather than trusting exit code.
-            let active = output_within(
-                Command::new("systemctl").args(["is-active", unit]),
-                Duration::from_secs(5),
-            )
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_else(|| "unknown".into());
-            let verified = err_msg.is_none() && active == "active";
-            let claim = ClaimCheck {
-                label: "Unit is active after restart".into(),
-                passed: verified,
-                detail: format!("ActiveState={active}"),
-            };
-            ToolExecution {
-                ok: verified,
-                mutated: true,
-                summary: format!("restart {} -> {active}", sanitize(unit)),
-                result_json: json!({
-                    "status": if verified { "ok" } else { "error" },
-                    "unit": unit,
-                    "active_state": active,
-                    "verified": verified,
-                    "error": err_msg,
-                })
-                .to_string(),
-                postconditions: vec![claim],
+            #[cfg(not(target_os = "macos"))]
+            {
+                let res = output_within(
+                    Command::new("systemctl").args(["restart", unit]),
+                    Duration::from_secs(15),
+                );
+                let err_msg = match &res {
+                    Ok(o) if o.status.success() => None,
+                    Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                // Postcondition verification: query live active state rather than trusting exit code.
+                let active = output_within(
+                    Command::new("systemctl").args(["is-active", unit]),
+                    Duration::from_secs(5),
+                )
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|| "unknown".into());
+                let verified = err_msg.is_none() && active == "active";
+                let claim = ClaimCheck {
+                    label: "Unit is active after restart".into(),
+                    passed: verified,
+                    detail: format!("ActiveState={active}"),
+                };
+                ToolExecution {
+                    ok: verified,
+                    mutated: true,
+                    summary: format!("restart {} -> {active}", sanitize(unit)),
+                    result_json: json!({
+                        "status": if verified { "ok" } else { "error" },
+                        "unit": unit,
+                        "active_state": active,
+                        "verified": verified,
+                        "error": err_msg,
+                    })
+                    .to_string(),
+                    postconditions: vec![claim],
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let Some((_domain, target, before_props)) =
+                    crate::provider::services::macos_resolve_target(unit)
+                else {
+                    let msg = format!("launchd service `{}` not found", sanitize(unit));
+                    return ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: msg.clone(),
+                        result_json: json!({"status": "error", "unit": unit, "error": msg})
+                            .to_string(),
+                        postconditions: vec![],
+                    };
+                };
+                let before_runs = before_props.get("runs").cloned().unwrap_or_default();
+                let before_pid = before_props.get("pid").cloned().unwrap_or_default();
+                let res = output_within(
+                    Command::new("/bin/launchctl").args(["kickstart", "-k", &target]),
+                    Duration::from_secs(15),
+                );
+                let err_msg = match &res {
+                    Ok(o) if o.status.success() => None,
+                    Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                let after = crate::provider::services::macos_resolve_target(&target)
+                    .map(|(_, _, p)| p)
+                    .unwrap_or_default();
+                let state = after
+                    .get("state")
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".into());
+                let after_runs = after.get("runs").cloned().unwrap_or_default();
+                let after_pid = after.get("pid").cloned().unwrap_or_default();
+                let moved = after_runs != before_runs || after_pid != before_pid;
+                let running = state == "running" || (!after_pid.is_empty() && after_pid != "0");
+                let verified = err_msg.is_none() && running && moved;
+                let active = if running { "active" } else { state.as_str() };
+                let claim = ClaimCheck {
+                    label: "Service is active after restart".into(),
+                    passed: verified,
+                    detail: format!("target={target} state={state} pid={after_pid} runs={after_runs}"),
+                };
+                ToolExecution {
+                    ok: verified,
+                    mutated: true,
+                    summary: format!("restart {} -> {state}", sanitize(unit)),
+                    result_json: json!({
+                        "status": if verified { "ok" } else { "error" },
+                        "unit": unit,
+                        "target": target,
+                        "active_state": active,
+                        "verified": verified,
+                        "error": err_msg,
+                    })
+                    .to_string(),
+                    postconditions: vec![claim],
+                }
             }
         }
 

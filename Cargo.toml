@@ -1,9 +1,9 @@
 [package]
 name = "rusty-commander"
-version = "2.0.7"
+version = "2.0.8"
 edition = "2024"
 authors = ["Petr Draxler <DrakTheDude@users.noreply.github.com>"]
-description = "Two-panel Linux & macOS terminal workspace: files, archives, durable jobs, systemd, Docker, Kubernetes, network, AMD/NVIDIA telemetry, and MCP-enabled LLM agent"
+description = "Two-panel Linux & macOS terminal workspace: files, archives, durable jobs, systemd/launchd, Docker, Kubernetes, network, AMD/NVIDIA/Apple GPU telemetry, and MCP-enabled LLM agent"
 repository = "https://github.com/DrakTheDude/rusty-commander"
 readme = "README.md"
 license = "MIT"

@@ -5046,7 +5046,14 @@ fn draw_popup(
                 Line::raw(""),
                 section("Files & Actions"),
                 row("F3", "view file (syntax/Markdown/hex + / search, Ctrl+↑↓ or n/N) or info"),
-                row("F4", "edit file, systemd override, Compose file, or launcher copy"),
+                row(
+                    "F4",
+                    if cfg!(target_os = "macos") {
+                        "edit file, launchd plist, Compose file, or launcher copy"
+                    } else {
+                        "edit file, systemd override, Compose file, or launcher copy"
+                    },
+                ),
                 row("F5..F8", "context actions; labels adapt per panel and selected row"),
                 row("F8 F8", "destructive guard: first press arms red, second press acts"),
                 row("Insert", "mark row (Shift+↑↓ marks while moving); + / - pattern,"),

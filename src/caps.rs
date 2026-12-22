@@ -52,13 +52,20 @@ impl Default for Caps {
     }
 }
 
+/// Platform label for the host service manager badge (`launchd` on macOS, `systemd` on Linux).
+pub const SERVICE_MGR_LABEL: &str = if cfg!(target_os = "macos") {
+    "launchd"
+} else {
+    "systemd"
+};
+
 impl Caps {
     /// (badge name, state), in top-bar order. `k8s` appears on the top bar when kubectl/contexts
     /// are present so non-Kubernetes machines are not nagged by a red badge.
     pub fn list(&self) -> Vec<(&'static str, &Cap)> {
         let mut out = vec![
             ("sudo", &self.sudo),
-            ("systemd", &self.systemd),
+            (SERVICE_MGR_LABEL, &self.systemd),
             ("docker", &self.docker),
             ("llm", &self.llm),
         ];
@@ -410,7 +417,11 @@ pub fn sudo_from_groups(groups: &str) -> Cap {
 fn probe_systemd() -> Cap {
     #[cfg(target_os = "macos")]
     {
-        Cap::Missing("systemd is Linux-only (macOS uses launchd)".into())
+        if std::path::Path::new("/bin/launchctl").is_file() || in_path("launchctl") {
+            Cap::Ok("launchd is running".into())
+        } else {
+            Cap::Missing("launchctl is not available".into())
+        }
     }
     #[cfg(not(target_os = "macos"))]
     if Path::new("/run/systemd/system").is_dir() {

@@ -355,6 +355,7 @@ pub struct HardwareSummary {
 }
 
 /// Parse active `*` memory clock in MHz from `/sys/class/drm/card*/device/pp_dpm_mclk`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_pp_dpm_mclk(text: &str) -> Option<u32> {
     text.lines()
         .find(|l| l.contains('*'))
@@ -423,6 +424,12 @@ pub fn estimate_peak_mem_bw_gbs(gpu_name: &str, cpu_model: &str) -> Option<f64> 
         || combined.contains("8050s")
     {
         Some(256.0)
+    } else if combined.contains("apple m5 max") {
+        Some(546.0)
+    } else if combined.contains("apple m5 pro") {
+        Some(273.0)
+    } else if combined.contains("apple m5") {
+        Some(153.0)
     } else if combined.contains("apple m4 max") {
         Some(546.0)
     } else if combined.contains("apple m4 pro") {
@@ -435,10 +442,14 @@ pub fn estimate_peak_mem_bw_gbs(gpu_name: &str, cpu_model: &str) -> Option<f64> 
         Some(400.0)
     } else if combined.contains("apple m3 pro") {
         Some(150.0)
+    } else if combined.contains("apple m3") || combined.contains("apple m2") {
+        Some(100.0)
     } else if combined.contains("apple m2 pro") || combined.contains("apple m1 pro") {
         Some(200.0)
     } else if combined.contains("apple m1 max") {
         Some(400.0)
+    } else if combined.contains("apple m1") {
+        Some(68.0)
     } else {
         None
     }
@@ -447,6 +458,7 @@ pub fn estimate_peak_mem_bw_gbs(gpu_name: &str, cpu_model: &str) -> Option<f64> 
 /// Probe static CPU + RAM + theoretical peak memory bandwidth once at startup.
 pub fn probe_hardware_summary() -> HardwareSummary {
     let cpu_model = read_cpu_model_name();
+    #[cfg(not(target_os = "macos"))]
     let ram_total_gib = fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| {
@@ -456,6 +468,10 @@ pub fn probe_hardware_summary() -> HardwareSummary {
                 .and_then(|kb| kb.parse::<u64>().ok())
         })
         .map_or(0.0, |kb| (kb as f64) / (1024.0 * 1024.0));
+    #[cfg(target_os = "macos")]
+    let ram_total_gib = sysctl_str("hw.memsize")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(0.0, |b| (b as f64) / (1024.0 * 1024.0 * 1024.0));
     let peak_mem_bw_gbs = estimate_peak_mem_bw_gbs("", &cpu_model);
     HardwareSummary {
         cpu_model,
@@ -465,6 +481,7 @@ pub fn probe_hardware_summary() -> HardwareSummary {
 }
 
 /// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem --format=csv,noheader,nounits`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
     text.lines()
         .filter_map(|line| {
@@ -516,11 +533,19 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuReading> {
         .collect()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn read_u64_sysfs(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
 fn read_cpu_model_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        sysctl_str("machdep.cpu.brand_string")
+            .map(|v| super::sanitize(&v))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
     fs::read_to_string("/proc/cpuinfo")
         .ok()
         .and_then(|t| {
@@ -532,6 +557,7 @@ fn read_cpu_model_name() -> String {
         .unwrap_or_default()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn extract_apu_radeon_name(cpu_model: &str) -> Option<String> {
     // e.g. "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S" -> "AMD Radeon 8060S"
     let idx = cpu_model.find("Radeon")?;
@@ -542,6 +568,7 @@ fn extract_apu_radeon_name(cpu_model: &str) -> Option<String> {
     Some(format!("AMD {}", super::sanitize(tail)))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn lspci_gpu_name(slot: &str) -> Option<String> {
     let o = crate::caps::output_within(
         Command::new("lspci").args(["-s", slot]),
@@ -563,6 +590,7 @@ fn lspci_gpu_name(slot: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn is_amdgpu_card_dir(dev: &Path) -> bool {
     if let Ok(vendor) = fs::read_to_string(dev.join("vendor"))
         && vendor.trim().eq_ignore_ascii_case("0x1002")
@@ -579,6 +607,7 @@ fn is_amdgpu_card_dir(dev: &Path) -> bool {
     false
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn find_amdgpu_hwmon(dev: &Path) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(dev.join("hwmon"))
         .ok()?
@@ -599,6 +628,7 @@ fn find_amdgpu_hwmon(dev: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 struct AmdGpuDevice {
     dev_dir: PathBuf,
     hwmon_dir: Option<PathBuf>,
@@ -606,6 +636,7 @@ struct AmdGpuDevice {
     peak_mem_bw_gbs: Option<f64>,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn discover_amdgpu_devices(drm_root: &Path, cpu_model: &str, allow_lspci: bool) -> Vec<AmdGpuDevice> {
     let mut entries: Vec<PathBuf> = fs::read_dir(drm_root)
         .ok()
@@ -664,6 +695,7 @@ fn discover_amdgpu_devices(drm_root: &Path, cpu_model: &str, allow_lspci: bool) 
     out
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn sample_amdgpu_device(card: &AmdGpuDevice) -> Option<GpuReading> {
     let dev = &card.dev_dir;
     let util_pct = read_u64_sysfs(&dev.join("gpu_busy_percent"))
@@ -740,6 +772,7 @@ pub fn read_amdgpu_sysfs(drm_root: &Path, cpu_model: &str) -> Vec<GpuReading> {
         .collect()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn query_nvidia_smi_exe(exe: &str) -> Option<Vec<GpuReading>> {
     let o = crate::caps::output_within(
         Command::new(exe).args([
@@ -756,6 +789,7 @@ fn query_nvidia_smi_exe(exe: &str) -> Option<Vec<GpuReading>> {
     (!parsed.is_empty()).then_some(parsed)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_nvidia_smi() -> Option<(&'static str, Vec<GpuReading>)> {
     for exe in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"] {
         if let Some(parsed) = query_nvidia_smi_exe(exe) {
@@ -765,46 +799,241 @@ fn find_nvidia_smi() -> Option<(&'static str, Vec<GpuReading>)> {
     None
 }
 
+/// Extract a quoted string value for `"key" = "value"` inside an `ioreg` block.
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_str_prop(block: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\" = \"");
+    let start = block.find(&needle)? + needle.len();
+    let tail = &block[start..];
+    let end = tail.find('"')?;
+    let val = tail[..end].trim();
+    (!val.is_empty()).then(|| super::sanitize(val))
+}
+
+/// Extract an unsigned integer for `"key" = 123` or `"key"=123` inside an `ioreg` block/dict.
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_u64_prop(text: &str, key: &str) -> Option<u64> {
+    for needle in [format!("\"{key}\" = "), format!("\"{key}\"=") ] {
+        if let Some(pos) = text.find(&needle) {
+            let tail = text[pos + needle.len()..].trim_start();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `ioreg -r -d 1 -c IOAccelerator` output into Apple Silicon `GpuReading` entries.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_apple_ioaccelerator(
+    text: &str,
+    total_ram_bytes: u64,
+    cpu_model: &str,
+) -> Vec<GpuReading> {
+    let mut out = Vec::new();
+    for block in text.split("+-o ").skip(1) {
+        let Some(stats_pos) = block.find("\"PerformanceStatistics\"") else {
+            continue;
+        };
+        let stats_line = block[stats_pos..].lines().next().unwrap_or("");
+        let util = ioreg_u64_prop(stats_line, "Device Utilization %")
+            .or_else(|| ioreg_u64_prop(stats_line, "Renderer Utilization %"));
+        let mem_in_use = ioreg_u64_prop(stats_line, "In use system memory")
+            .filter(|&v| v > 0)
+            .or_else(|| ioreg_u64_prop(stats_line, "Alloc system memory"))
+            .unwrap_or(0);
+        if util.is_none() && mem_in_use == 0 {
+            continue;
+        }
+        let base_model = ioreg_str_prop(block, "model")
+            .filter(|m| !m.is_empty())
+            .or_else(|| (!cpu_model.is_empty()).then(|| cpu_model.to_string()))
+            .unwrap_or_else(|| "Apple GPU".into());
+        let name = match ioreg_u64_prop(block, "gpu-core-count") {
+            Some(cores) if cores > 0 && !base_model.to_ascii_lowercase().contains("core") => {
+                format!("{base_model} ({cores}-core)")
+            }
+            _ => base_model,
+        };
+        let mem_bw_gbs = estimate_peak_mem_bw_gbs(&name, cpu_model);
+        out.push(GpuReading {
+            name,
+            util_pct: (util.unwrap_or(0) as f64).clamp(0.0, 100.0),
+            vram_used: mem_in_use,
+            vram_total: total_ram_bytes,
+            mem_label: "Unified".into(),
+            carveout_vram: None,
+            temp_c: None,
+            power_w: None,
+            power_limit_w: None,
+            clock_mhz: None,
+            mem_clock_mhz: None,
+            mem_bw_gbs,
+            source: "IOAccelerator".into(),
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn query_apple_gpus(total_ram_bytes: u64, cpu_model: &str) -> Vec<GpuReading> {
+    let Ok(o) = crate::caps::output_within(
+        Command::new("/usr/sbin/ioreg").args(["-r", "-d", "1", "-c", "IOAccelerator"]),
+        Duration::from_secs(2),
+    ) else {
+        return Vec::new();
+    };
+    if !o.status.success() {
+        return Vec::new();
+    }
+    parse_apple_ioaccelerator(&String::from_utf8_lossy(&o.stdout), total_ram_bytes, cpu_model)
+}
+
+/// Parse `ioreg -r -l -c IOBlockStorageDriver -d 2` output into `bsd_name -> (read_bytes, write_bytes)`.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_block_storage_io(text: &str) -> HashMap<String, (u64, u64)> {
+    let mut out = HashMap::new();
+    for block in text.split("+-o IOBlockStorageDriver").skip(1) {
+        let Some(stats_pos) = block.find("\"Statistics\"") else {
+            continue;
+        };
+        let stats_line = block[stats_pos..].lines().next().unwrap_or("");
+        let read_bytes = ioreg_u64_prop(stats_line, "Bytes (Read)").unwrap_or(0);
+        let write_bytes = ioreg_u64_prop(stats_line, "Bytes (Write)").unwrap_or(0);
+        if let Some(bsd) = ioreg_str_prop(block, "BSD Name") {
+            out.insert(bsd, (read_bytes, write_bytes));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_disks() -> HashMap<String, (u64, u64)> {
+    let Ok(o) = crate::caps::output_within(
+        Command::new("/usr/sbin/ioreg").args(["-r", "-l", "-c", "IOBlockStorageDriver", "-d", "2"]),
+        Duration::from_secs(2),
+    ) else {
+        return HashMap::new();
+    };
+    if !o.status.success() {
+        return HashMap::new();
+    }
+    parse_macos_block_storage_io(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Match a mounted device path (e.g. `/dev/nvme0n1p2` on Linux or `/dev/disk3s1s1` on macOS)
+/// to a key present in `disks`.
+fn match_mount_disk(
+    device: &str,
+    point: &str,
+    disks: &HashMap<String, (u64, u64)>,
+) -> Option<String> {
+    if let Some(d) = device_name(device) {
+        if disks.contains_key(&d) {
+            return Some(d);
+        }
+        // macOS partitions/APFS volumes look like `disk4s1` or `disk3s1s1` -> whole disk `disk4`/`disk3`.
+        if let Some(rest) = d.strip_prefix("disk")
+            && let Some(idx) = rest.find('s')
+            && idx > 0
+            && rest[..idx].bytes().all(|b| b.is_ascii_digit())
+        {
+            let whole = format!("disk{}", &rest[..idx]);
+            if disks.contains_key(&whole) {
+                return Some(whole);
+            }
+        }
+    }
+    // macOS root `/` lives on a synthesized APFS container (`disk3s1s1`) backed by physical `disk0`.
+    if point == "/" && disks.contains_key("disk0") {
+        return Some("disk0".into());
+    }
+    None
+}
+
 struct CachedGpuTopology {
+    #[cfg(not(target_os = "macos"))]
     nv_exe: Option<&'static str>,
+    #[cfg(not(target_os = "macos"))]
     amd_cards: Vec<AmdGpuDevice>,
+    #[cfg(target_os = "macos")]
+    has_apple_gpu: bool,
+    #[cfg(target_os = "macos")]
+    apple_ram_bytes: u64,
+    #[cfg(target_os = "macos")]
+    cpu_model: String,
 }
 
 fn gpu_topology() -> (&'static CachedGpuTopology, Option<Vec<GpuReading>>) {
     use std::sync::OnceLock;
     static TOPO: OnceLock<CachedGpuTopology> = OnceLock::new();
-    let mut initial_nv = None;
+    let mut initial = None;
     let topo = TOPO.get_or_init(|| {
-        let nv = find_nvidia_smi();
-        let nv_exe = nv.as_ref().map(|(exe, _)| *exe);
-        initial_nv = nv.map(|(_, readings)| readings);
         let cpu_model = read_cpu_model_name();
-        let amd_cards = discover_amdgpu_devices(Path::new("/sys/class/drm"), &cpu_model, true);
-        CachedGpuTopology { nv_exe, amd_cards }
+        #[cfg(target_os = "macos")]
+        {
+            let apple_ram_bytes = sysctl_str("hw.memsize")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let apple = query_apple_gpus(apple_ram_bytes, &cpu_model);
+            let has_apple_gpu = !apple.is_empty();
+            if has_apple_gpu {
+                initial = Some(apple);
+            }
+            CachedGpuTopology {
+                has_apple_gpu,
+                apple_ram_bytes,
+                cpu_model,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let nv = find_nvidia_smi();
+            let nv_exe = nv.as_ref().map(|(exe, _)| *exe);
+            initial = nv.map(|(_, readings)| readings);
+            let amd_cards = discover_amdgpu_devices(Path::new("/sys/class/drm"), &cpu_model, true);
+            CachedGpuTopology { nv_exe, amd_cards }
+        }
     });
-    (topo, initial_nv)
+    (topo, initial)
 }
 
-fn sample_cached_gpus(topo: &CachedGpuTopology, pre_sampled_nv: Option<Vec<GpuReading>>) -> Vec<GpuReading> {
-    let mut gpus = match pre_sampled_nv {
-        Some(nv) => nv,
-        None => topo
-            .nv_exe
-            .and_then(query_nvidia_smi_exe)
-            .unwrap_or_default(),
-    };
-    for card in &topo.amd_cards {
-        if let Some(r) = sample_amdgpu_device(card) {
-            gpus.push(r);
+fn sample_cached_gpus(topo: &CachedGpuTopology, pre_sampled: Option<Vec<GpuReading>>) -> Vec<GpuReading> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(apple) = pre_sampled {
+            return apple;
+        }
+        if topo.has_apple_gpu {
+            query_apple_gpus(topo.apple_ram_bytes, &topo.cpu_model)
+        } else {
+            Vec::new()
         }
     }
-    gpus
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut gpus = match pre_sampled {
+            Some(nv) => nv,
+            None => topo
+                .nv_exe
+                .and_then(query_nvidia_smi_exe)
+                .unwrap_or_default(),
+        };
+        for card in &topo.amd_cards {
+            if let Some(r) = sample_amdgpu_device(card) {
+                gpus.push(r);
+            }
+        }
+        gpus
+    }
 }
 
-/// One-shot GPU status query across NVIDIA (`nvidia-smi`) and AMD (`amdgpu` sysfs) using cached hardware discovery.
+/// One-shot GPU status query across NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), and Apple Silicon (`IOAccelerator`).
 pub fn query_gpus_now() -> Vec<GpuReading> {
-    let (topo, first_nv) = gpu_topology();
-    sample_cached_gpus(topo, first_nv)
+    let (topo, first) = gpu_topology();
+    sample_cached_gpus(topo, first)
 }
 
 struct SharedGpuState {
@@ -816,13 +1045,17 @@ fn shared_gpu_worker() -> &'static Arc<SharedGpuState> {
     use std::sync::{Condvar, OnceLock};
     static WORKER: OnceLock<Arc<SharedGpuState>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (topo, first_nv) = gpu_topology();
-        let initial = sample_cached_gpus(topo, first_nv);
+        let (topo, first) = gpu_topology();
+        let initial = sample_cached_gpus(topo, first);
         let state = Arc::new(SharedGpuState {
             latest: Mutex::new(initial),
             demand: (Mutex::new(Some(Instant::now())), Condvar::new()),
         });
-        if topo.nv_exe.is_some() || !topo.amd_cards.is_empty() {
+        #[cfg(target_os = "macos")]
+        let has_gpu = topo.has_apple_gpu;
+        #[cfg(not(target_os = "macos"))]
+        let has_gpu = topo.nv_exe.is_some() || !topo.amd_cards.is_empty();
+        if has_gpu {
             let st = Arc::clone(&state);
             let _ = std::thread::Builder::new()
                 .name("gpu-sampler".into())
@@ -1017,7 +1250,7 @@ fn sysctl_str(name: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_mem() -> Mem {
+pub(crate) fn read_macos_mem() -> Mem {
     let total = sysctl_str("hw.memsize")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
@@ -1035,7 +1268,7 @@ fn read_macos_mem() -> Mem {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_loadavg() -> Option<[f64; 3]> {
+pub(crate) fn read_macos_loadavg() -> Option<[f64; 3]> {
     let raw = sysctl_str("vm.loadavg")?;
     let trimmed = raw.trim_matches(&['{', '}', ' '][..]);
     parse_loadavg(trimmed)
@@ -1058,7 +1291,7 @@ pub fn macos_system_summary() -> (String, u64, u64, u64, u64) {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_cpu_times() -> Vec<CpuTimes> {
+pub(crate) fn read_macos_cpu_times() -> Vec<CpuTimes> {
     const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
     const CPU_STATE_USER: usize = 0;
     const CPU_STATE_SYSTEM: usize = 1;
@@ -1635,6 +1868,7 @@ impl PerfProvider {
     #[cfg(target_os = "macos")]
     fn sample() -> Result<Sample> {
         let cpu = read_macos_cpu_times();
+        let disks = read_macos_disks();
         let net = crate::net::read_interfaces()
             .into_iter()
             .filter(|i| {
@@ -1647,7 +1881,7 @@ impl PerfProvider {
         Ok(Sample {
             at: Instant::now(),
             cpu,
-            disks: HashMap::new(),
+            disks,
             net,
         })
     }
@@ -1876,7 +2110,7 @@ impl PerfProvider {
             let f = used as f64 / (used + avail).max(1) as f64;
             self.push(&key, f * 100.0);
             let point = super::sanitize(&m.point);
-            let dev = device_name(&m.device).filter(|d| now.disks.contains_key(d));
+            let dev = match_mount_disk(&m.device, &m.point, &now.disks);
             if let Some(d) = &dev {
                 covered.insert(d.clone());
                 covered.extend(whole_disks(d, sys));
@@ -1939,7 +2173,7 @@ impl PerfProvider {
             .filter(|(n, (r, w))| {
                 (*r > 0 || *w > 0)
                     && !covered.contains(*n)
-                    && Path::new("/sys/block").join(n).exists()
+                    && (cfg!(target_os = "macos") || Path::new("/sys/block").join(n).exists())
             })
             .map(|(n, _)| n.clone())
             .collect();
@@ -2637,5 +2871,52 @@ Pages occupied by compressor:              50000.
         );
         assert_eq!(nv_na[0].clock_mhz, None);
         assert_eq!(nv_na[0].mem_clock_mhz, None);
+    }
+
+    #[test]
+    fn parses_apple_silicon_ioaccelerator_and_m5_bandwidth() {
+        let ioreg = r#"
++-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x100000834, registered>
+    {
+      "MetalPluginName" = "AGXMetalG17G"
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=743194624,"Tiler Utilization %"=3,"Renderer Utilization %"=7,"Device Utilization %"=7,"In use system memory"=381747200}
+      "model" = "Apple M5"
+      "gpu-core-count" = 10
+    }
+"#;
+        let total = 24u64 * 1024 * 1024 * 1024;
+        let gpus = parse_apple_ioaccelerator(ioreg, total, "Apple M5");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M5 (10-core)");
+        assert_eq!(gpus[0].util_pct, 7.0);
+        assert_eq!(gpus[0].vram_used, 381_747_200);
+        assert_eq!(gpus[0].vram_total, total);
+        assert_eq!(gpus[0].mem_label, "Unified");
+        assert_eq!(gpus[0].source, "IOAccelerator");
+        assert_eq!(gpus[0].mem_bw_gbs, Some(153.0));
+    }
+
+    #[test]
+    fn parses_macos_block_storage_io_and_matches_apfs_mounts() {
+        let ioreg = r#"
++-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x10000090c>
+  |   "IOClass" = "IOBlockStorageDriver"
+  |   "Statistics" = {"Operations (Write)"=105714,"Bytes (Read)"=5288665088,"Bytes (Write)"=2792505344,"Operations (Read)"=159639}
+        "BSD Name" = "disk0"
++-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x100000999>
+  |   "Statistics" = {"Bytes (Read)"=1048576,"Bytes (Write)"=2097152}
+        "BSD Name" = "disk4"
+"#;
+        let disks = parse_macos_block_storage_io(ioreg);
+        assert_eq!(disks.get("disk0"), Some(&(5_288_665_088, 2_792_505_344)));
+        assert_eq!(disks.get("disk4"), Some(&(1_048_576, 2_097_152)));
+        assert_eq!(
+            match_mount_disk("/dev/disk3s1s1", "/", &disks).as_deref(),
+            Some("disk0")
+        );
+        assert_eq!(
+            match_mount_disk("/dev/disk4s1", "/Volumes/Scratch", &disks).as_deref(),
+            Some("disk4")
+        );
     }
 }

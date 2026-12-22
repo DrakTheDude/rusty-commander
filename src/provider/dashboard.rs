@@ -402,6 +402,11 @@ impl DashboardProvider {
                     perf::bytes(tot as f64)
                 ),
                 (Some(g), Some(t), _) => format!("GPU {g:.0}% · {t:.0}C"),
+                (Some(g), None, Some((used, tot))) if tot > 0 => format!(
+                    "GPU {g:.0}% · {}/{}",
+                    perf::bytes(used as f64),
+                    perf::bytes(tot as f64)
+                ),
                 (Some(g), None, _) => format!("GPU {g:.0}%"),
                 _ if !has_fast_sample => "GPU …".into(),
                 _ => "No GPU".into(),
@@ -501,7 +506,15 @@ impl DashboardProvider {
             _ => (
                 None,
                 vec![
-                    ("systemd units".into(), DashTone::Accent),
+                    (
+                        if cfg!(target_os = "macos") {
+                            "launchd services"
+                        } else {
+                            "systemd units"
+                        }
+                        .into(),
+                        DashTone::Accent,
+                    ),
                     ("Start / Stop / Logs".into(), DashTone::Normal),
                     ("Enter to open".into(), DashTone::Dim),
                 ],
@@ -905,50 +918,39 @@ fn collect_fast(
             s.load_1m = Some(l[0]);
         }
         if let Ok(nd) = std::fs::read_to_string("/proc/net/dev") {
-            let now = Instant::now();
-            let cur = perf::parse_net_dev(&nd);
-            if let Some((prev_t, ref prev)) = *prev_net {
-                let dt = now.duration_since(prev_t).as_secs_f64();
-                if dt > 0.1 {
-                    let mut best: Option<(String, f64, f64)> = None;
-                    for (name, rx, tx) in &cur {
-                        if name == "lo" {
-                            continue;
-                        }
-                        if let Some((_, prx, ptx)) = prev.iter().find(|(n, _, _)| n == name) {
-                            let rxb = rx.saturating_sub(*prx) as f64 / dt;
-                            let txb = tx.saturating_sub(*ptx) as f64 / dt;
-                            let score = rxb + txb;
-                            if best.as_ref().is_none_or(|(_, br, bt)| score > br + bt) {
-                                best = Some((name.clone(), rxb, txb));
-                            }
-                        }
-                    }
-                    if let Some((iface, rx, tx)) = best {
-                        s.net_iface = Some(iface);
-                        s.net_rx_bps = Some(rx);
-                        s.net_tx_bps = Some(tx);
-                    }
-                }
-            }
-            if s.net_iface.is_none()
-                && let Some((iface, _, _)) = cur.iter().find(|(n, _, _)| n != "lo")
-            {
-                s.net_iface = Some(iface.clone());
-            }
-            *prev_net = Some((now, cur));
+            let cur: Vec<(String, u64, u64)> = perf::parse_net_dev(&nd)
+                .into_iter()
+                .filter(|(n, _, _)| n != "lo")
+                .collect();
+            apply_net_sample(prev_net, cur, &mut s);
         }
         s.net_ports = count_listening_ports_proc();
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (prev_cpu, prev_net);
-        let (_, mem_used, mem_total, _, _) = perf::macos_system_summary();
-        if mem_total > 0 {
-            s.mem_used = Some(mem_used);
-            s.mem_total = Some(mem_total);
+        if let Some(cur) = perf::read_macos_cpu_times().into_iter().next() {
+            if let Some(prev) = *prev_cpu {
+                s.cpu_pct = perf::busy_between(prev, cur);
+            }
+            *prev_cpu = Some(cur);
         }
+        let m = perf::read_macos_mem();
+        if m.total > 0 {
+            s.mem_used = Some(m.total.saturating_sub(m.available));
+            s.mem_total = Some(m.total);
+        }
+        if let Some(l) = perf::read_macos_loadavg() {
+            s.load_1m = Some(l[0]);
+        }
+        if let Ok(out) =
+            caps::output_within(Command::new("netstat").args(["-ibn"]), Duration::from_secs(2))
+            && out.status.success()
+        {
+            let cur = macos_net_counters_from_netstat(&String::from_utf8_lossy(&out.stdout));
+            apply_net_sample(prev_net, cur, &mut s);
+        }
+        s.net_ports = count_listening_ports_macos();
     }
 
     // GPUs (NVIDIA / AMD APU / sysfs).
@@ -990,7 +992,8 @@ fn collect_slow(
 
     let allow = |cap: Option<&Cap>| !matches!(cap, Some(Cap::Missing(_)));
 
-    // systemd units
+    // Services (systemd on Linux, launchd on macOS)
+    #[cfg(not(target_os = "macos"))]
     if allow(caps.map(|c| &c.systemd)) && caps::in_path("systemctl") {
         let mut cmd = Command::new("systemctl");
         cmd.args([
@@ -1022,6 +1025,14 @@ fn collect_slow(
             s.svc_active = Some(active);
             s.svc_failed = Some(failed);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if allow(caps.map(|c| &c.systemd))
+        && let Some((active, failed)) = super::services::macos_service_counts()
+    {
+        s.svc_active = Some(active);
+        s.svc_failed = Some(failed);
     }
 
     if stop.load(Ordering::Acquire) {
@@ -1098,6 +1109,85 @@ fn collect_slow(
     }
 
     s
+}
+
+fn apply_net_sample(
+    prev_net: &mut Option<NetSample>,
+    cur: Vec<(String, u64, u64)>,
+    s: &mut DashSnapshot,
+) {
+    let now = Instant::now();
+    if let Some((prev_t, ref prev)) = *prev_net {
+        let dt = now.duration_since(prev_t).as_secs_f64();
+        if dt > 0.1 {
+            let mut best: Option<(String, f64, f64)> = None;
+            for (name, rx, tx) in &cur {
+                if let Some((_, prx, ptx)) = prev.iter().find(|(n, _, _)| n == name) {
+                    let rxb = rx.saturating_sub(*prx) as f64 / dt;
+                    let txb = tx.saturating_sub(*ptx) as f64 / dt;
+                    let score = rxb + txb;
+                    if best.as_ref().is_none_or(|(_, br, bt)| score > br + bt) {
+                        best = Some((name.clone(), rxb, txb));
+                    }
+                }
+            }
+            if let Some((iface, rx, tx)) = best {
+                s.net_iface = Some(iface);
+                s.net_rx_bps = Some(rx);
+                s.net_tx_bps = Some(tx);
+            }
+        }
+    }
+    if s.net_iface.is_none()
+        && let Some((iface, _, _)) = cur
+            .iter()
+            .find(|(_, rx, tx)| *rx > 0 || *tx > 0)
+            .or_else(|| cur.first())
+    {
+        s.net_iface = Some(iface.clone());
+    }
+    *prev_net = Some((now, cur));
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_net_counters_from_netstat(text: &str) -> Vec<(String, u64, u64)> {
+    let mut rows: Vec<(String, u64, u64)> = crate::net::parse_macos_netstat_ib(text)
+        .into_iter()
+        .filter(|(name, _)| name != "lo0")
+        .map(|(name, (_, _, c))| (name, c.rx_bytes, c.tx_bytes))
+        .collect();
+    rows.sort_by(|(a, _, _), (b, _, _)| {
+        let rank = |n: &str| -> u8 {
+            if n.starts_with("en") {
+                0
+            } else if n.starts_with("utun")
+                || n.starts_with("awdl")
+                || n.starts_with("llw")
+                || n.starts_with("anpi")
+                || n.starts_with("ap")
+                || n.starts_with("gif")
+                || n.starts_with("stf")
+                || n.starts_with("bridge")
+            {
+                2
+            } else {
+                1
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    rows
+}
+
+#[cfg(target_os = "macos")]
+fn count_listening_ports_macos() -> Option<usize> {
+    let out = caps::output_within(
+        Command::new("lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN"]),
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(crate::net::parse_lsof_listeners(&text).len())
 }
 
 #[cfg(target_os = "linux")]
@@ -1479,7 +1569,41 @@ mod tests {
         let mut prev_net = None;
         let mut prev_procs = None;
         let snap = collect_fast(&mut prev_cpu, &mut prev_net, &mut prev_procs, Path::new("/"));
-        assert!(snap.mem_total.is_some());
+        let mem_total = snap.mem_total.expect("mem_total must be populated");
+        let mem_used = snap.mem_used.expect("mem_used must be populated");
+        // Must be in bytes (not MiB), and used must never exceed total.
+        assert!(
+            mem_total >= 128 * 1024 * 1024,
+            "mem_total looks too small to be bytes: {mem_total}"
+        );
+        assert!(
+            mem_used <= mem_total,
+            "mem_used ({mem_used}) exceeded mem_total ({mem_total})"
+        );
+        assert!(snap.load_1m.is_some(), "load_1m should be populated");
+        assert!(snap.net_ports.is_some(), "net_ports should be populated");
+        assert!(prev_cpu.is_some(), "prev_cpu should be seeded");
         assert!(snap.cwd_total_bytes.is_some());
+    }
+
+    #[test]
+    fn macos_net_counters_prefers_en_and_skips_loopback() {
+        let netstat = "\
+Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0   16384 <Link#1>                        100000     0   50000000   100000     0   50000000     0
+gif0* 1280  <Link#2>                             0     0          0        0     0          0     0
+utun0 1380  <Link#10>                           10     0       1024       10     0       2048     0
+en0   1500  <Link#6>      aa:bb:cc:dd:ee:ff    500     0    1000000      400     0     500000     0
+";
+        let rows = macos_net_counters_from_netstat(netstat);
+        assert!(!rows.iter().any(|(n, _, _)| n == "lo0"));
+        assert_eq!(rows[0].0, "en0");
+        assert_eq!(rows[0].1, 1_000_000);
+        assert_eq!(rows[0].2, 500_000);
+
+        let mut prev = None;
+        let mut snap = DashSnapshot::default();
+        apply_net_sample(&mut prev, rows, &mut snap);
+        assert_eq!(snap.net_iface.as_deref(), Some("en0"));
     }
 }

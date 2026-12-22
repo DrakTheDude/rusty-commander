@@ -615,86 +615,192 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
             }
         }
         ReadOnlyPlan::ServiceStatus { unit } => {
-            let out = output_within(
-                Command::new("systemctl").args([
-                    "show",
-                    &unit,
-                    "--property=Id,LoadState,ActiveState,SubState,MainPID,Description",
-                    "--no-pager",
-                ]),
-                Duration::from_secs(5),
-            );
-            match out {
-                Ok(o) => {
-                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
-                    let mut map = serde_json::Map::new();
-                    for line in stdout.lines() {
-                        if let Some((k, val)) = line.split_once('=') {
-                            map.insert(k.to_string(), Value::String(val.to_string()));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let out = output_within(
+                    Command::new("systemctl").args([
+                        "show",
+                        &unit,
+                        "--property=Id,LoadState,ActiveState,SubState,MainPID,Description",
+                        "--no-pager",
+                    ]),
+                    Duration::from_secs(5),
+                );
+                match out {
+                    Ok(o) => {
+                        let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                        let mut map = serde_json::Map::new();
+                        for line in stdout.lines() {
+                            if let Some((k, val)) = line.split_once('=') {
+                                map.insert(k.to_string(), Value::String(val.to_string()));
+                            }
+                        }
+                        let active = map
+                            .get("ActiveState")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let v = json!({
+                            "status": if o.status.success() { "ok" } else { "error" },
+                            "unit": unit,
+                            "protected": is_protected_unit(&unit),
+                            "properties": map,
+                            "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                        });
+                        ToolExecution {
+                            ok: o.status.success(),
+                            mutated: false,
+                            summary: format!("{} ({active})", sanitize(&unit)),
+                            result_json: v.to_string(),
+                            postconditions: vec![],
                         }
                     }
-                    let active = map
-                        .get("ActiveState")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let v = json!({
-                        "status": if o.status.success() { "ok" } else { "error" },
-                        "unit": unit,
-                        "protected": is_protected_unit(&unit),
-                        "properties": map,
-                        "stderr": String::from_utf8_lossy(&o.stderr).trim(),
-                    });
-                    ToolExecution {
-                        ok: o.status.success(),
+                    Err(e) => ToolExecution {
+                        ok: false,
                         mutated: false,
-                        summary: format!("{} ({active})", sanitize(&unit)),
-                        result_json: v.to_string(),
+                        summary: format!("systemctl failed: {e}"),
+                        result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
                         postconditions: vec![],
-                    }
+                    },
                 }
-                Err(e) => ToolExecution {
-                    ok: false,
-                    mutated: false,
-                    summary: format!("systemctl failed: {e}"),
-                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
-                    postconditions: vec![],
-                },
+            }
+            #[cfg(target_os = "macos")]
+            {
+                match crate::provider::services::macos_resolve_target(&unit) {
+                    Some((domain, target, props)) => {
+                        let state = props
+                            .get("state")
+                            .cloned()
+                            .unwrap_or_else(|| "unknown".into());
+                        let pid = props.get("pid").cloned().unwrap_or_else(|| "0".into());
+                        let active = if state == "running" || pid != "0" {
+                            "active"
+                        } else {
+                            "inactive"
+                        };
+                        let mut map = serde_json::Map::new();
+                        map.insert("Id".into(), Value::String(unit.clone()));
+                        map.insert("Domain".into(), Value::String(domain));
+                        map.insert("Target".into(), Value::String(target));
+                        map.insert("LoadState".into(), Value::String("loaded".into()));
+                        map.insert("ActiveState".into(), Value::String(active.into()));
+                        map.insert("SubState".into(), Value::String(state.clone()));
+                        map.insert("MainPID".into(), Value::String(pid));
+                        for (k, out_k) in [
+                            ("type", "Type"),
+                            ("path", "FragmentPath"),
+                            ("program", "Program"),
+                            ("runs", "Runs"),
+                            ("last exit code", "LastExitCode"),
+                        ] {
+                            if let Some(v) = props.get(k) {
+                                map.insert(out_k.into(), Value::String(v.clone()));
+                            }
+                        }
+                        let v = json!({
+                            "status": "ok",
+                            "unit": unit,
+                            "protected": is_protected_unit(&unit),
+                            "properties": map,
+                            "stderr": "",
+                        });
+                        ToolExecution {
+                            ok: true,
+                            mutated: false,
+                            summary: format!("{} ({state})", sanitize(&unit)),
+                            result_json: v.to_string(),
+                            postconditions: vec![],
+                        }
+                    }
+                    None => ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("launchd service not found: {}", sanitize(&unit)),
+                        result_json: json!({
+                            "status": "error",
+                            "unit": unit,
+                            "protected": is_protected_unit(&unit),
+                            "error": format!("service `{}` not found in user or system launchd domain", unit),
+                        })
+                        .to_string(),
+                        postconditions: vec![],
+                    },
+                }
             }
         }
         ReadOnlyPlan::TailServiceLogs { unit, lines } => {
-            let n = lines.to_string();
-            let out = output_within(
-                Command::new("journalctl").args(["-u", &unit, "-n", &n, "--no-pager"]),
-                Duration::from_secs(5),
-            );
-            match out {
-                Ok(o) => {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    let clipped: String = text.chars().take(MAX_READ_BYTES).collect();
-                    let count = clipped.lines().count();
-                    let v = json!({
-                        "status": if o.status.success() { "ok" } else { "error" },
-                        "unit": unit,
-                        "lines": count,
-                        "logs": clipped,
-                        "stderr": String::from_utf8_lossy(&o.stderr).trim(),
-                    });
-                    ToolExecution {
-                        ok: o.status.success(),
-                        mutated: false,
-                        summary: format!("{} ({count} log lines)", sanitize(&unit)),
-                        result_json: v.to_string(),
-                        postconditions: vec![],
+            #[cfg(not(target_os = "macos"))]
+            {
+                let n = lines.to_string();
+                let out = output_within(
+                    Command::new("journalctl").args(["-u", &unit, "-n", &n, "--no-pager"]),
+                    Duration::from_secs(5),
+                );
+                match out {
+                    Ok(o) => {
+                        let text = String::from_utf8_lossy(&o.stdout);
+                        let clipped: String = text.chars().take(MAX_READ_BYTES).collect();
+                        let count = clipped.lines().count();
+                        let v = json!({
+                            "status": if o.status.success() { "ok" } else { "error" },
+                            "unit": unit,
+                            "lines": count,
+                            "logs": clipped,
+                            "stderr": String::from_utf8_lossy(&o.stderr).trim(),
+                        });
+                        ToolExecution {
+                            ok: o.status.success(),
+                            mutated: false,
+                            summary: format!("{} ({count} log lines)", sanitize(&unit)),
+                            result_json: v.to_string(),
+                            postconditions: vec![],
+                        }
                     }
+                    Err(e) => ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("journalctl failed: {e}"),
+                        result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                        postconditions: vec![],
+                    },
                 }
-                Err(e) => ToolExecution {
-                    ok: false,
-                    mutated: false,
-                    summary: format!("journalctl failed: {e}"),
-                    result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
-                    postconditions: vec![],
-                },
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let program = crate::provider::services::macos_resolve_target(&unit)
+                    .and_then(|(_, _, props)| props.get("program").cloned());
+                match crate::provider::services::macos_read_service_logs(
+                    &unit,
+                    program.as_deref(),
+                    lines,
+                    "1h",
+                ) {
+                    Ok(text) => {
+                        let clipped: String = text.chars().take(MAX_READ_BYTES).collect();
+                        let count = clipped.lines().count();
+                        let v = json!({
+                            "status": "ok",
+                            "unit": unit,
+                            "lines": count,
+                            "logs": clipped,
+                            "stderr": "",
+                        });
+                        ToolExecution {
+                            ok: true,
+                            mutated: false,
+                            summary: format!("{} ({count} log lines)", sanitize(&unit)),
+                            result_json: v.to_string(),
+                            postconditions: vec![],
+                        }
+                    }
+                    Err(e) => ToolExecution {
+                        ok: false,
+                        mutated: false,
+                        summary: format!("log show failed: {e}"),
+                        result_json: json!({"status": "error", "error": e.to_string()}).to_string(),
+                        postconditions: vec![],
+                    },
+                }
             }
         }
         ReadOnlyPlan::ListContainers { all, view } => {
@@ -908,38 +1014,35 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
         }
         ReadOnlyPlan::DiskUsage { path } => {
             let p_str = path.display().to_string();
+            // POSIX `-P -k` works identically on GNU coreutils (Linux) and BSD df (macOS),
+            // whereas `-B1` is a GNU extension rejected by macOS df.
             match output_within(
-                Command::new("df").args(["-P", "-B1", &p_str]),
+                Command::new("df").args(["-P", "-k", &p_str]),
                 Duration::from_secs(3),
             ) {
                 Ok(o) if o.status.success() => {
                     let stdout = String::from_utf8_lossy(&o.stdout);
-                    let data_line = stdout.lines().nth(1).unwrap_or("");
-                    let cols: Vec<&str> = data_line.split_whitespace().collect();
-                    if cols.len() >= 6 {
-                        let total: u64 = cols[1].parse().unwrap_or(0);
-                        let used: u64 = cols[2].parse().unwrap_or(0);
-                        let avail: u64 = cols[3].parse().unwrap_or(0);
-                        let pct = cols[4];
-                        let mount = cols[5];
+                    if let Some(df) = parse_df_posix_k(&stdout) {
                         let gb = |b: u64| (b as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
                         ToolExecution {
                             ok: true,
                             mutated: false,
                             summary: format!(
-                                "{mount}: {} / {} GiB ({pct}, {} GiB free)",
-                                gb(used),
-                                gb(total),
-                                gb(avail)
+                                "{}: {} / {} GiB ({}, {} GiB free)",
+                                df.mount,
+                                gb(df.used_bytes),
+                                gb(df.total_bytes),
+                                df.used_pct,
+                                gb(df.avail_bytes)
                             ),
                             result_json: json!({
                                 "status": "ok",
-                                "filesystem": cols[0],
-                                "mount": mount,
-                                "total_gib": gb(total),
-                                "used_gib": gb(used),
-                                "avail_gib": gb(avail),
-                                "used_pct": pct,
+                                "filesystem": df.filesystem,
+                                "mount": df.mount,
+                                "total_gib": gb(df.total_bytes),
+                                "used_gib": gb(df.used_bytes),
+                                "avail_gib": gb(df.avail_bytes),
+                                "used_pct": df.used_pct,
                             })
                             .to_string(),
                             postconditions: vec![],
@@ -1790,6 +1893,86 @@ pub fn execute_read_only(plan: ReadOnlyPlan) -> ToolExecution {
                 postconditions: vec![],
             },
         },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DfEntry {
+    filesystem: String,
+    total_bytes: u64,
+    used_bytes: u64,
+    avail_bytes: u64,
+    used_pct: String,
+    mount: String,
+}
+
+/// Parse POSIX `df -P -k` output (1024-byte blocks), preserving spaces in mount paths
+/// (e.g. `/Volumes/My Drive`) and filesystem names (e.g. `map auto_home`).
+fn parse_df_posix_k(stdout: &str) -> Option<DfEntry> {
+    let data_line = stdout.lines().nth(1)?.trim();
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    if cols.len() < 6 {
+        return None;
+    }
+    // Anchor on the `(1024-blocks, Used, Available, Capacity%)` quartet.
+    let anchor = (1..cols.len().saturating_sub(4)).find(|&i| {
+        cols[i].parse::<u64>().is_ok()
+            && cols[i + 1].parse::<u64>().is_ok()
+            && cols[i + 2].parse::<u64>().is_ok()
+            && (cols[i + 3].ends_with('%') || cols[i + 3] == "-")
+    })?;
+    let total_k: u64 = cols[anchor].parse().ok()?;
+    let used_k: u64 = cols[anchor + 1].parse().ok()?;
+    let avail_k: u64 = cols[anchor + 2].parse().ok()?;
+    Some(DfEntry {
+        filesystem: cols[..anchor].join(" "),
+        total_bytes: total_k.saturating_mul(1024),
+        used_bytes: used_k.saturating_mul(1024),
+        avail_bytes: avail_k.saturating_mul(1024),
+        used_pct: cols[anchor + 3].to_string(),
+        mount: cols[anchor + 4..].join(" "),
+    })
+}
+
+#[cfg(test)]
+mod df_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_and_macos_posix_df_k_including_spaces() {
+        let mac = "\
+Filesystem     1024-blocks     Used Available Capacity  Mounted on
+/dev/disk3s1s1   971298980 13400000 904000000     2%    /
+";
+        let e = parse_df_posix_k(mac).expect("parse macOS df -P -k");
+        assert_eq!(e.filesystem, "/dev/disk3s1s1");
+        assert_eq!(e.total_bytes, 971_298_980 * 1024);
+        assert_eq!(e.used_bytes, 13_400_000 * 1024);
+        assert_eq!(e.avail_bytes, 904_000_000 * 1024);
+        assert_eq!(e.used_pct, "2%");
+        assert_eq!(e.mount, "/");
+
+        let spaced = "\
+Filesystem     1024-blocks     Used Available Capacity  Mounted on
+map auto_home     1048576   262144    786432    25%    /Volumes/My External Drive
+";
+        let e2 = parse_df_posix_k(spaced).expect("parse df with spaces");
+        assert_eq!(e2.filesystem, "map auto_home");
+        assert_eq!(e2.total_bytes, 1024 * 1024 * 1024);
+        assert_eq!(e2.used_pct, "25%");
+        assert_eq!(e2.mount, "/Volumes/My External Drive");
+    }
+
+    #[test]
+    fn disk_usage_tool_runs_on_root() {
+        let out = execute_read_only(ReadOnlyPlan::DiskUsage {
+            path: std::path::PathBuf::from("/"),
+        });
+        assert!(out.ok, "get_disk_usage failed: {}", out.summary);
+        let v: serde_json::Value = serde_json::from_str(&out.result_json).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(v["total_gib"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(v["mount"], "/");
     }
 }
 

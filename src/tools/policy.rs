@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::caps::output_within;
 use crate::provider::sanitize;
 
-const PROTECTED_UNITS: [&str; 13] = [
+const PROTECTED_UNITS: [&str; 21] = [
     "sshd",
     "ssh",
     "systemd-journald",
@@ -23,6 +23,15 @@ const PROTECTED_UNITS: [&str; 13] = [
     "systemd-networkd",
     "polkit",
     "systemd-resolved",
+    // macOS critical launchd daemons
+    "com.apple.windowserver",
+    "com.apple.loginwindow",
+    "com.apple.opendirectoryd",
+    "com.apple.launchd",
+    "com.apple.configd",
+    "com.apple.fseventsd",
+    "com.apple.securityd",
+    "com.openssh.sshd",
 ];
 
 const PROTECTED_DAEMON_COMMS: [&str; 15] = [

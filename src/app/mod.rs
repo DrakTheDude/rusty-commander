@@ -676,7 +676,7 @@ impl App {
         rows.push(("Subsystems".into(), String::new()));
         for (name, cap) in [
             ("sudo", &caps.sudo),
-            ("systemd", &caps.systemd),
+            (crate::caps::SERVICE_MGR_LABEL, &caps.systemd),
             ("docker", &caps.docker),
             ("llm", &caps.llm),
             ("k8s", &caps.k8s),

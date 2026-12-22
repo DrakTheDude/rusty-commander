@@ -3,6 +3,22 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.8] - 2026-12-22
+
+### Added
+- **macOS `launchd` Services Backend (`src/provider/services.rs`, `src/caps.rs`, `src/provider/dashboard.rs`, `src/tools/`):**
+  - Full `Services` panel support on macOS backed by `launchctl`: lists user LaunchAgents (`launchctl list`) and system LaunchDaemons (`launchctl print system`) alongside disabled states (`launchctl print-disabled`), grouped into **Failed → Active → Inactive** with 3rd-party/user services sorted ahead of built-in `com.apple.*` daemons.
+  - Supports `F5 Start` (`kickstart`), `F6 Restart` (`kickstart -k`), `F7 Stop` (`kill SIGTERM`), `F8 Enable/Disable`, `F4 Edit` (with SIP read-only guard for `/System/*` plists), `F3` Details (`launchctl print`), and `Enter` Logs (plist log paths or `/usr/bin/log show` unified logs), verifying live post-action state.
+  - Shows a green **`launchd`** top-bar badge and live Dashboard running/failed counts on macOS, wires `get_service_status`, `tail_service_logs`, and `restart_service` Agent/MCP tools to `launchd`, and adds critical macOS system daemons to `PROTECTED_UNITS`.
+- **Apple Silicon GPU Telemetry & macOS Disk I/O (`src/provider/perf.rs`, `src/provider/dashboard.rs`):**
+  - Native Apple Silicon GPU telemetry via `ioreg -r -d 1 -c IOAccelerator` (no `sudo` required): reports GPU model & core count, live `Device Utilization %`, and `Unified` memory usage across **Performance**, **Dashboard**, and Agent/MCP `get_gpu_status`.
+  - Native macOS disk I/O throughput via `ioreg -r -l -c IOBlockStorageDriver` with APFS container/slice matching (`/dev/disk3s1s1` → `disk0`), enabling live Read/Write rates, graphs, and `F4` space ↔ I/O toggle on macOS `Storage` rows.
+  - Wired macOS `sysctl` hardware detection (`machdep.cpu.brand_string` + `hw.memsize`) and Apple M1–M5 memory bandwidth estimates into `probe_hardware_summary` for Agent Bench exports and cockpit display.
+
+### Fixed
+- **macOS `get_disk_usage` BSD `df` Compatibility (`src/tools/readonly.rs`):** Replaced GNU-only `df -P -B1` with POSIX `df -P -k` and a space-safe parser (`parse_df_posix_k`) so disk usage checks work cleanly on both Linux and macOS (including mount paths with spaces).
+- **macOS Dashboard RAM & Live Metrics (`src/provider/dashboard.rs`, `src/provider/perf.rs`):** Fixed the macOS Dashboard RAM tile unpacking swapped MiB values as bytes, and wired live macOS CPU %, 1m load average, `netstat -ibn` network throughput (preferring `en*`), and `lsof` TCP listening port counts into `collect_fast()`.
+
 ## [2.0.7] - 2026-12-22
 
 ### Improved
