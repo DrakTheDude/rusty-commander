@@ -2690,10 +2690,22 @@ fn draw_agent_full_workbench(
         ));
     }
     let meter_w = if hw_w >= 38 { 10 } else { 8 };
-    let val_room = hw_w.saturating_sub(5 + meter_w + 2);
+    let mlbl = d
+        .gpu
+        .as_ref()
+        .map(|g| {
+            if g.mem_label.is_empty() {
+                "VRAM"
+            } else {
+                g.mem_label.as_str()
+            }
+        })
+        .unwrap_or("VRAM");
+    let lbl_w = mlbl.chars().count().max(4) + 1;
+    let val_room = hw_w.saturating_sub(lbl_w + meter_w + 2);
     if let Some(gpu) = &d.gpu {
         let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
-        let mut prefix = vec![Span::styled("GPU  ", t.label)];
+        let mut prefix = vec![Span::styled(format!("{:<lbl_w$}", "GPU"), t.label)];
         if t.rich {
             prefix.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
         } else {
@@ -2721,12 +2733,7 @@ fn draw_agent_full_workbench(
             let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
             let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
             let tot_g = gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
-            let mlbl = if gpu.mem_label.is_empty() {
-                "VRAM"
-            } else {
-                gpu.mem_label.as_str()
-            };
-            let mut vprefix = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
+            let mut vprefix = vec![Span::styled(format!("{mlbl:<lbl_w$}"), t.label)];
             if t.rich {
                 vprefix.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
             } else {
@@ -2743,7 +2750,7 @@ fn draw_agent_full_workbench(
     }
     if d.ctx_limit > 0 {
         let cfrac = (d.last_ctx_tokens as f64 / d.ctx_limit as f64).clamp(0.0, 1.0);
-        let mut cprefix = vec![Span::styled("CTX  ", t.label)];
+        let mut cprefix = vec![Span::styled(format!("{:<lbl_w$}", "CTX"), t.label)];
         if t.rich {
             cprefix.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
         } else {
@@ -2762,7 +2769,10 @@ fn draw_agent_full_workbench(
         };
         hw_lines.push(right_pad_line(cprefix, c_info, t.panel));
     }
-    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+    let is_unified = d
+        .gpu
+        .as_ref()
+        .is_some_and(|g| matches!(g.mem_label.as_str(), "GTT" | "Unified"));
     let bw = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs);
     let mclk = (!is_unified)
         .then(|| d.gpu.as_ref().and_then(|g| g.mem_clock_mhz))
@@ -3165,6 +3175,18 @@ fn draw_agent_details(
         spans.push(Span::styled(val, val_style));
         Line::from(spans)
     };
+    let mlbl = d
+        .gpu
+        .as_ref()
+        .map(|g| {
+            if g.mem_label.is_empty() {
+                "VRAM"
+            } else {
+                g.mem_label.as_str()
+            }
+        })
+        .unwrap_or("VRAM");
+    let lbl_w = mlbl.chars().count().max(4) + 1;
     if let Some(gpu) = &d.gpu {
         let ufrac = (gpu.util_pct / 100.0).clamp(0.0, 1.0);
         let mut gpu_info = format!("{:>3.0}%", gpu.util_pct);
@@ -3178,7 +3200,7 @@ fn draw_agent_details(
         if let Some(w) = gpu.power_w {
             gpu_info.push_str(&format!(" · {w:.0}W"));
         }
-        let mut prefix = vec![Span::styled("GPU  ", t.label)];
+        let mut prefix = vec![Span::styled(format!("{:<lbl_w$}", "GPU"), t.label)];
         if t.rich {
             prefix.extend(gauge_line(&fmt_meter(ufrac, meter_w), t).spans);
         } else {
@@ -3189,12 +3211,7 @@ fn draw_agent_details(
             let vfrac = (gpu.vram_used as f64 / gpu.vram_total as f64).clamp(0.0, 1.0);
             let used_g = gpu.vram_used as f64 / (1024.0 * 1024.0 * 1024.0);
             let tot_g = gpu.vram_total as f64 / (1024.0 * 1024.0 * 1024.0);
-            let mlbl = if gpu.mem_label.is_empty() {
-                "VRAM"
-            } else {
-                gpu.mem_label.as_str()
-            };
-            let mut prefix = vec![Span::styled(format!("{mlbl:<5}"), t.label)];
+            let mut prefix = vec![Span::styled(format!("{mlbl:<lbl_w$}"), t.label)];
             if t.rich {
                 prefix.extend(gauge_line(&fmt_meter(vfrac, meter_w), t).spans);
             } else {
@@ -3209,7 +3226,7 @@ fn draw_agent_details(
     } else {
         0.0
     };
-    let mut c_prefix = vec![Span::styled("CTX  ", t.label)];
+    let mut c_prefix = vec![Span::styled(format!("{:<lbl_w$}", "CTX"), t.label)];
     if t.rich {
         c_prefix.extend(gauge_line(&fmt_meter(cfrac, meter_w), t).spans);
     } else {
@@ -3223,8 +3240,11 @@ fn draw_agent_details(
     );
     gauge_lines.push(right_pad_line(c_prefix, c_info, t.panel));
 
-    // Hardware memory bandwidth & clock line right-aligned to match GPU/GTT/CTX.
-    let is_unified = d.gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+    // Hardware memory bandwidth & clock line right-aligned to match GPU/GTT/Unified/CTX.
+    let is_unified = d
+        .gpu
+        .as_ref()
+        .is_some_and(|g| matches!(g.mem_label.as_str(), "GTT" | "Unified"));
     let bw = d.gpu.as_ref().and_then(|g| g.mem_bw_gbs).or(d.hw.peak_mem_bw_gbs);
     let mclk = (!is_unified)
         .then(|| d.gpu.as_ref().and_then(|g| g.mem_clock_mhz))
@@ -3602,30 +3622,62 @@ fn draw_rich_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Th
         axis_cell.set_fg(axis_fg);
     }
 
-    // 2. Smooth 1/8-block vertical-gradient area fill for primary series + subtle 50% gridline.
+    // 2. Vertical-gradient area fill for primary series + subtle 50% gridline.
+    // On macOS Terminal.app (`solid_graph_cells`), CoreText renders `▁..▇` lower blocks with a
+    // 2px descender gap below the glyph baseline; using solid background-colored space cells keeps
+    // every row seam-free and flush along the bottom axis.
     let total_steps = (plot_h as f64) * 8.0;
     for (col_idx, sample) in primary.iter().enumerate() {
         let x = plot_x + col_idx as u16;
-        let fill_steps = sample
-            .map(|v| ((v / max_val).clamp(0.0, 1.0) * total_steps).round() as usize)
-            .unwrap_or(0);
-        for r in 0..plot_h {
-            let y = area.y + r;
-            let row_from_bottom = (plot_h - 1 - r) as usize;
-            let row_lo = row_from_bottom * 8;
-            let frac_y = (row_from_bottom as f32 + 0.5) / (plot_h as f32);
-            let cell = &mut buf[(x, y)];
-            if fill_steps > row_lo {
-                let sub = (fill_steps - row_lo).min(8);
-                let col = rich_heat_color(frac_y, t);
-                cell.set_symbol(BLOCKS[sub]);
-                cell.set_fg(col);
-                // Set bg=col on full blocks so fractional DPI/line-height in Windows Terminal/WSL
-                // never reveals a 1px horizontal background seam between stacked graph rows.
-                cell.set_bg(if sub == 8 { col } else { base_bg });
-            } else if y == mid_row && plot_h >= 4 && col_idx % 2 == 0 {
-                cell.set_symbol("·");
-                cell.set_fg(grid_fg);
+        if t.solid_graph_cells {
+            let filled_rows = sample
+                .map(|v| {
+                    if v <= 0.0 {
+                        0
+                    } else {
+                        ((v / max_val).clamp(0.0, 1.0) * plot_h as f64)
+                            .round()
+                            .clamp(1.0, plot_h as f64) as usize
+                    }
+                })
+                .unwrap_or(0);
+            for r in 0..plot_h {
+                let y = area.y + r;
+                let row_from_bottom = (plot_h - 1 - r) as usize;
+                let frac_y = (row_from_bottom as f32 + 0.5) / (plot_h as f32);
+                let cell = &mut buf[(x, y)];
+                if row_from_bottom < filled_rows {
+                    let col = rich_heat_color(frac_y, t);
+                    cell.set_symbol(" ");
+                    cell.set_fg(col);
+                    cell.set_bg(col);
+                } else if y == mid_row && plot_h >= 4 && col_idx % 2 == 0 {
+                    cell.set_symbol("·");
+                    cell.set_fg(grid_fg);
+                }
+            }
+        } else {
+            let fill_steps = sample
+                .map(|v| ((v / max_val).clamp(0.0, 1.0) * total_steps).round() as usize)
+                .unwrap_or(0);
+            for r in 0..plot_h {
+                let y = area.y + r;
+                let row_from_bottom = (plot_h - 1 - r) as usize;
+                let row_lo = row_from_bottom * 8;
+                let frac_y = (row_from_bottom as f32 + 0.5) / (plot_h as f32);
+                let cell = &mut buf[(x, y)];
+                if fill_steps > row_lo {
+                    let sub = (fill_steps - row_lo).min(8);
+                    let col = rich_heat_color(frac_y, t);
+                    cell.set_symbol(BLOCKS[sub]);
+                    cell.set_fg(col);
+                    // Set bg=col on full blocks so fractional DPI/line-height in Windows Terminal/WSL
+                    // never reveals a 1px horizontal background seam between stacked graph rows.
+                    cell.set_bg(if sub == 8 { col } else { base_bg });
+                } else if y == mid_row && plot_h >= 4 && col_idx % 2 == 0 {
+                    cell.set_symbol("·");
+                    cell.set_fg(grid_fg);
+                }
             }
         }
     }
@@ -3646,12 +3698,18 @@ fn draw_rich_graph(f: &mut Frame, area: Rect, g: &crate::provider::Graph, t: &Th
             let y = area.y + plot_h - 1 - row_from_bottom as u16;
             let sub = if steps == 0 { 1 } else { ((steps - 1) % 8) + 1 };
             let cell = &mut buf[(x, y)];
-            // If sitting inside a full primary block, keep primary fill as bg and draw a crisp top/bottom marker.
-            if cell.symbol() == "█" {
-                let p_col = cell.fg;
+            // If sitting inside a full primary block, keep primary fill as bg and draw a crisp marker.
+            if cell.symbol() == "█" || (t.solid_graph_cells && cell.bg != base_bg) {
+                let p_col = if cell.symbol() == "█" { cell.fg } else { cell.bg };
                 cell.set_bg(p_col);
                 cell.set_fg(sec_fg);
-                cell.set_symbol(if sub >= 5 { "▀" } else { "▄" });
+                cell.set_symbol(if t.solid_graph_cells {
+                    "▪"
+                } else if sub >= 5 {
+                    "▀"
+                } else {
+                    "▄"
+                });
             } else {
                 cell.set_fg(sec_fg);
                 cell.set_symbol(if sub >= 6 {
@@ -5446,6 +5504,7 @@ mod tests {
                 colors: crate::theme::ColorCaps::Color256,
                 limited_font: false,
                 ascii: false,
+                solid_graph_cells: false,
             },
         )
         .unwrap();
@@ -5475,5 +5534,38 @@ mod tests {
             "expected smooth block bar in Classic Rich mode, got {:?}",
             bot_c.symbol()
         );
+
+        // macOS Apple Terminal.app uses solid background cells (no `▁..▇` descender seams).
+        let apple_caps = crate::theme::TermCaps::from_env_locale(
+            Some("xterm-256color"),
+            None,
+            Some("Apple_Terminal"),
+            false,
+            Some("en_US.UTF-8"),
+        );
+        assert!(apple_caps.solid_graph_cells);
+        let mut t_apple = Theme::by_name_for("Black", apple_caps).unwrap();
+        t_apple.rich = true;
+        let mut term_a = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        term_a
+            .draw(|f| draw_graph(f, f.area(), &g, &t_apple))
+            .unwrap();
+        let buf_a = term_a.backend().buffer();
+        let bot_a = &buf_a[(49, 7)];
+        assert_eq!(bot_a.symbol(), " ");
+        assert!(matches!(bot_a.bg, Color::Indexed(_)));
+        // Ensure zero lower-block glyphs appear in the plot area under Apple_Terminal.
+        for y in 0..8 {
+            for x in 5..50 {
+                assert!(
+                    !matches!(
+                        buf_a[(x, y)].symbol(),
+                        "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇" | "█"
+                    ),
+                    "unexpected block glyph {:?} at ({x},{y}) in Apple_Terminal mode",
+                    buf_a[(x, y)].symbol()
+                );
+            }
+        }
     }
 }

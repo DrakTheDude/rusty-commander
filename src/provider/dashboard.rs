@@ -172,7 +172,7 @@ impl Collector {
                         if cached_apps.is_none() {
                             cached_apps = super::apps::AppsProvider::new()
                                 .ok()
-                                .map(|p| p.items().len());
+                                .map(|p| p.app_count());
                         }
                         Some(collect_slow(caps_now.as_ref(), cached_apps, &stop_w))
                     } else {
@@ -768,14 +768,34 @@ impl DashboardProvider {
                 snap.app_count
                     .map(|n| {
                         format!(
-                            "{n} desktop launcher{}",
+                            "{n} {}{}",
+                            if cfg!(target_os = "macos") {
+                                "installed app"
+                            } else {
+                                "desktop launcher"
+                            },
                             if n == 1 { "" } else { "s" }
                         )
                     })
-                    .unwrap_or_else(|| "Desktop launchers".into()),
+                    .unwrap_or_else(|| {
+                        if cfg!(target_os = "macos") {
+                            "Installed apps"
+                        } else {
+                            "Desktop launchers"
+                        }
+                        .into()
+                    }),
                 DashTone::Accent,
             ),
-            (".desktop · CLI tools".into(), DashTone::Normal),
+            (
+                if cfg!(target_os = "macos") {
+                    ".app · Cargo · Homebrew"
+                } else {
+                    ".desktop · Cargo · CLI"
+                }
+                .into(),
+                DashTone::Normal,
+            ),
             ("Enter to open".into(), DashTone::Dim),
         ];
 
@@ -1483,7 +1503,15 @@ mod tests {
         assert!(cards[5].lines[0].0.contains("eth0"));
         assert_eq!(cards[7].badge, "1 RUN");
         assert!(cards[9].lines[0].0.contains("last: timeout"));
-        assert!(cards[10].lines[0].0.contains("24 desktop launchers"));
+        assert!(
+            cards[10].lines[0]
+                .0
+                .contains(if cfg!(target_os = "macos") {
+                    "24 installed apps"
+                } else {
+                    "24 desktop launchers"
+                })
+        );
 
         // Phase 0: Performance shows CPU + meter, Files shows disk + meter, Agent shows model.
         assert!(cards[0].meter.is_some());
@@ -1556,7 +1584,14 @@ mod tests {
         assert_eq!(cards[2].lines[1].0, "1 failed unit");
         assert_eq!(cards[5].lines[1].0, "1 listening port");
         assert_eq!(cards[9].lines[1].0, "1 match");
-        assert_eq!(cards[10].lines[0].0, "1 desktop launcher");
+        assert_eq!(
+            cards[10].lines[0].0,
+            if cfg!(target_os = "macos") {
+                "1 installed app"
+            } else {
+                "1 desktop launcher"
+            }
+        );
         // Configured LLM model absent from live server -> MODEL? warning badge.
         assert_eq!(cards[8].badge, "MODEL?");
         assert_eq!(cards[8].badge_tone, DashTone::Warn);

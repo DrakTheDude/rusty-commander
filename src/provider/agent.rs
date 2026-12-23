@@ -762,7 +762,9 @@ impl AgentProvider {
             .gpu_sampler
             .as_ref()
             .and_then(|s| s.get().into_iter().next());
-        let is_unified = gpu.as_ref().is_some_and(|g| g.mem_label == "GTT");
+        let is_unified = gpu
+            .as_ref()
+            .is_some_and(|g| matches!(g.mem_label.as_str(), "GTT" | "Unified"));
         let start_mclk_mhz = (!is_unified)
             .then(|| gpu.as_ref().and_then(|g| g.mem_clock_mhz))
             .flatten();
@@ -1551,7 +1553,7 @@ impl Provider for AgentProvider {
                         .and_then(|s| s.get().into_iter().next());
                     if let Some(b) = &mut self.active_bench {
                         if let Some(g) = &live_gpu {
-                            let is_unified = g.mem_label == "GTT";
+                            let is_unified = matches!(g.mem_label.as_str(), "GTT" | "Unified");
                             if !is_unified
                                 && let Some(m) = g.mem_clock_mhz
                             {
@@ -1598,7 +1600,7 @@ impl Provider for AgentProvider {
                         .and_then(|s| s.get().into_iter().next());
                     if let Some(b) = &mut self.active_bench {
                         if let Some(g) = &live_gpu {
-                            let is_unified = g.mem_label == "GTT";
+                            let is_unified = matches!(g.mem_label.as_str(), "GTT" | "Unified");
                             if !is_unified
                                 && let Some(m) = g.mem_clock_mhz
                             {
@@ -1637,7 +1639,7 @@ impl Provider for AgentProvider {
                     if let Some(gpu) = &final_gpu {
                         res.vram_used_mib = Some(gpu.vram_used / (1024 * 1024));
                         if let Some(b) = &mut self.active_bench {
-                            let is_unified = gpu.mem_label == "GTT";
+                            let is_unified = matches!(gpu.mem_label.as_str(), "GTT" | "Unified");
                             if !is_unified
                                 && let Some(m) = gpu.mem_clock_mhz
                             {

@@ -3,6 +3,19 @@
 All notable changes to **rusty-commander** are documented in this file.
 Versions follow semantic versioning (`MAJOR.MINOR.PATCH` — minor bumps add features, patch bumps fix bugs).
 
+## [2.0.9] - 2026-12-22
+
+### Added
+- **Grouped `Applications` with Cargo, Homebrew & macOS Uninstall (`src/provider/apps.rs`, `src/provider/dashboard.rs`):**
+  - Grouped `Applications` with `░▒▓ … (N) ▓▒░` section dividers across both Linux and macOS: **`User Apps`**, **`Cargo Crates`**, **`Homebrew`** *(macOS)*, and **`System Apps`** (automatically classifying `/Applications/Safari.app` and other `/System/*` symlinks under `System Apps`).
+  - Reads `$CARGO_HOME/.crates2.json` (zero subprocesses, cross-platform) to list `cargo install` binaries with version tags, `F5 Run`, and `F8 Uninstall` (`cargo uninstall`).
+  - Reads top-level Homebrew formulae (`INSTALL_RECEIPT.json` `installed_on_request: true`, zero subprocesses) on macOS with versions and `F8 Uninstall` (`brew uninstall`), plus `Info.plist` version/Bundle ID details and working `F8 Uninstall` for user `.app` bundles (via `brew uninstall --cask` when Homebrew-managed, or `rm -rf` / `sudo rm -rf`, while keeping SIP-protected system apps safely withheld).
+  - Updated Dashboard `Applications` count to exclude header rows and display macOS-native wording (`installed apps` / `.app · Cargo · Homebrew`).
+
+### Fixed
+- **Unified Memory Gauge Alignment (`src/ui.rs`, `src/provider/agent.rs`):** Dynamically sized the `Hardware & Context` label column in both `Detail` and `Full` views so 7-char `Unified` no longer hugs or shifts its gauge bar relative to `GPU` and `CTX`, and recognized `Unified` alongside `GTT` so Apple Silicon reports `24G Unified` consistently across telemetry and Bench receipts.
+- **Seam-Free Rich Graphs in macOS `Terminal.app` (`src/theme.rs`, `src/ui.rs`):** Auto-detected `TERM_PROGRAM=Apple_Terminal` (`TermCaps::solid_graph_cells`) to render Rich area graphs with solid background cells (`" "` + `bg`), eliminating CoreText `▁..▇` descender hairlines and uneven bottom rows while preserving smooth 1/8-block sub-cell gradients in Ghostty, iTerm2, WezTerm, Kitty, Alacritty, and Windows Terminal.
+
 ## [2.0.8] - 2026-12-22
 
 ### Added

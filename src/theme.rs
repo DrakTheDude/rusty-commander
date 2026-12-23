@@ -27,6 +27,10 @@ pub struct TermCaps {
     pub limited_font: bool,
     /// True when pure 7-bit ASCII is requested (`--ascii`, `DisplayMode::Ascii`, or non-UTF-8 locale).
     pub ascii: bool,
+    /// True on macOS built-in `Terminal.app` (`TERM_PROGRAM=Apple_Terminal`), where CoreText
+    /// renders `▁..▇` lower blocks with a 2px descender gap; Rich graphs use solid background cells
+    /// instead to avoid horizontal seams and uneven bottom rows.
+    pub solid_graph_cells: bool,
 }
 
 impl TermCaps {
@@ -35,6 +39,7 @@ impl TermCaps {
             colors: ColorCaps::TrueColor,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -43,6 +48,7 @@ impl TermCaps {
             colors: ColorCaps::Ansi16,
             limited_font: true,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -51,6 +57,7 @@ impl TermCaps {
             colors: ColorCaps::Ansi16,
             limited_font: true,
             ascii: true,
+            solid_graph_cells: false,
         }
     }
 
@@ -72,11 +79,15 @@ impl TermCaps {
         use crate::config::DisplayMode;
         match mode {
             DisplayMode::Auto => self,
-            DisplayMode::TrueColor => Self::full(),
+            DisplayMode::TrueColor => Self {
+                solid_graph_cells: self.solid_graph_cells,
+                ..Self::full()
+            },
             DisplayMode::Color256 => Self {
                 colors: ColorCaps::Color256,
                 limited_font: false,
                 ascii: false,
+                solid_graph_cells: self.solid_graph_cells,
             },
             DisplayMode::Ansi16 => Self::linux_console(),
             DisplayMode::Ascii => Self::ascii_console(),
@@ -162,6 +173,7 @@ impl TermCaps {
                 colors: ColorCaps::Color256,
                 limited_font: false,
                 ascii: false,
+                solid_graph_cells: false,
             }
         } else if term_lc.is_empty() {
             Self::linux_console()
@@ -170,9 +182,13 @@ impl TermCaps {
                 colors: ColorCaps::Ansi16,
                 limited_font: false,
                 ascii: false,
+                solid_graph_cells: false,
             }
         };
 
+        if tp_lc == "apple_terminal" {
+            caps.solid_graph_cells = true;
+        }
         if non_utf8_locale {
             caps.limited_font = true;
             caps.ascii = true;
@@ -257,6 +273,8 @@ pub struct Theme {
     pub limited_font: bool,
     /// True when pure 7-bit ASCII output is enabled (`--ascii`, `DisplayMode::Ascii`, or `LANG=C`).
     pub ascii: bool,
+    /// True on macOS `Terminal.app` to draw Rich graph bars with solid background cells (no block seams).
+    pub solid_graph_cells: bool,
 }
 
 const fn rgb(hex: u32) -> Color {
@@ -299,6 +317,7 @@ impl Theme {
         };
         t.limited_font = caps.limited_font || caps.ascii;
         t.ascii = caps.ascii;
+        t.solid_graph_cells = caps.solid_graph_cells;
         if t.limited_font {
             t.border_type = BorderType::Plain;
             t.border_type_active = BorderType::Double;
@@ -311,6 +330,7 @@ impl Theme {
         let mut t = Self::classic();
         t.limited_font = caps.limited_font || caps.ascii;
         t.ascii = caps.ascii;
+        t.solid_graph_cells = caps.solid_graph_cells;
         t
     }
 
@@ -323,6 +343,7 @@ impl Theme {
         };
         t.limited_font = caps.limited_font || caps.ascii;
         t.ascii = caps.ascii;
+        t.solid_graph_cells = caps.solid_graph_cells;
         if t.limited_font {
             t.border_type = BorderType::Plain;
             t.border_type_active = BorderType::Double;
@@ -339,6 +360,7 @@ impl Theme {
         };
         t.limited_font = caps.limited_font || caps.ascii;
         t.ascii = caps.ascii;
+        t.solid_graph_cells = caps.solid_graph_cells;
         if t.limited_font {
             t.border_type = BorderType::Plain;
             t.border_type_active = BorderType::Double;
@@ -512,6 +534,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -605,6 +628,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -686,6 +710,7 @@ impl Theme {
             rich: false,
             limited_font: true,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -759,6 +784,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -845,6 +871,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -941,6 +968,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -1017,6 +1045,7 @@ impl Theme {
             rich: false,
             limited_font: true,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -1110,6 +1139,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -1201,6 +1231,7 @@ impl Theme {
             rich: false,
             limited_font: false,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 
@@ -1283,6 +1314,7 @@ impl Theme {
             rich: false,
             limited_font: true,
             ascii: false,
+            solid_graph_cells: false,
         }
     }
 }
